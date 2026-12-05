@@ -203,11 +203,18 @@ def base_value(close: pd.Series, start: datetime) -> float | None:
     return float(after.iloc[0]) if len(after) else None
 
 
+def last_in_bucket(obj, step: int):
+    """每 step 分钟一个点：桶内最后一根，时间就是那一根自己的时间（不记在桶的开头：那样涨跌画在真实时刻之前，
+    十字线在桶开头读到的是桶末的价，审查 webdata-2）。没有成交的桶不出现。obj 是按时间升序、已去掉空值的 Series / DataFrame。"""
+    if step <= 1 or obj.empty:
+        return obj
+    key = obj.index.floor(f"{step}min")
+    return obj[~key.duplicated(keep="last")]
+
+
 def downsample(close: pd.Series, step: int) -> pd.Series:
-    """每 step 分钟一个点（桶内最后一根，时间记在桶的开头）；没有成交的桶不出现。"""
-    if step <= 1 or close.empty:
-        return close
-    return close.resample(f"{step}min", label="left", closed="left").last().dropna()
+    """每 step 分钟一个点（桶内最后一根，时间是那一根自己的时间）；没有成交的桶不出现。"""
+    return last_in_bucket(close.dropna(), step)
 
 
 def proxy_beta(y: pd.Series, p: pd.Series) -> float | None:
@@ -389,8 +396,8 @@ def series_payload(store: "BarStore", settings: "Settings", calendar: "MarketCal
             win = close[inwin]
             if ref is not None and len(win):
                 frame = pd.DataFrame({"v": win, "f": (mark[inwin] if mark is not None else False)})
-                if step > 1:
-                    frame = frame.resample(f"{step}min", label="left", closed="left").last().dropna(subset=["v"])
+                if step > 1:  # 桶内最后一根、画在它自己的时间（macro.js 的 moversQuery 按这个约定换算拖选的起止）
+                    frame = last_in_bucket(frame.dropna(subset=["v"]), step)
                 pts = [(shift(t, tz), round(float(v), 6), bool(f))
                        for t, v, f in zip(frame.index, frame["v"].to_numpy(dtype=float), frame["f"].to_numpy())
                        if math.isfinite(v)]
@@ -442,6 +449,47 @@ def sigma_5m(close: pd.Series, kind: str) -> float | None:
     return mad if mad > 0 else None
 
 
+GAP_MIN_N = 5  # 估跳空的波动至少要这么多个空档（14 天里只在交易时段有数据的变量约 10 个）
+
+
+def _gap_steps(close: pd.Series, kind: str) -> np.ndarray:
+    """跨过空档（相邻两个有数据的 5 分钟桶隔了 gap_seconds(5) 以上：收盘到开盘、午休、周末）的变化，口径同 five_min_changes。"""
+    if close.empty:
+        return np.array([])
+    b = close.resample("5min", label="left", closed="left").last().dropna()
+    if len(b) < 2:
+        return np.array([])
+    jumps = (b.index.to_series().diff() > pd.Timedelta(seconds=gap_seconds(5))).to_numpy()[1:]
+    v = b.to_numpy(dtype=float)
+    if kind == "yield":
+        d = np.diff(v) * 100
+    else:
+        with np.errstate(divide="ignore", invalid="ignore"):
+            d = np.diff(np.log(v)) * 100
+    d = d[jumps]
+    return d[np.isfinite(d)]
+
+
+def sigma_gap(close: pd.Series, kind: str) -> float | None:
+    """每个空档的跳空有多大（MAD）：空档不到 GAP_MIN_N 个时 None（不加这一项，和以前一样）。"""
+    d = _gap_steps(close, kind)
+    if len(d) < GAP_MIN_N:
+        return None
+    return float(np.median(np.abs(d - np.median(d)))) * MAD_SCALE
+
+
+def gaps_between(close: pd.Series, start: datetime, end: datetime) -> int:
+    """从窗口的参照点（base_value 取的那一根）到 end，跨过了几个空档：z 的分母要加上这几次跳空的方差（审查 webdata-3）。"""
+    ts0, ts1 = pd.Timestamp(start), pd.Timestamp(end)
+    before = close[(close.index < ts0) & (close.index >= ts0 - pd.Timedelta(REF_LOOKBACK))]
+    first = before.index[-1] if len(before) else ts0
+    sub = close[(close.index >= first) & (close.index <= ts1)]
+    if len(sub) < 2:
+        return 0
+    b = sub.index.floor("5min").unique()
+    return int((pd.Series(b).diff() > pd.Timedelta(seconds=gap_seconds(5))).sum())
+
+
 def traded_minutes(close: pd.Series, start: datetime, end: datetime) -> int:
     """[start, end] 里有成交的分钟数（按有数据的 5 分钟桶数 × 5 估计，1 分钟线和压缩后的 5 分钟线一样算）。"""
     win = close[(close.index > pd.Timestamp(start)) & (close.index <= pd.Timestamp(end))]
@@ -491,7 +539,17 @@ def movers(store: "BarStore", settings: "Settings", calendar: "MarketCalendar | 
             implied = bool(mark[(mark.index >= ts0) & (mark.index <= ts1)].any()) or bool(len(before) and before.iloc[-1])
         z = None
         if sig5 is not None and minutes > 0:
-            z = chg / (sig5 * math.sqrt(minutes / 5))
+            # 分子含收盘到开盘的跳空，分母只按有成交的分钟放大 5 分钟 σ 会漏掉它：只在交易时段有数据的变量（VIX、首尔）
+            # 跨收盘的窗口 z 系统性偏大。窗口里跨过几个空档，就加上几份跳空的方差（估不出来时不加）
+            var = sig5 ** 2 * minutes / 5
+            n_gaps = gaps_between(close, start, end)
+            if n_gaps:
+                # 跳空方差和数空档用同一条序列：收益率夜里用国债期货拼接，空档只剩 CME 每天约 1 小时停盘；在原始 ^TNX（只有白天）上估
+                # 会把整夜跳空的方差算进每次停盘，z 被压低 7–18%（low 复查）。别的变量 close 就是 real，不受影响
+                sg = sigma_gap(close[close.index < pd.Timestamp(start)], ind.kind)
+                if sg is not None:
+                    var += n_gaps * sg ** 2
+            z = chg / math.sqrt(var)
         items.append({"key": ind.key, "name": (ind.off_hours_name or ind.name) if fut else ind.name, "group": ind.group,
                       "kind": ind.kind, "unit": ind.unit, "symbol": sym, "futures": fut,
                       "change": round(chg, 4), "z": round(z, 3) if z is not None else None,
@@ -500,6 +558,143 @@ def movers(store: "BarStore", settings: "Settings", calendar: "MarketCalendar | 
     # 按 |z| 排：涨得最明显和跌得最明显的都排在前面（方向看颜色）；截取前几条时不会把大跌的变量截掉
     items.sort(key=lambda x: (x["z"] is None, -abs(x["z"] if x["z"] is not None else x["change"])))
     return {"start": start.isoformat(), "end": end.isoformat(), "items": items}
+
+
+# ───────── 对比图（双轴）：两个变量的相关与领先滞后 ─────────
+# 用 5 分钟变化算，不用水平值：两条有趋势的水平线几乎总是“高度相关”（伪相关）。
+# lag > 0 表示左边（a）领先：a 在 t 时刻的变化和 b 在 t + lag 的变化相关最强（a 先动、b 随后跟上）。
+
+PAIR_STEP = 5  # 分钟
+PAIR_MAX_LAG = 12  # 步：±60 分钟
+PAIR_MIN_N = 30  # 两边同时有变化的 5 分钟至少这么多对才算
+# 说“谁领先”要过的门槛：在 24 个非零滞后里挑最强的，是多重比较——只用 2/√n 时两条毫不相干的随机游走也有两三成会“领先”
+# （审查时的蒙特卡洛）。按 Bonferroni（双侧 5% / 24 ≈ 0.0021）要求 |r| > 3.07/√n，再加上比同期大出 2/√n。
+LEAD_Z = 3.07
+
+
+def step_changes(close: pd.Series, kind: str, step: int = PAIR_STEP) -> pd.Series:
+    """相邻两个 step 分钟桶之间的变化（收益率 bp，其余对数收益 %），索引是后一个桶的起点；隔了空档（没交易）的不算。"""
+    empty = pd.Series(dtype=float, index=pd.DatetimeIndex([], tz="UTC"))  # 空的也要是时间索引：lagged_corr 要平移它
+    if close.empty:
+        return empty
+    b = close.resample(f"{step}min", label="left", closed="left").last().dropna()
+    if len(b) < 2:
+        return empty
+    v = b.to_numpy(dtype=float)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        d = np.diff(v) * 100 if kind == "yield" else np.diff(np.log(v)) * 100
+    keep = np.asarray((b.index[1:] - b.index[:-1]) == pd.Timedelta(minutes=step)) & np.isfinite(d)
+    return pd.Series(d[keep], index=b.index[1:][keep])
+
+
+def lagged_corr(a: pd.Series, b: pd.Series, lag: int, step: int = PAIR_STEP,
+                min_n: int = PAIR_MIN_N) -> tuple[float | None, int]:
+    """a_t 与 b_{t + lag·step} 的相关系数和配对数（lag > 0：a 领先 b）。配对太少或一边没波动：None。"""
+    if a.empty or b.empty:
+        return None, 0
+    sa = a.copy()
+    sa.index = sa.index + pd.Timedelta(minutes=lag * step)
+    j = pd.concat([sa.rename("a"), b.rename("b")], axis=1, join="inner").dropna()
+    n = len(j)
+    if n < min_n:
+        return None, n
+    x, y = j["a"].to_numpy(dtype=float), j["b"].to_numpy(dtype=float)
+    if np.std(x) == 0 or np.std(y) == 0:
+        return None, n
+    return float(np.corrcoef(x, y)[0, 1]), n
+
+
+def fmt_r(r: float) -> str:
+    """相关系数的文字：+0.62 / −0.51（减号用 U+2212，和网页上其他数字一致）。"""
+    return f"{r:+.2f}".replace("-", "−")
+
+
+def corr_strength(r: float) -> str:
+    a = abs(r)
+    return "强" if a >= 0.5 else "中等" if a >= 0.3 else "弱" if a >= 0.1 else "几乎不相关"
+
+
+def lead_lag(a: pd.Series, b: pd.Series, *, step: int = PAIR_STEP, max_lag: int = PAIR_MAX_LAG,
+             min_n: int = PAIR_MIN_N) -> dict[str, Any]:
+    """同期相关 r（lag 0）、每个滞后的相关、最强的那个滞后，以及“领先”是否站得住（lead_min：None = 看不出谁领先）。
+    站得住 = 最强的滞后不是 0，扣掉多重比较后仍显著（|r| > LEAD_Z/√n），比同期大出两倍标准误（2/√n）以上，
+    且至少是“弱相关”（|r| ≥ 0.1）。flat = 配对够多、但有一边这段时间没动（算不出相关，不是配对太少）。"""
+    lags = []
+    for k in range(-max_lag, max_lag + 1):
+        r, n = lagged_corr(a, b, k, step, min_n)
+        lags.append({"lag_min": k * step, "r": None if r is None else round(r, 4), "n": n})
+    zero = lags[max_lag]
+    valid = [x for x in lags if x["r"] is not None]
+    # 一样强时取离 0 近的：同期优先
+    best = max(valid, key=lambda x: (abs(x["r"]), -abs(x["lag_min"]))) if valid else None
+    lead = None
+    if best is not None and zero["r"] is not None and best["lag_min"] != 0:
+        se = 1 / math.sqrt(best["n"])
+        if abs(best["r"]) > max(LEAD_Z * se, 0.1) and abs(best["r"]) - abs(zero["r"]) > 2 * se:
+            lead = best["lag_min"]
+    return {"r": zero["r"], "n": zero["n"], "best": best, "lead_min": lead, "lags": lags,
+            "significant": zero["r"] is not None and abs(zero["r"]) >= 2 / math.sqrt(zero["n"]),
+            "flat": zero["r"] is None and zero["n"] >= min_n}
+
+
+def pair_payload(store: "BarStore", settings: "Settings", calendar: "MarketCalendar | None",
+                 start: datetime, end: datetime, a_key: str, b_key: str, *,
+                 a_symbol: str | None = None, b_symbol: str | None = None) -> dict[str, Any]:
+    """双轴对比图下面的统计：[start, end] 里 a、b 两个变量 5 分钟变化的同期相关、领先滞后（±60 分钟），附一句结论。
+    代码和趋势图一致（休市时股指换期货）：网页把图上那条线的代码传过来（a_symbol / b_symbol，只认这个变量自己的
+    symbol 或 off_hours_symbol）——拖选的一段落在一个美股盘中时，按这一段挑会换成现货，和图上画的期货对不上；
+    没传时按 [start, end] 挑。只用真实数据，不用收益率夜里的期货折算（那是按期货算出来的，会虚增相关）。
+    不认识的 key：KeyError。"""
+    inds = {ind.key: ind for ind in indicators(settings)}
+    for k in (a_key, b_key):
+        if k not in inds:
+            raise KeyError(k)
+    sides = []
+    for k, want in ((a_key, a_symbol), (b_key, b_symbol)):
+        ind = inds[k]
+        if want and want == ind.symbol:
+            sym, fut = ind.symbol, False
+        elif want and ind.off_hours_symbol and want == ind.off_hours_symbol:
+            sym, fut = ind.off_hours_symbol, True
+        else:
+            sym, fut = pick_symbol(ind, calendar, start, end)
+        sides.append((ind, sym, (ind.off_hours_name or ind.name) if fut else ind.name))
+    data = store.series({s for _, s, _ in sides}, start - timedelta(minutes=PAIR_STEP), end)
+    changes = []
+    lo, hi = pd.Timestamp(start - timedelta(minutes=PAIR_STEP)), pd.Timestamp(end)
+    for ind, sym, _ in sides:
+        df = data.get(sym)
+        close = df["close"].dropna() if df is not None and not df.empty else pd.Series(dtype=float)
+        if not close.empty:
+            close = close[(close.index >= lo) & (close.index <= hi)]
+        changes.append(step_changes(close, ind.kind))
+    st = lead_lag(changes[0], changes[1])
+    na, nb = sides[0][2], sides[1][2]
+    if st["flat"]:
+        flat = [n for (ind, _, n), ch in zip(sides, changes) if len(ch) and float(np.std(ch.to_numpy())) == 0]
+        who = "、".join(flat) if flat else "有一边"
+        summary = [f"{who}这段时间没有变动（{st['n']} 对 5 分钟里一直是同一个价），算不出相关"]
+    elif st["r"] is None:
+        summary = [f"两边同时有成交的 5 分钟只有 {st['n']} 对（至少要 {PAIR_MIN_N} 对），算不出相关：交易时段不重叠，或窗口太短"]
+    else:
+        r = st["r"]
+        sign = "正相关" if r > 0 else "负相关" if r < 0 else ""
+        line = f"同期相关 {fmt_r(r)}（{corr_strength(r)}{'' if corr_strength(r) == '几乎不相关' else sign}，{st['n']} 对 5 分钟变化"
+        line += "）" if st["significant"] else "；在误差范围内，可能只是巧合）"
+        summary = [line]
+        best = st["best"]
+        if st["lead_min"] is not None:
+            first, second = (na, nb) if st["lead_min"] > 0 else (nb, na)
+            summary.append(f"{first} 领先 {second} 约 {abs(st['lead_min'])} 分钟（那时相关 {fmt_r(best['r'])}，强过同期）")
+        elif best is not None and best["lag_min"] != 0:
+            summary.append(f"看不出谁领先：错开 {abs(best['lag_min'])} 分钟时相关 {fmt_r(best['r'])}，和同期的差别在误差以内")
+        else:
+            summary.append("看不出谁领先：同期最强")
+    return {"a": {"key": a_key, "name": na, "symbol": sides[0][1]}, "b": {"key": b_key, "name": nb, "symbol": sides[1][1]},
+            "step": PAIR_STEP, "max_lag_min": PAIR_MAX_LAG * PAIR_STEP, "min_n": PAIR_MIN_N,
+            "r": st["r"], "n": st["n"], "significant": st["significant"],
+            "strength": corr_strength(st["r"]) if st["r"] is not None else None,
+            "best": st["best"], "lead_min": st["lead_min"], "lags": st["lags"], "summary": summary}
 
 
 # ───────── 收益率曲线、小走势线 ─────────

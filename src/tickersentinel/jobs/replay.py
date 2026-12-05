@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
+from typing import Callable
 
 from tickersentinel.agents.render import pct
 from tickersentinel.config import Settings
@@ -18,6 +19,7 @@ from tickersentinel.detect.baseline import Baseline, session_frame
 from tickersentinel.detect.basket import add_baskets
 from tickersentinel.detect.clock import Segment, build_clock, clock_key
 from tickersentinel.detect.cooldown import AlertGate
+from tickersentinel.detect.splits import adjust_splits
 from tickersentinel.detect.price import PriceAnomalyDetector
 from tickersentinel.jobs.merge import count_messages
 from tickersentinel.jobs.monitor import MonitorGroup, build_groups, fetch_bars, prepare_context
@@ -99,15 +101,19 @@ def replay_groups(settings: Settings, calendar: MarketCalendar, symbols: list[st
 
 
 async def run_replay(settings: Settings, calendar: MarketCalendar, prices: PriceSource, days: int,
-                     symbols: list[str] | None = None, now: datetime | None = None) -> ReplayResult:
+                     symbols: list[str] | None = None, now: datetime | None = None,
+                     progress: Callable[[int, int], None] | None = None) -> ReplayResult:
+    """progress(已回放的段数, 总段数)：每回放完一段调用一次（网页上的进度条用）。"""
     cfg = settings.monitor.price
     now = now or utcnow()
     rules = {s: settings.rules_for(s) for s in settings.universe.symbols} | {
         i.symbol: settings.rules_for(i.symbol) for i in settings.universe.monitored}
     detector = PriceAnomalyDetector(cfg, rules)
     result = ReplayResult(sessions=calendar.last_completed_sessions(now, days))
-    for group in replay_groups(settings, calendar, symbols):
-        targets = [g for g in group.clock.completed(now, days) if group.active(g)]
+    plans = [(group, [g for g in group.clock.completed(now, days) if group.active(g)])
+             for group in replay_groups(settings, calendar, symbols)]
+    total, done = sum(len(t) for _, t in plans), 0
+    for group, targets in plans:
         if not targets:
             continue
         first_prior = group.clock.previous(targets[0], cfg.sigma_lookback_sessions)
@@ -116,8 +122,11 @@ async def run_replay(settings: Settings, calendar: MarketCalendar, prices: Price
         daily: dict = {}
         if group.key not in ("cme", "utc"):
             daily = await prices.daily_bars(group.fetch, lookback_days=cfg.beta_lookback_days + 2 * days + 15)
+            # 现取的历史分钟线（Yahoo、Hyperliquid）不按拆股换算，日线和参照价却换算过：拆股前的 K 线先换成新价格
+            intraday = adjust_splits(intraday, daily)
         if group.baskets:  # 篮子的分钟线整段只算一次（口径与每段的 anchor 无关）
-            intraday, _ = add_baskets(group.baskets, intraday=intraday, daily=daily, tz=group.basket_tz)
+            intraday, _ = add_baskets(group.baskets, intraday=intraday, daily=daily, tz=group.basket_tz,
+                                      roll=group.basket_roll)
         gate = AlertGate(cfg)
         for seg in targets:
             ctx = await prepare_context(settings, group, seg, prices, intraday=intraday, daily=daily)
@@ -130,6 +139,9 @@ async def run_replay(settings: Settings, calendar: MarketCalendar, prices: Price
                         result.alerts.append((seg, alert))
             result.baselines.update(ctx.baselines)
             result.segments.append(seg)
+            done += 1
+            if progress is not None:
+                progress(done, total)
     result.alerts.sort(key=lambda x: x[1].ts)
     result.segments.sort(key=lambda g: g.open)
     return result

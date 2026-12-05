@@ -4,20 +4,34 @@ from __future__ import annotations
 
 import logging
 import os
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from tickersentinel.config import Settings
 from tickersentinel.sources.base import EventSource, NewsQuery, NewsSource, OptionsSource, PriceSource, SourceError
 
 if TYPE_CHECKING:
+    from tickersentinel.sources.dart import DartClient
     from tickersentinel.sources.filings_sec_edgar import SecEdgarFilings
 
 log = logging.getLogger(__name__)
 
 __all__ = [
     "EventSource", "NewsQuery", "NewsSource", "OptionsSource", "PriceSource", "SourceError",
-    "build_price_source", "build_news_sources", "build_event_sources",
+    "build_price_source", "build_news_sources", "build_event_sources", "build_sec", "build_dart", "dart_symbols",
+    "korea_source",
 ]
+
+DART_CORP_CODES_FILE = "dart_corp_codes.json"  # 代码表缓存：放在正式库所在的 data 目录
+_dart_key_warned = False
+
+
+def korea_source(prices: PriceSource) -> PriceSource | None:
+    """组合行情源里的 Naver 首尔源（sources.prices.korea: naver 时才有）；分钟线采集用它直接取，见 jobs/collect.py。"""
+    from tickersentinel.sources.prices_alpaca import leaves
+    from tickersentinel.sources.prices_naver_kr import NaverKrPriceSource
+
+    return next((x for x in leaves(prices) if isinstance(x, NaverKrPriceSource)), None)
 
 
 def build_price_source(settings: Settings) -> PriceSource:
@@ -51,7 +65,13 @@ def build_price_source(settings: Settings) -> PriceSource:
         us = FallbackPriceSource(primary, yf)
     if cfg.official_closes and sip is not None:
         us = OfficialCloseSource(us, sip)
-    routed = RoutedPriceSource(us=us, foreign=yf)
+    foreign: PriceSource = yf
+    if cfg.korea == "naver":  # 首尔股票的分钟线、报价走 Naver（取不到整段退回 yfinance），日线仍是 yfinance
+        from tickersentinel.sources.prices_naver_kr import KoreaPriceSource, NaverKrPriceSource, is_korean
+        from tickersentinel.sources.prices_routing import SplitPriceSource
+
+        foreign = SplitPriceSource(is_korean, KoreaPriceSource(NaverKrPriceSource(timeout=timeout), yf), yf)
+    routed = RoutedPriceSource(us=us, foreign=foreign)
     night = settings.sources.night
     if night.provider == "hyperliquid":  # 美股夜盘（hours: 24x5 的资产才会去取）
         from tickersentinel.sources.prices_overnight import HyperliquidPriceSource, OvernightPriceSource
@@ -72,12 +92,52 @@ def build_sec(settings: Settings) -> "SecEdgarFilings | None":
     return SecEdgarFilings(user_agent, cfg.forms, settings.sources.http_timeout_seconds)
 
 
-def build_news_sources(settings: Settings, sec: "SecEdgarFilings | None" = None) -> list[NewsSource]:
+def dart_symbols(settings: Settings) -> list[str]:
+    """监控范围里会走 DART 的首尔代码（.KS / .KQ）：持仓、主上市、主题同业、events.related。"""
+    from tickersentinel.sources.prices_naver_kr import is_korean
+
+    u = settings.universe
+    return [s for s in dict.fromkeys([*u.symbols, *u.event_symbols, *settings.events.related]) if is_korean(s)]
+
+
+def dart_cache_path(settings: Settings) -> Path:
+    return settings.resolve_path(settings.storage.sqlite_path).parent / DART_CORP_CODES_FILE
+
+
+DART_DISABLED_HINT = ("sources.filings.dart.enabled 是 false：填了 OPENDART_API_KEY 也不会收集 DART 公告、业绩说明会、内部人交易计划"
+                      "（旧版示例配置里那一行是“TODO 尚未实现”的占位，改成 true）")
+
+
+def build_dart(settings: Settings, *, read_only: bool) -> "DartClient | None":
+    """DART 客户端只建一个，新闻（公告）和事件（业绩说明会、内部人交易计划）共用：额度、代码表缓存、原文缓存都只要一份。
+    没开或没有 OPENDART_API_KEY 时返回 None（开着却没 key、且监控范围里有首尔代码时警告一次）。
+    read_only（预览模式）：代码表只读缓存、从不下载。"""
+    global _dart_key_warned
+    key = settings.secrets.get("opendart_api_key")
+    if not settings.sources.filings.dart.enabled:
+        # 旧版示例里 dart.enabled: false 是“尚未实现”的占位，复制出来的 config.local 升级后还是 false（审查 safety-1）
+        if key and not _dart_key_warned and dart_symbols(settings):
+            _dart_key_warned = True
+            log.warning("%s", DART_DISABLED_HINT)
+        return None
+    if not key:
+        if not _dart_key_warned and dart_symbols(settings):
+            _dart_key_warned = True
+            log.warning("未配置 OPENDART_API_KEY：跳过韩国 DART 公告（首尔代码的公告、业绩说明会、内部人交易计划）")
+        return None
+    from tickersentinel.sources.dart import DartClient
+
+    return DartClient(key, cache_path=dart_cache_path(settings), read_only=read_only,
+                      timeout=settings.sources.http_timeout_seconds)
+
+
+def build_news_sources(settings: Settings, sec: "SecEdgarFilings | None" = None,
+                       dart: "DartClient | None" = None) -> list[NewsSource]:
     from tickersentinel.sources.news_finnhub import FinnhubSource
     from tickersentinel.sources.news_google_rss import GoogleNewsRSS
 
     timeout = settings.sources.http_timeout_seconds
-    news, filings = settings.sources.news, settings.sources.filings
+    news = settings.sources.news
     out: list[NewsSource] = []
 
     if news.finnhub.enabled:
@@ -90,12 +150,15 @@ def build_news_sources(settings: Settings, sec: "SecEdgarFilings | None" = None)
         out.append(GoogleNewsRSS(news.google_news_rss.editions, timeout))
     if sec is not None:
         out.append(sec)
-    if filings.dart.enabled:
-        log.warning("韩国 DART 公告尚未实现，已跳过（见 TODO.md）")
+    if dart is not None:
+        from tickersentinel.sources.filings_dart import DartFilings
+
+        out.append(DartFilings(dart))  # 共享客户端由 App 关
     return out
 
 
-def build_event_sources(settings: Settings, sec: "SecEdgarFilings | None" = None) -> list[EventSource]:
+def build_event_sources(settings: Settings, sec: "SecEdgarFilings | None" = None,
+                        dart: "DartClient | None" = None) -> list[EventSource]:
     """事件来源（财报日、内部人拟减持、宏观日程……）。缺 key 或未启用的来源跳过。"""
     from tickersentinel.sources.events_earnings import JPXEarningsCalendar, YFinanceEarnings
     from tickersentinel.sources.events_sec import Earnings6KEvents, Form144Events
@@ -115,8 +178,17 @@ def build_event_sources(settings: Settings, sec: "SecEdgarFilings | None" = None
         out.append(Earnings6KEvents(sec, names))
     if sec is not None and ev.sources.sec_144:
         form144 = Form144Events(sec, names, min_value_usd=ev.insider_sale_min_usd)
-        form144.scope = set(settings.universe.equity_symbols)  # 内部人减持只关心持仓，不看相关公司
+        form144.rescope(settings.universe)  # 内部人减持只关心持仓（含持仓的美国 ADR），不看相关公司
         out.append(form144)
+    if dart is not None and (ev.sources.dart_ir or ev.sources.dart_insider):
+        from tickersentinel.sources.events_dart import DartIREvents, DartInsiderEvents
+
+        if ev.sources.dart_ir:
+            out.append(DartIREvents(dart, names))
+        if ev.sources.dart_insider:
+            insider = DartInsiderEvents(dart, names)
+            insider.rescope(settings.universe)  # 只看持仓（两种持仓写法下都含首尔主上市）
+            out.append(insider)
     key = settings.secrets.get("finnhub_api_key")
     if key:
         out.append(FinnhubSource(key, timeout, names=names))

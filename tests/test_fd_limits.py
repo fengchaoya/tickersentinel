@@ -71,7 +71,11 @@ def test_release_runs_even_when_download_fails(monkeypatch):
 
 
 def test_release_prunes_finished_multitasking_threads():
-    import multitasking
+    try:
+        import multitasking
+    except ImportError:  # yfinance 1.8 起不再依赖 multitasking：清理是空操作，不能报错
+        py.release_download_threads()
+        return
 
     gate = threading.Event()
 

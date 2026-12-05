@@ -13,12 +13,16 @@
   --border-strong: #cfd4dc;
   --accent: #2f6fed;
   --accent-soft: rgba(47, 111, 237, 0.10);
-  --red: #d63a3a;
-  --red-soft: rgba(214, 58, 58, 0.10);
-  --green: #12905a;
-  --green-soft: rgba(18, 144, 90, 0.10);
+  /* 涨跌色也是 12–13px 的数字颜色：对 --panel、--panel-2（表格悬停行）都要 ≥ 4.5:1（WCAG AA，审查 frontother-6；
+     tests/test_web_core.py 按这几个变量算对比度） */
+  --red: #c93434;
+  --red-soft: rgba(201, 52, 52, 0.10);
+  --green: #0d7a4c;
+  --green-soft: rgba(13, 122, 76, 0.10);
   --amber: #b97c0c;
   --amber-soft: rgba(185, 124, 12, 0.12);
+  --amber-text: #8a5a00;  /* 琥珀色底（amber-soft）上的文字：--amber 本身对它只有 2.9:1 */
+  --on-accent: #ffffff;   /* --accent 底上的文字（主按钮、未读数、日历的“今天”） */
   --purple: #7356d1;
   --purple-soft: rgba(115, 86, 209, 0.10);
   --teal: #0f8a94;
@@ -64,6 +68,8 @@
     --green-soft: rgba(53, 194, 127, 0.14);
     --amber: #e0a63a;
     --amber-soft: rgba(224, 166, 58, 0.14);
+    --amber-text: #e0a63a;
+    --on-accent: #0b1220;   /* 深色模式的 --accent 偏亮，白字只有 3.1:1 */
     --purple: #9b85f0;
     --purple-soft: rgba(155, 133, 240, 0.14);
     --teal: #3cc3cc;
@@ -100,6 +106,8 @@
   --green-soft: rgba(53, 194, 127, 0.14);
   --amber: #e0a63a;
   --amber-soft: rgba(224, 166, 58, 0.14);
+  --amber-text: #e0a63a;
+  --on-accent: #0b1220;   /* 深色模式的 --accent 偏亮，白字只有 3.1:1 */
   --purple: #9b85f0;
   --purple-soft: rgba(155, 133, 240, 0.14);
   --teal: #3cc3cc;
@@ -194,7 +202,7 @@ code, .mono { font-family: var(--mono); font-size: 0.92em; }
 .dot-unknown { background: var(--border-strong); }
 
 .banner { text-align: center; font-size: 13px; padding: 6px 16px; }
-.banner-warn { background: var(--amber-soft); color: var(--amber); border-bottom: 1px solid var(--border); }
+.banner-warn { background: var(--amber-soft); color: var(--amber-text); border-bottom: 1px solid var(--border); }
 
 /* ── 版式 ── */
 .container { max-width: 1320px; width: 100%; margin: 0 auto; padding: 20px; flex: 1; }
@@ -212,7 +220,7 @@ code, .mono { font-family: var(--mono); font-size: 0.92em; }
   .container { padding: 12px; }
   .brand span { display: none; }
 }
-/* 手机宽度：四个导航加右侧按钮放不下——导航可以横向滑动、文字不换行，不撑出整页的横向滚动 */
+/* 手机宽度：五个导航加右侧按钮放不下——导航可以横向滑动、文字不换行，不撑出整页的横向滚动 */
 @media (max-width: 520px) {
   .topbar-inner { gap: 6px; }
   .tabs { min-width: 0; overflow-x: auto; scrollbar-width: none; }
@@ -236,7 +244,7 @@ code, .mono { font-family: var(--mono); font-size: 0.92em; }
 .badge-accent { background: var(--accent-soft); color: var(--accent); }
 .badge-up { background: var(--up-soft); color: var(--up); }
 .badge-down { background: var(--down-soft); color: var(--down); }
-.badge-amber { background: var(--amber-soft); color: var(--amber); }
+.badge-amber { background: var(--amber-soft); color: var(--amber-text); }
 .badge-purple { background: var(--purple-soft); color: var(--purple); }
 .badge-teal { background: var(--teal-soft); color: var(--teal); }
 .badge-red { background: var(--red-soft); color: var(--red); }
@@ -258,7 +266,7 @@ tr.clickable { cursor: pointer; }
 .btn { display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 12px; border-radius: var(--radius-sm);
   border: 1px solid var(--border-strong); background: var(--panel); color: var(--text); font: 13px var(--font); cursor: pointer; }
 .btn:hover { background: var(--panel-2); text-decoration: none; }
-.btn-primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+.btn-primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
 .btn-primary:hover { background: color-mix(in srgb, var(--accent) 88%, #000); }
 .btn-sm { height: 26px; padding: 0 9px; font-size: 12px; }
 .btn[disabled] { opacity: 0.55; cursor: not-allowed; }

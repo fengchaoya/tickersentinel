@@ -25,12 +25,14 @@ from tickersentinel.market_calendar import MarketCalendar, night_windows
 from tickersentinel.models import Quote
 from tickersentinel.sources.base import PriceSource, SourceError
 from tickersentinel.sources.http import make_client, post_json
+from tickersentinel.sources.prices_yfinance import Bars
 from tickersentinel.timeutil import UTC, utcnow
 
 log = logging.getLogger(__name__)
 
 URL = "https://api.hyperliquid.xyz/info"
 MARKETS_TTL = 6 * 3600  # 合约列表缓存 6 小时（新上架的当天就能用上）
+MARKETS_RETRY = 300  # 到期刷新失败时沿用旧列表，过这么久（秒）再刷
 MAX_CANDLES = 5000  # 接口每种周期只保留最近 5000 根
 MIN_GAP = 0.15  # 两次请求至少隔这么久（接口按 IP 限每分钟 1200 权重，一次 K 线请求约 20–100）
 
@@ -61,9 +63,17 @@ class HyperliquidPriceSource(PriceSource):
 
     async def markets(self) -> set[str]:
         if not self._markets or time.monotonic() - self._markets_at > MARKETS_TTL:
-            data = await self._post({"type": "meta", "dex": self.dex})
-            if not isinstance(data, dict) or "universe" not in data:
-                raise SourceError(f"[{self.name}] 合约列表格式不对：{str(data)[:200]}")
+            try:
+                data = await self._post({"type": "meta", "dex": self.dex})
+                if not isinstance(data, dict) or "universe" not in data:
+                    raise SourceError(f"[{self.name}] 合约列表格式不对：{str(data)[:200]}")
+            except SourceError as exc:
+                if not self._markets:
+                    raise
+                # 到期刷新失败、手里有旧列表：沿用旧的，MARKETS_RETRY 以后再刷（原来直接抛，这一分钟所有夜盘代码都取不到，审查 prices-6）
+                log.warning("%s 合约列表刷新失败，沿用旧列表：%s", self.name, exc)
+                self._markets_at = time.monotonic() - MARKETS_TTL + MARKETS_RETRY
+                return self._markets
             self._markets = {u["name"] for u in data["universe"] if not u.get("isDelisted")}
             self._markets_at = time.monotonic()
         return self._markets
@@ -91,20 +101,35 @@ class HyperliquidPriceSource(PriceSource):
         return out
 
     async def intraday_bars(self, symbols: list[str], start: datetime, end: datetime | None = None, *,
-                            prepost: bool = False) -> dict[str, pd.DataFrame]:
+                            prepost: bool = False) -> Bars:
+        """一个合约出错只记进 Bars.failed、其余照常返回，要取的全部出错才抛 SourceError（审查 prices-6：原来一个合约连续 5xx
+        或刚下架，整次请求抛错，夜盘持仓全部盯不到）。"""
         end = end or utcnow()
-        out: dict[str, pd.DataFrame] = {}
+        await self.markets()  # 合约列表取不到（又没有旧的）：整次失败
+        out = Bars()
+        tried = 0
         for sym in symbols:
             coin = await self.coin(sym)
             if coin is None:
                 continue
-            rows = to_frame(await self.candles(coin, "1m", start, end))
-            first = rows.index[0] if len(rows) else end
-            if first - start > timedelta(minutes=5):  # 更早的部分 1 分钟线已经取不到：用 5 分钟线补
-                older = to_frame(await self.candles(coin, "5m", start, first), minutes=5)
-                rows = pd.concat([older[older.index < first], rows]) if len(older) else rows
+            tried += 1
+            try:
+                rows = to_frame(await self.candles(coin, "1m", start, end))
+                first = rows.index[0] if len(rows) else end
+                if first - start > timedelta(minutes=5):  # 更早的部分 1 分钟线已经取不到：用 5 分钟线补
+                    older = to_frame(await self.candles(coin, "5m", start, first), minutes=5)
+                    rows = pd.concat([older[older.index < first], rows]) if len(older) else rows
+            except SourceError as exc:
+                out.failed[sym] = str(exc)
+                continue
             if len(rows):
                 out[sym] = rows[(rows.index >= start) & (rows.index < end)]
+        if tried and len(out.failed) == tried:
+            first = next(iter(out.failed.values()))
+            raise SourceError(f"[{self.name}] 夜盘 K 线全部取数失败（{'、'.join(out.failed)}）：{first[:200]}")
+        if out.failed:
+            log.warning("%s：%s 的 K 线取数失败（其余照常）：%s", self.name, "、".join(out.failed),
+                        next(iter(out.failed.values()))[:200])
         return out
 
     async def daily_bars(self, symbols: list[str], lookback_days: int) -> dict[str, pd.DataFrame]:
@@ -144,6 +169,9 @@ class OvernightPriceSource(PriceSource):
         self.calendar = calendar or MarketCalendar("XNYS")
         self.name = f"{inner.name}（夜盘 {night.name}）"
 
+    def children(self) -> list[PriceSource]:
+        return [self.inner, self.night]
+
     async def intraday_bars(self, symbols, start, end=None, *, prepost=False):
         return await self.inner.intraday_bars(symbols, start, end, prepost=prepost)
 
@@ -160,7 +188,7 @@ class OvernightPriceSource(PriceSource):
             return {}
         lo, hi = max(start, windows[0][0]), min(end, windows[-1][1])
         bars = await self.night.intraday_bars(symbols, start=lo, end=hi)
-        out = {}
+        out = Bars(failed=getattr(bars, "failed", None))  # 个别合约取数失败：一路传上去（监控记检测失败、采集不推进它的游标）
         for sym, df in bars.items():
             keep = pd.Series(False, index=df.index)
             for a, b in windows:

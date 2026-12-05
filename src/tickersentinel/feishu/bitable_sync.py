@@ -1,6 +1,6 @@
 """异动记录（alerts 表）→ 飞书多维表格，以及把你在表格里填的标注拉回 alerts.label / alerts.notes。
 
-alerts 表是一个事件研究数据集（CLAUDE.md 设计决策 7）：每次异动的特征 + 当时的归因，事后补上真实原因，
+alerts 表是一个事件研究数据集（docs/decisions.md 决策 7）：每次异动的特征 + 当时的归因，事后补上真实原因，
 用来评估归因准确率、校准阈值。多维表格是它在手机上的“标注界面”：
 
 - 应用以自己的身份建一份多维表格（默认「tickersentinel · 异动记录」）和一张数据表「异动」，把你加为协作者（full_access：
@@ -189,6 +189,7 @@ class LabelPullResult:
     changed: int = 0
     records: int = 0
     deleted: int = 0  # 新发现你在飞书里删掉的行
+    adopted: int = 0  # 表里有、映射里没有的行（插入时响应丢了）：收养过来，下次同步按现在的内容更新
 
 
 class BitableSync:
@@ -199,6 +200,8 @@ class BitableSync:
         self.cfg = settings.notify.feishu_sync
         self._ready: tuple[str, str] | None = None  # 本进程里已经确认存在、字段齐全的 (app_token, table_id)
         self._lock = asyncio.Lock()
+        # 上次插入失败得不明不白（超时、5xx：飞书那边可能已经写进去了）：下次同步先读表收养，再决定插不插
+        self._uncertain_create = False
 
     @property
     def ids(self) -> tuple[str, str] | None:
@@ -294,6 +297,13 @@ class BitableSync:
             app, table = await self.ensure(open_id)
             res = BitableSyncResult()
             mapping = self.storage.feishu_bitable_map(app, table)
+            if self._uncertain_create:
+                # 不先读表的话：同一批再发，幂等键相同时飞书多半原样返回上次那一行（旧内容），我们却记下新内容的哈希，
+                # 这一行永远停在旧内容；批次变了键也变，就插出第二行、第一行成了孤儿（审查 feishu-3）
+                records = await self.api.search_records(app, table, [F_ID])
+                if self._adopt(app, table, mapping, records, set(self.storage.alert_labels())):
+                    mapping = self.storage.feishu_bitable_map(app, table)
+                self._uncertain_create = False
             creates: list[tuple[int, dict, str]] = []
             updates: list[tuple[int, str, dict, str]] = []
             for row in self.storage.alert_rows(since):
@@ -331,6 +341,7 @@ class BitableSync:
                 raise
             res.errors.append(str(exc))
             log.warning("飞书多维表格插入失败：%s", exc)
+            self._uncertain_create = True
             return 0
         by_id = {cell_int((r.get("fields") or {}).get(F_ID)): r.get("record_id") for r in records}
         if None in by_id and len(records) == len(chunk):  # 响应里没带回 alert_id 时退回按顺序对应
@@ -394,6 +405,7 @@ class BitableSync:
                 raise
             res = LabelPullResult(records=len(records))
             current = self.storage.alert_labels()
+            res.adopted = self._adopt(app, table, mapped, records, set(current))
             seen: set[str] = set()
             for r in records:
                 rid = r.get("record_id")
@@ -415,6 +427,26 @@ class BitableSync:
                 if h != DELETED and rid not in seen and aid not in fresh:
                     self.storage.set_feishu_bitable_row(app, table, aid, rid, DELETED)
                     res.deleted += 1
-            if res.changed or res.deleted:
-                log.info("从飞书拉回标注：%d 条有变化，%d 行已被删除", res.changed, res.deleted)
+            if res.changed or res.deleted or res.adopted:
+                log.info("从飞书拉回标注：%d 条有变化，%d 行已被删除，收养 %d 行", res.changed, res.deleted, res.adopted)
             return res
+
+    def _adopt(self, app: str, table: str, mapped: dict[int, tuple[str, str]], records: list[dict],
+               alert_ids: set[int]) -> int:
+        """表里有、映射里没有的行（插入请求在飞书成功了、响应却丢了）记进映射，哈希留空：下次同步按现在的内容更新，
+        不再插第二行。同一条异动有几行时只记日志（多出来的那行你可以在飞书里删掉）。"""
+        rows: dict[int, list[str]] = {}
+        for r in records:
+            aid = cell_int((r.get("fields") or {}).get(F_ID))
+            if aid is not None and r.get("record_id"):
+                rows.setdefault(aid, []).append(r["record_id"])
+        n = 0
+        for aid, rids in rows.items():
+            if len(rids) > 1:
+                log.warning("飞书多维表格里异动 %d 有 %d 行（%s）：只更新其中一行", aid, len(rids), "、".join(rids))
+            if aid in mapped or aid not in alert_ids:
+                continue
+            self.storage.set_feishu_bitable_row(app, table, aid, rids[0], "")
+            mapped[aid] = (rids[0], "")
+            n += 1
+        return n

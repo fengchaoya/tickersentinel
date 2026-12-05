@@ -1,0 +1,163 @@
+{
+"isSuccess": true,
+"detailCode": "",
+"message": "",
+"result": {
+"priceInfos": [
+{
+"localDateTime": "20261106080000",
+"currentPrice": 1142000,
+"openPrice": 1172000,
+"highPrice": 1172000,
+"lowPrice": 1142000,
+"accumulatedTradingVolume": 71
+},
+{
+"localDateTime": "20261106080200",
+"currentPrice": 1077000,
+"openPrice": 1115000,
+"highPrice": 1116000,
+"lowPrice": 1076000,
+"accumulatedTradingVolume": 185165
+},
+{
+"localDateTime": "20261106080300",
+"currentPrice": 1082000,
+"openPrice": 1077000,
+"highPrice": 1087000,
+"lowPrice": 1070000,
+"accumulatedTradingVolume": 151223
+},
+{
+"localDateTime": "20261106080400",
+"currentPrice": 1092000,
+"openPrice": 1082000,
+"highPrice": 1092000,
+"lowPrice": 1077000,
+"accumulatedTradingVolume": 70632
+},
+{
+"localDateTime": "20261106080500",
+"currentPrice": 1088000,
+"openPrice": 1091000,
+"highPrice": 1101000,
+"lowPrice": 1086000,
+"accumulatedTradingVolume": 67987
+},
+{
+"localDateTime": "20261106084900",
+"currentPrice": 1086000,
+"openPrice": 1087000,
+"highPrice": 1088000,
+"lowPrice": 1085000,
+"accumulatedTradingVolume": 31206
+},
+{
+"localDateTime": "20261106090000",
+"currentPrice": 1102000,
+"openPrice": 1086000,
+"highPrice": 1102000,
+"lowPrice": 1084000,
+"accumulatedTradingVolume": 26027
+},
+{
+"localDateTime": "20261106090100",
+"currentPrice": 1101000,
+"openPrice": 1102000,
+"highPrice": 1112000,
+"lowPrice": 1100000,
+"accumulatedTradingVolume": 51074
+},
+{
+"localDateTime": "20261106090200",
+"currentPrice": 1109000,
+"openPrice": 1101000,
+"highPrice": 1111000,
+"lowPrice": 1091000,
+"accumulatedTradingVolume": 40757
+},
+{
+"localDateTime": "20261106151900",
+"currentPrice": 1128000,
+"openPrice": 1131000,
+"highPrice": 1131000,
+"lowPrice": 1126000,
+"accumulatedTradingVolume": 10667
+},
+{
+"localDateTime": "20261106154000",
+"currentPrice": 1136000,
+"openPrice": 1135000,
+"highPrice": 1136000,
+"lowPrice": 1132000,
+"accumulatedTradingVolume": 20210
+},
+{
+"localDateTime": "20261106154100",
+"currentPrice": 1136000,
+"openPrice": 1136000,
+"highPrice": 1137000,
+"lowPrice": 1134000,
+"accumulatedTradingVolume": 13890
+},
+{
+"localDateTime": "20261106154200",
+"currentPrice": 1138000,
+"openPrice": 1136000,
+"highPrice": 1139000,
+"lowPrice": 1136000,
+"accumulatedTradingVolume": 7702
+},
+{
+"localDateTime": "20261106154300",
+"currentPrice": 1137000,
+"openPrice": 1138000,
+"highPrice": 1138000,
+"lowPrice": 1137000,
+"accumulatedTradingVolume": 5101
+},
+{
+"localDateTime": "20261106154400",
+"currentPrice": 1135000,
+"openPrice": 1137000,
+"highPrice": 1137000,
+"lowPrice": 1134000,
+"accumulatedTradingVolume": 5952
+},
+{
+"localDateTime": "20261106154500",
+"currentPrice": 1135000,
+"openPrice": 1135000,
+"highPrice": 1135000,
+"lowPrice": 1132000,
+"accumulatedTradingVolume": 10289
+},
+{
+"localDateTime": "20261106195800",
+"currentPrice": 1179000,
+"openPrice": 1179000,
+"highPrice": 1181000,
+"lowPrice": 1179000,
+"accumulatedTradingVolume": 10058
+},
+{
+"localDateTime": "20261106195900",
+"currentPrice": 1176000,
+"openPrice": 1180000,
+"highPrice": 1180000,
+"lowPrice": 1175000,
+"accumulatedTradingVolume": 15594
+}
+],
+"hasVolume": true,
+"newlyListed": false,
+"decimalUnit": 0,
+"lastClosePrice": 1264000,
+"openTime": "20261106080000",
+"closeTime": "20261106200000",
+"marketStatus": "CLOSE",
+"localDateTimeNow": "20261107195700",
+"tradableStatus": "tradable",
+"stockExchangeType": "NXT"
+}
+}

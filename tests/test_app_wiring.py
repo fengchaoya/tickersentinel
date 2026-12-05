@@ -1,5 +1,6 @@
 """整体装配的冒烟测试：App 组装 → 刷新事件 → 汇总 → 简报 → 关闭。不联网（数据源全部关掉，事件来源换成假的）。"""
 
+import asyncio
 from datetime import date, timedelta
 
 from tickersentinel.app import App
@@ -37,6 +38,75 @@ async def test_app_wiring_refresh_digest_and_close(settings, tmp_path):
     assert msg.title == "📅 事件日历 · 10-21 周三" and "**明天**\n- 10-22 周四 盘后｜西部数据 财报（预计）" in msg.body
     await app.catch_up_events(utc(2026, 10, 22, 1, 45))  # 已经发过：不重复
     assert len(app.notifier.sent) == 1
+    await app.aclose()
+
+
+class SlowEvents(FakeEvents):
+    async def collect(self, symbols, start, end):
+        await asyncio.sleep(0.05)  # 真实的刷新要几秒到几十秒（还要等大模型写概述）
+        return await super().collect(symbols, start, end)
+
+
+def digest_app(settings):
+    s = settings
+    s.sources.news.google_news_rss.enabled = False
+    s.sources.news.finnhub.enabled = False
+    s.sources.filings.sec_edgar.enabled = False
+    s.events.sources.yfinance = s.events.sources.jpx = False
+    s.llm.tasks = LLMTasks(brief=[], attribution=[], events=[])
+    app = App(s, dry_run=True)
+    app.events.sources = [SlowEvents()]
+    return app
+
+
+def digests(app):
+    return [m for _, m in app.notifier.sent if m.kind == "events"]
+
+
+async def test_watchdog_during_running_digest_does_not_send_a_second_one(settings):
+    """20:00 的汇总还在生成时看门狗来了（或 Mac 20:00 之后醒来，两个任务同一刻到期）：只推一份。"""
+    app = digest_app(settings)
+    await app.refresh_events(utc(2026, 10, 21, 23, 30))  # 18:30 已经刷新过：看门狗不会先去刷新
+    sched = utc(2026, 10, 22, 1, 0)  # 10-21 20:00 CDT
+
+    async def watchdog(at):
+        await asyncio.sleep(0.01)
+        await app.catch_up_events(at)
+
+    await asyncio.gather(app.send_event_digest(sched), watchdog(sched + timedelta(seconds=20)),
+                         watchdog(sched + timedelta(minutes=15)))
+    assert len(digests(app)) == 1
+    await asyncio.gather(app.send_event_digest(sched), app.send_event_digest(sched))  # 两次调用撞在一起：只有一次真的生成
+    assert len(digests(app)) == 2
+    await app.aclose()
+
+
+async def test_digest_catch_up_waits_for_grace_and_gives_up_after_three_failures(settings):
+    app = digest_app(settings)
+    await app.catch_up_events(utc(2026, 10, 22, 1, 5))  # 20:05：还在宽限期内，交给定时任务
+    assert digests(app) == []
+    calls = []
+
+    async def failing(now=None):
+        calls.append(now)
+        raise RuntimeError("事件来源全挂了")
+
+    app.digest.build = failing
+    for minutes in range(15, 4 * 60, 15):  # 看门狗每 15 分钟一次，4 小时内
+        await app.catch_up_events(utc(2026, 10, 22, 1, 0) + timedelta(minutes=minutes))
+    assert len(calls) == 3  # 一直失败时当天最多补 3 次（原来 4 小时里重跑 15 次、推 15 条错误提醒）
+    await app.aclose()
+
+
+async def test_manual_brief_before_due_does_not_block_scheduled_one(settings):
+    """早上 07:00 手动 tsen brief premarket --send：07:30 的定时盘前简报照发；定时点之后发过的才算“今天发过”。"""
+    app, built = offline_app(settings)
+    await app.run_brief("premarket", force=True, now=utc(2026, 10, 21, 12, 0))  # 07:00 CDT 手动
+    assert not app.brief_sent_today("premarket", utc(2026, 10, 21, 12, 30))
+    await app.run_brief("premarket", now=utc(2026, 10, 21, 12, 30))  # 07:30 定时
+    assert [k for k, _ in built] == ["premarket", "premarket"]
+    await app.catch_up_briefs(utc(2026, 10, 21, 12, 45))  # 看门狗：已经发过
+    assert len(built) == 2
     await app.aclose()
 
 

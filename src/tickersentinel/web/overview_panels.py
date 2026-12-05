@@ -61,7 +61,27 @@ async def macro_data(ctx) -> dict[str, Any]:
         "curve_items": curve_items, "curve_rows": await curve_rows(ctx),
         "off_hours": any(getattr(q, "off_hours", False) for q in quotes),
         "errors": list(errors)[:6], "at": getattr(snap, "at", None), "sparks": sparks,
+        "fed": fed_board(getattr(snap, "fed", None)),
     }
+
+
+def fed_board(fed) -> dict[str, Any] | None:
+    """看板上议息预期的一行：下一次会议，期货概率最大的两档（第一档带较 24 小时的变化），Kalshi 最大的一档。"""
+    if fed is None:
+        return None
+    from tickersentinel.fedwatch import move_label, pct
+    from tickersentinel.sources.fed_odds import kalshi_label
+
+    o = fed.next
+    day = o.meeting.day if o is not None else next(iter(sorted(fed.kalshi)), None)
+    if day is None:
+        return None
+    items = [(move_label(bp), p) for bp, p in o.ranked_pct()[:2] if p >= 1] if o is not None else []
+    change = o.change.get(o.ranked()[0][0]) if o is not None and o.moves else None
+    k = fed.kalshi.get(day)
+    kalshi = [(kalshi_label(bp), pct(p)) for bp, p in k.ranked()[:1]] if k is not None else []
+    return {"day": day, "moves": items, "change": change, "kalshi": kalshi, "range": fed.range_label(),
+            "inferred": fed.inferred is not None}
 
 
 async def curve_rows(ctx) -> list[dict[str, Any]]:

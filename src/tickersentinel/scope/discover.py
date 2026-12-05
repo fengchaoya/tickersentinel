@@ -14,13 +14,14 @@
 4. 警报标准按目标自己的日波动换算：类别默认值 × 日波动 / 默认值针对的日波动（suggest_rapid / suggest_day）；
 5. 方案里写明数字、样本天数、候选从哪来、没选上的是谁，读者确认后才写入。
 
-阈值是经验值（2026-10-23 用 LITE / SKHY 实测校准，见 CLAUDE.md 决策 19），不是统计检验；样本短时会注明。
+阈值是经验值（2026-10-23 用 LITE / SKHY 实测校准，见 docs/decisions.md 决策 19），不是统计检验；样本短时会注明。
 """
 
 from __future__ import annotations
 
 import logging
 import re
+from collections import Counter
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
@@ -28,7 +29,8 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import pandas as pd
 
-from tickersentinel.config import DEFAULT_THEME, Settings, _infer_class, is_us_symbol
+from tickersentinel.config import DEFAULT_THEME, FOREIGN_SUFFIXES, Settings, _infer_class, exchange_of, is_us_symbol
+from tickersentinel.detect.basket import basket_daily
 from tickersentinel.detect.baseline import robust_std
 from tickersentinel.sources.base import PriceSource, SourceError
 from tickersentinel.sources.peer_candidates import (
@@ -43,6 +45,7 @@ from tickersentinel.timeutil import utcnow
 
 if TYPE_CHECKING:
     from tickersentinel.llm.client import LLMClient
+    from pathlib import Path
 
 log = logging.getLogger(__name__)
 
@@ -124,6 +127,9 @@ class Pick:
     n: int = 0  # 样本天数
     note: str = ""
     chosen: bool = True
+    # 夜间信号单独成组（同一交易所只有它一只）时用的警报标准，按它自己的日波动换算：{} = 和海外股票默认一样，不写；
+    # None = 没算过（没有日线、旧版存下的待确认方案），退回 Proposal.overnight_alert
+    alert: dict[str, Any] | None = None
 
 
 @dataclass
@@ -149,7 +155,7 @@ class Proposal:
     indicators: list[dict[str, Any]] = field(default_factory=list)  # MacroIndicator 字段
     day_pct: list[float] = field(default_factory=list)  # 建议的全天累计档位；空 = 用类别默认
     rapid: dict[int, float] = field(default_factory=dict)  # 建议的急涨急跌下限；空 = 用类别默认
-    overnight_alert: dict[str, Any] | None = None  # 夜间信号（或它们的篮子）按日波动换算的警报标准；和默认一样时为空
+    overnight_alert: dict[str, Any] | None = None  # 夜间篮子（同一交易所 ≥ 2 只）按篮子的日波动换算的警报标准；和默认一样时为空
     notes: list[str] = field(default_factory=list)
     sources: dict[str, list[str]] = field(default_factory=dict)
     created: str = ""
@@ -202,8 +208,19 @@ class Proposal:
         if isinstance(oa, dict) and oa.get("rapid_pct"):
             d["overnight_alert"] = {**oa, "rapid_pct": {int(k): float(v) for k, v in oa["rapid_pct"].items()}}
         for kind in ("peers", "overnight", "catalysts", "rejected"):
-            d[kind] = [Pick(**p) for p in d.get(kind) or []]
+            d[kind] = [Pick(**{**p, "alert": _alert_from_json(p.get("alert"))}) for p in d.get(kind) or []]
         return cls(**d)
+
+
+def _alert_from_json(a: Any) -> dict[str, Any] | None:
+    if isinstance(a, dict) and a.get("rapid_pct"):
+        return {**a, "rapid_pct": {int(k): float(v) for k, v in a["rapid_pct"].items()}}
+    return a
+
+
+def single_alert(p: Proposal, pick: Pick) -> dict[str, Any] | None:
+    """单独成组的夜间信号写进主题文件的 alert：按它自己的日波动；没算过的退回 overnight_alert（旧版的待确认方案）。"""
+    return pick.alert if pick.alert is not None else p.overnight_alert
 
 
 # ───────── 打分（纯函数，离线可测） ─────────
@@ -334,6 +351,22 @@ def basket_series(r: pd.DataFrame, members: list[str]) -> pd.Series | None:
     return r[cols].mean(axis=1, skipna=True) if len(cols) >= 2 else None
 
 
+# 不支持的海外交易所（Yahoo 后缀）：config.FOREIGN_SUFFIXES 之外，is_us_symbol 会把它们当成美股。这里只为提名时剔除并说明，
+# 不改 is_us_symbol（欧洲收盘在美股开盘之后，做不了夜间信号；也没有交易日历和行情路由）
+UNSUPPORTED_SUFFIXES = (".AS", ".PA", ".DE", ".F", ".L", ".SW", ".MI", ".MC", ".BR", ".LS", ".ST", ".HE", ".CO", ".OL", ".VI",
+                        ".IR", ".WA", ".PR", ".AT", ".IS", ".AX", ".NZ", ".TO", ".V", ".NS", ".BO", ".SI", ".KL", ".BK", ".JK",
+                        ".SA", ".MX", ".TA", ".JO")
+
+
+def _supported_text() -> str:
+    return " / ".join(x for x in FOREIGN_SUFFIXES if x.startswith("."))
+
+
+def unsupported_exchange(symbol: str) -> bool:
+    """代码带的是不支持的交易所后缀（ASML.AS、SAP.DE、RR.L……）。美股股份类别的写法（BRK.B、BRK-B）不在名单里，不受影响。"""
+    return str(symbol).strip().upper().endswith(UNSUPPORTED_SUFFIXES)
+
+
 # ───────── 大模型给候选 ─────────
 
 SCOPE_SCHEMA: dict = {
@@ -365,8 +398,9 @@ def scope_system() -> str:
 - theme_key：板块的英文短名，小写字母 / 数字 / 连字符，如 optics、gold-miners；theme_name：中文板块名（4–8 字）；focus：一句话描述领域；
 - company_queries：这家公司自己的新闻检索词，按语言 {"en": [...], "zh": [...]}（必要时加 "ko" / "ja"），每种 1–2 个；
 - us_peers：美股同业（主营相同、通常同涨同跌），最多 8 个；
-- overseas：海外上市的对应公司或核心同业（同一条产业链、在亚洲 / 欧洲交易），代码用 Yahoo Finance 格式并带交易所后缀
-  （.SS / .SZ 上海深圳、.HK 香港、.KS 首尔、.T 东京、.TW / .TWO 台湾、.AS 阿姆斯特丹……），最多 5 个；
+- overseas：在亚洲上市的对应公司或核心同业（同一条产业链、美股开盘前已收盘），代码用 Yahoo Finance 格式并带交易所后缀，
+  只支持 .SS / .SZ 上海深圳、.HK 香港、.KS / .KQ 首尔、.T 东京、.TW / .TWO 台湾，最多 5 个；欧洲等其他交易所上市的不要给
+  （收盘在美股开盘之后，做不了夜间信号，系统也不支持）；
 - catalysts：大客户、主要供应商或风向标公司（平时不一定同涨同跌，但财报会影响这个板块），美股代码，最多 8 个；
 - news：板块新闻检索词，按语言，每种 2–3 个，写行业关键词，不要写公司名；
 - indicators：和这个板块特别相关的市场指标（汇率、商品期货、海外指数），Yahoo Finance 代码，最多 2 个，没有就给空列表。
@@ -551,14 +585,21 @@ async def propose(settings: Settings, symbol: str, prices: PriceSource, *, llm: 
                  for x in _items(data, k)}
     llm_why = {str(x["symbol"]).strip().upper(): str(x.get("why") or "") for k in ("us_peers", "overseas", "catalysts")
                for x in _items(data, k)}
+    # 欧洲等不支持的交易所（is_us_symbol 会当成美股）：不进任何一类候选，写进说明（scope-10）
+    unsupported = list(dict.fromkeys(str(s).strip().upper() for s in [
+        *similar, *finnhub, *industry, *(x["symbol"] for k in ("us_peers", "overseas", "catalysts") for x in _items(data, k))]
+        if s and unsupported_exchange(s)))
+    if unsupported:
+        notes.append(f"暂不支持这些交易所的代码，已去掉：{'、'.join(unsupported)}（夜间信号只支持 {_supported_text()}）")
     us_c = list(dict.fromkeys(s.upper() for s in [*similar, *finnhub, *industry, *(x["symbol"] for x in _items(data, "us_peers"))]
-                              if s and is_us_symbol(s) and s.upper() != sym))
+                              if s and is_us_symbol(s) and not unsupported_exchange(s) and s.upper() != sym))
     # 海外候选：大模型给的 + 相似股票里的海外代码 + 已有主题里整理过的海外代码（大模型每次给的不一样，这些是稳定的候选）
     curated = [c for t in u.themes.values() for c in [*t.overnight, *t.peers] if not is_us_symbol(c)]
     os_c = list(dict.fromkeys(s.strip().upper() for s in [*(x["symbol"] for x in _items(data, "overseas")), *similar, *curated]
                               if s and not is_us_symbol(s) and not s.upper().endswith(("=X", "=F")) and not s.startswith("^")))
     cat_c = list(dict.fromkeys(str(x["symbol"]).strip().upper() for x in _items(data, "catalysts")
-                               if is_us_symbol(str(x["symbol"])) and str(x["symbol"]).strip().upper() not in (sym, *u.symbols)))
+                               if is_us_symbol(str(x["symbol"])) and not unsupported_exchange(x["symbol"])
+                               and str(x["symbol"]).strip().upper() not in (sym, *u.symbols)))
     # 板块指标只要汇率（=X）、期货（=F）、指数（^）：股票和 ETF 已经在同业 / 基准里了
     ind_c = [x for x in _items(data, "indicators")
              if str(x["symbol"]).strip().upper().endswith(("=X", "=F")) or str(x["symbol"]).strip().startswith("^")][:MAX_INDICATORS]
@@ -682,29 +723,45 @@ async def propose(settings: Settings, symbol: str, prices: PriceSource, *, llm: 
     else:
         prop.benchmark = best_etf
     # 夜间信号
-    night_sig: list[float] = []
+    d_rapid, d_day, ref = class_rules(settings, "foreign_equity")
+
+    def by_sigma(sg: float | None) -> dict[str, Any] | None:
+        """日波动 → 和海外股票默认不一样的那几项；没有日波动时 None。"""
+        if sg is None:
+            return None
+        return {k: v for k, v, d in (("rapid_pct", suggest_rapid(sg, d_rapid, ref), d_rapid),
+                                     ("day_pct", suggest_day(sg, d_day, ref), d_day)) if v != d}
+
     for s in os_c:
         pc, follow, n = overnight_signal(daily, sym, s)
         name = label(s)
         if pc is None:
-            prop.rejected.append(Pick(s, name, None, n, note=f"样本不足（{n} 天）", chosen=False))
+            prop.rejected.append(Pick(s, name, None, n, note=f"样本不足（{n} 天）", chosen=False,
+                                      alert=by_sigma(daily_sigma(r[s]) if s in r else None)))
             continue
-        pick = Pick(s, name, pc, n, note=llm_why.get(s, ""))
+        # 每只按自己的日波动换算一份（单独成组时用；读者“加上”加回的候选也有）
+        pick = Pick(s, name, pc, n, note=llm_why.get(s, ""), alert=by_sigma(daily_sigma(r[s]) if s in r else None))
         if follow is not None:
             pick.note = (pick.note + "；" if pick.note else "") + f"跟随美股前一天 {follow:+.2f}"
         if pc >= OVERNIGHT_MIN and len(prop.chosen("overnight")) < MAX_OVERNIGHT:
             prop.overnight.append(pick)
-            if (sg := daily_sigma(r[s])) is not None:
-                night_sig.append(sg)
         else:
             pick.chosen = False
             prop.rejected.append(pick)
-    if night_sig:  # 夜间信号（或它们的篮子）的阈值按它们自己的日波动换算；和海外股票默认一样就不写
-        d_rapid, d_day, ref = class_rules(settings, "foreign_equity")
-        sg = float(np.mean(night_sig))
-        alert = {k: v for k, v, d in (("rapid_pct", suggest_rapid(sg, d_rapid, ref), d_rapid),
-                                      ("day_pct", suggest_day(sg, d_day, ref), d_day)) if v != d}
-        prop.overnight_alert = alert or None
+    # 夜间篮子（同一交易所 ≥ 2 只）的阈值按篮子（成分等权，和检测、tsen scope tune 同一口径）的日波动换算（scope-9）。
+    # 主题文件只有一个 overnight_alert：几个交易所都成篮子时取各篮子日波动的平均。和海外股票默认一样就不写
+    groups: dict[str, list[str]] = {}
+    for x in prop.chosen("overnight"):
+        if (ex := exchange_of(x.symbol)) is not None:
+            groups.setdefault(ex, []).append(x.symbol)
+    basket_sig = []
+    for members in groups.values():
+        if len(members) >= 2 and (b := basket_daily(daily, members)) is not None:
+            br = log_returns({"basket": b})
+            if "basket" in br and (sg := daily_sigma(br["basket"])) is not None:
+                basket_sig.append(sg)
+    if basket_sig:
+        prop.overnight_alert = by_sigma(float(np.mean(basket_sig))) or None
     # 催化剂：不按相关性筛（残差相关只供参考）。日常联动弱、但大模型认为是大客户 / 供应商的放在这里，不再列进“没选上”
     for s in cat_c[:MAX_CATALYSTS]:
         if s in chosen_us:
@@ -753,7 +810,6 @@ def alert_text(alert: dict[str, Any]) -> str:
 
 
 def render_proposal(p: Proposal, settings: Settings) -> str:
-    u = settings.universe
     sig = f"，日波动 σ≈{p.sigma_pct:.1f}%" if p.sigma_pct else ""
     lines = [f"**新增持仓 {p.symbol}**（{p.name}{sig}）"]
     if p.asset_class != "us_equity":
@@ -781,8 +837,13 @@ def render_proposal(p: Proposal, settings: Settings) -> str:
             lines.append(f"- 默认不选（联动偏弱或名额已满，回复“加上 代码”可以加回）：{_picks(weak)}")
         if p.chosen("overnight"):
             lines.append(f"- 夜间信号：{_picks(p.chosen('overnight'))}（对 {p.symbol} 次日开盘跳空的偏相关，剔除前一天涨跌）")
-            if p.overnight_alert:
-                lines.append(f"  - 警报标准按它们的日波动换算：{alert_text(p.overnight_alert)}")
+            night = p.chosen("overnight")
+            by_ex = Counter(exchange_of(x.symbol) for x in night)
+            if p.overnight_alert and any(n >= 2 for ex, n in by_ex.items() if ex):
+                lines.append(f"  - 同一交易所的几只合成篮子触发，警报标准按篮子的日波动换算：{alert_text(p.overnight_alert)}")
+            for x in night:
+                if by_ex.get(exchange_of(x.symbol), 0) < 2 and (own := single_alert(p, x)):
+                    lines.append(f"  - {x.symbol} 按自己的日波动换算警报标准：{alert_text(own)}")
         if p.chosen("catalysts"):
             lines.append(f"- 相关公司（财报进事件日历、归因时对照）：{'、'.join(x.name or x.symbol for x in p.chosen('catalysts'))}")
         if p.rejected:

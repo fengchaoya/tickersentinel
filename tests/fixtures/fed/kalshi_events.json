@@ -1,0 +1,281 @@
+{
+ "cursor": "",
+ "events": [
+  {
+   "event_ticker": "KXFEDDECISION-26DEC",
+   "series_ticker": "KXFEDDECISION",
+   "strike_date": "2026-12-09T19:00:00Z",
+   "sub_title": "On Dec 9, 2026",
+   "title": "Fed decision in Dec 2026?",
+   "markets": [
+    {
+     "ticker": "KXFEDDECISION-26DEC-C26",
+     "event_ticker": "KXFEDDECISION-26DEC",
+     "yes_sub_title": "Cut >25bps",
+     "close_time": "2026-12-09T18:59:00Z",
+     "yes_bid_dollars": "0.0000",
+     "yes_ask_dollars": "0.0100",
+     "last_price_dollars": "0.0100",
+     "volume_fp": "241061.30",
+     "open_interest_fp": "232723.00",
+     "status": "active"
+    },
+    {
+     "ticker": "KXFEDDECISION-26DEC-C25",
+     "event_ticker": "KXFEDDECISION-26DEC",
+     "yes_sub_title": "Cut 25bps",
+     "close_time": "2026-12-09T18:59:00Z",
+     "yes_bid_dollars": "0.0000",
+     "yes_ask_dollars": "0.0200",
+     "last_price_dollars": "0.0200",
+     "volume_fp": "574568.75",
+     "open_interest_fp": "527631.32",
+     "status": "active"
+    },
+    {
+     "ticker": "KXFEDDECISION-26DEC-H0",
+     "event_ticker": "KXFEDDECISION-26DEC",
+     "yes_sub_title": "Fed maintains rate",
+     "close_time": "2026-12-09T18:59:00Z",
+     "yes_bid_dollars": "0.2400",
+     "yes_ask_dollars": "0.2500",
+     "last_price_dollars": "0.2500",
+     "volume_fp": "1253474.01",
+     "open_interest_fp": "597599.53",
+     "status": "active"
+    },
+    {
+     "ticker": "KXFEDDECISION-26DEC-H25",
+     "event_ticker": "KXFEDDECISION-26DEC",
+     "yes_sub_title": "Hike 25bps",
+     "close_time": "2026-12-09T18:59:00Z",
+     "yes_bid_dollars": "0.7600",
+     "yes_ask_dollars": "0.7700",
+     "last_price_dollars": "0.7600",
+     "volume_fp": "1325057.39",
+     "open_interest_fp": "797170.47",
+     "status": "active"
+    },
+    {
+     "ticker": "KXFEDDECISION-26DEC-H26",
+     "event_ticker": "KXFEDDECISION-26DEC",
+     "yes_sub_title": "Hike >25bps",
+     "close_time": "2026-12-09T18:59:00Z",
+     "yes_bid_dollars": "0.0100",
+     "yes_ask_dollars": "0.0200",
+     "last_price_dollars": "0.0200",
+     "volume_fp": "968217.29",
+     "open_interest_fp": "820302.79",
+     "status": "active"
+    }
+   ]
+  },
+  {
+   "event_ticker": "KXFEDDECISION-27JAN",
+   "series_ticker": "KXFEDDECISION",
+   "strike_date": "2027-01-27T19:00:00Z",
+   "sub_title": "On Jan 27, 2027",
+   "title": "Fed decision in Jan 2027?",
+   "markets": [
+    {
+     "ticker": "KXFEDDECISION-27JAN-C26",
+     "event_ticker": "KXFEDDECISION-27JAN",
+     "yes_sub_title": "Cut >25bps",
+     "close_time": "2027-01-27T18:59:00Z",
+     "yes_bid_dollars": "0.0000",
+     "yes_ask_dollars": "0.0100",
+     "last_price_dollars": "0.0100",
+     "volume_fp": "18854.70",
+     "open_interest_fp": "16326.17",
+     "status": "active"
+    },
+    {
+     "ticker": "KXFEDDECISION-27JAN-C25",
+     "event_ticker": "KXFEDDECISION-27JAN",
+     "yes_sub_title": "Cut 25bps",
+     "close_time": "2027-01-27T18:59:00Z",
+     "yes_bid_dollars": "0.0200",
+     "yes_ask_dollars": "0.0300",
+     "last_price_dollars": "0.0300",
+     "volume_fp": "40614.36",
+     "open_interest_fp": "26057.42",
+     "status": "active"
+    },
+    {
+     "ticker": "KXFEDDECISION-27JAN-H0",
+     "event_ticker": "KXFEDDECISION-27JAN",
+     "yes_sub_title": "Fed maintains rate",
+     "close_time": "2027-01-27T18:59:00Z",
+     "yes_bid_dollars": "0.7400",
+     "yes_ask_dollars": "0.7500",
+     "last_price_dollars": "0.7500",
+     "volume_fp": "83409.88",
+     "open_interest_fp": "37439.50",
+     "status": "active"
+    },
+    {
+     "ticker": "KXFEDDECISION-27JAN-H25",
+     "event_ticker": "KXFEDDECISION-27JAN",
+     "yes_sub_title": "Hike 25bps",
+     "close_time": "2027-01-27T18:59:00Z",
+     "yes_bid_dollars": "0.2000",
+     "yes_ask_dollars": "0.2100",
+     "last_price_dollars": "0.2000",
+     "volume_fp": "204727.56",
+     "open_interest_fp": "38338.08",
+     "status": "active"
+    },
+    {
+     "ticker": "KXFEDDECISION-27JAN-H26",
+     "event_ticker": "KXFEDDECISION-27JAN",
+     "yes_sub_title": "Hike >25bps",
+     "close_time": "2027-01-27T18:59:00Z",
+     "yes_bid_dollars": "0.0100",
+     "yes_ask_dollars": "0.0200",
+     "last_price_dollars": "0.0200",
+     "volume_fp": "20675.04",
+     "open_interest_fp": "19626.20",
+     "status": "active"
+    }
+   ]
+  },
+  {
+   "event_ticker": "KXFEDDECISION-27MAR",
+   "series_ticker": "KXFEDDECISION",
+   "strike_date": "2027-03-17T18:00:00Z",
+   "sub_title": "On Mar 17, 2027",
+   "title": "Fed decision in Mar 2027?",
+   "markets": [
+    {
+     "ticker": "KXFEDDECISION-27MAR-C26",
+     "event_ticker": "KXFEDDECISION-27MAR",
+     "yes_sub_title": "Cut >25bps",
+     "close_time": "2027-03-17T17:59:00Z",
+     "yes_bid_dollars": "0.0100",
+     "yes_ask_dollars": "0.0200",
+     "last_price_dollars": "0.0200",
+     "volume_fp": "8234.88",
+     "open_interest_fp": "5604.08",
+     "status": "active"
+    },
+    {
+     "ticker": "KXFEDDECISION-27MAR-C25",
+     "event_ticker": "KXFEDDECISION-27MAR",
+     "yes_sub_title": "Cut 25bps",
+     "close_time": "2027-03-17T17:59:00Z",
+     "yes_bid_dollars": "0.0200",
+     "yes_ask_dollars": "0.0600",
+     "last_price_dollars": "0.0500",
+     "volume_fp": "11460.70",
+     "open_interest_fp": "8529.15",
+     "status": "active"
+    },
+    {
+     "ticker": "KXFEDDECISION-27MAR-H0",
+     "event_ticker": "KXFEDDECISION-27MAR",
+     "yes_sub_title": "Fed maintains rate",
+     "close_time": "2027-03-17T17:59:00Z",
+     "yes_bid_dollars": "0.5200",
+     "yes_ask_dollars": "0.5500",
+     "last_price_dollars": "0.5500",
+     "volume_fp": "28894.83",
+     "open_interest_fp": "20637.08",
+     "status": "active"
+    },
+    {
+     "ticker": "KXFEDDECISION-27MAR-H25",
+     "event_ticker": "KXFEDDECISION-27MAR",
+     "yes_sub_title": "Hike 25bps",
+     "close_time": "2027-03-17T17:59:00Z",
+     "yes_bid_dollars": "0.3500",
+     "yes_ask_dollars": "0.3800",
+     "last_price_dollars": "0.3800",
+     "volume_fp": "45015.42",
+     "open_interest_fp": "31757.66",
+     "status": "active"
+    },
+    {
+     "ticker": "KXFEDDECISION-27MAR-H26",
+     "event_ticker": "KXFEDDECISION-27MAR",
+     "yes_sub_title": "Hike >25bps",
+     "close_time": "2027-03-17T17:59:00Z",
+     "yes_bid_dollars": "0.0100",
+     "yes_ask_dollars": "0.0300",
+     "last_price_dollars": "0.0200",
+     "volume_fp": "8970.28",
+     "open_interest_fp": "6646.59",
+     "status": "active"
+    }
+   ]
+  },
+  {
+   "event_ticker": "KXFEDDECISION-27APR",
+   "series_ticker": "KXFEDDECISION",
+   "strike_date": "2027-04-28T18:00:00Z",
+   "sub_title": "On Apr 28, 2027",
+   "title": "Fed decision in Apr 2027?",
+   "markets": [
+    {
+     "ticker": "KXFEDDECISION-27APR-C26",
+     "event_ticker": "KXFEDDECISION-27APR",
+     "yes_sub_title": "Cut >25bps",
+     "close_time": "2027-04-28T17:59:00Z",
+     "yes_bid_dollars": "0.0300",
+     "yes_ask_dollars": "0.0600",
+     "last_price_dollars": "0.0400",
+     "volume_fp": "4478.49",
+     "open_interest_fp": "2522.69",
+     "status": "active"
+    },
+    {
+     "ticker": "KXFEDDECISION-27APR-C25",
+     "event_ticker": "KXFEDDECISION-27APR",
+     "yes_sub_title": "Cut 25bps",
+     "close_time": "2027-04-28T17:59:00Z",
+     "yes_bid_dollars": "0.1000",
+     "yes_ask_dollars": "0.1100",
+     "last_price_dollars": "0.1000",
+     "volume_fp": "8739.72",
+     "open_interest_fp": "6239.84",
+     "status": "active"
+    },
+    {
+     "ticker": "KXFEDDECISION-27APR-H0",
+     "event_ticker": "KXFEDDECISION-27APR",
+     "yes_sub_title": "Fed maintains rate",
+     "close_time": "2027-04-28T17:59:00Z",
+     "yes_bid_dollars": "0.5600",
+     "yes_ask_dollars": "0.5700",
+     "last_price_dollars": "0.5700",
+     "volume_fp": "23341.77",
+     "open_interest_fp": "7184.56",
+     "status": "active"
+    },
+    {
+     "ticker": "KXFEDDECISION-27APR-H25",
+     "event_ticker": "KXFEDDECISION-27APR",
+     "yes_sub_title": "Hike 25bps",
+     "close_time": "2027-04-28T17:59:00Z",
+     "yes_bid_dollars": "0.0900",
+     "yes_ask_dollars": "0.1400",
+     "last_price_dollars": "0.1400",
+     "volume_fp": "69026.19",
+     "open_interest_fp": "59265.93",
+     "status": "active"
+    },
+    {
+     "ticker": "KXFEDDECISION-27APR-H26",
+     "event_ticker": "KXFEDDECISION-27APR",
+     "yes_sub_title": "Hike >25bps",
+     "close_time": "2027-04-28T17:59:00Z",
+     "yes_bid_dollars": "0.0100",
+     "yes_ask_dollars": "0.0200",
+     "last_price_dollars": "0.0200",
+     "volume_fp": "23535.74",
+     "open_interest_fp": "1010.51",
+     "status": "active"
+    }
+   ]
+  }
+ ]
+}

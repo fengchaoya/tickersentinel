@@ -166,7 +166,7 @@ def test_job_labels():
 async def test_pages_render_with_nav_token_and_static(settings):
     ctx = make_ctx(settings, now=NOW, mode="preview")
     async with client(ctx) as c:
-        for path, title in (("/", "总览"), ("/alerts", "异动"), ("/calendar", "日历")):
+        for path, title in (("/", "总览"), ("/alerts", "异动"), ("/briefs", "简报"), ("/calendar", "日历")):
             r = await c.get(path)
             assert r.status_code == 200, path
             assert f'content="{ctx.token}"' in r.text and title in r.text
@@ -174,7 +174,7 @@ async def test_pages_render_with_nav_token_and_static(settings):
         missing = await c.get("/no-such-page")
         assert missing.status_code == 404 and "页面不存在" in missing.text
         assert (await c.get("/api/nope")).status_code == 404
-        for path in ("/static/css/app.css", "/static/js/app.js", "/static/vendor/htmx.min.js",
+        for path in ("/static/css/app.css", "/static/js/app.js", "/static/css/briefs.css", "/static/js/briefs.js", "/static/vendor/htmx.min.js",
                      "/static/vendor/lightweight-charts.standalone.production.js", "/static/manifest.webmanifest"):
             assert (await c.get(path)).status_code == 200, path
 
@@ -193,6 +193,44 @@ async def test_embedded_start_reports_why_not(settings, monkeypatch):
         s.listen()
         settings.web.port = s.getsockname()[1]
         assert "被占用" in await server.start_embedded(ctx)
+
+
+def test_probe_ignores_proxy_env(monkeypatch):
+    """webcore-4：探测“端口上是不是自己的网页”不走 http_proxy（没配 no_proxy 时回环地址也会交给代理，代理没开就误判成被占用）。"""
+    import http.server
+    import socket
+    import threading
+
+    from tickersentinel.web import server
+    from tickersentinel.web.factory import APP_ID
+
+    class Ping(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = json.dumps({"app": APP_ID, "mode": "embedded"}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    with socket.socket() as s:  # 一个没人监听的端口当“代理”：请求交给它就连不上
+        s.bind(("127.0.0.1", 0))
+        dead = s.getsockname()[1]
+    for var in ("no_proxy", "NO_PROXY"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("http_proxy", f"http://127.0.0.1:{dead}")
+    monkeypatch.setenv("HTTP_PROXY", f"http://127.0.0.1:{dead}")
+    httpd = http.server.HTTPServer(("127.0.0.1", 0), Ping)
+    t = threading.Thread(target=httpd.serve_forever, daemon=True)
+    t.start()
+    try:
+        assert server.probe("127.0.0.1", httpd.server_address[1]) == {"app": APP_ID, "mode": "embedded"}
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
 
 
 async def test_embedded_server_starts_and_stops(settings):
@@ -215,3 +253,101 @@ async def test_embedded_server_starts_and_stops(settings):
     finally:
         await handle.stop()
     assert handle.task.done()
+
+
+# ───────── 前端：对比度、时钟、运行状态（没有浏览器测试：CSS 按变量算，JS 只核对关键写法） ─────────
+
+
+def _static(rel: str) -> str:
+    from pathlib import Path
+
+    import tickersentinel.web as web
+
+    return (Path(web.__file__).parent / "static" / rel).read_text(encoding="utf-8")
+
+
+def _css_blocks(css: str) -> dict[str, dict[str, str]]:
+    """app.css 里三处主题变量：浅色（:root）、跟随系统的深色、手动深色。"""
+    import re
+
+    def grab(start: str) -> dict[str, str]:
+        body = css[css.index(start):]
+        body = body[body.index("{") + 1:]
+        if start.startswith("@media"):
+            body = body[body.index("{") + 1:]
+        return dict(re.findall(r"(--[\w-]+):\s*([^;]+);", body[:body.index("}")]))
+
+    return {"light": grab(":root {"), "auto-dark": grab("@media (prefers-color-scheme: dark)"), "dark": grab(':root[data-theme="dark"] {')}
+
+
+def _rgb(v: str) -> tuple[tuple[float, ...], float]:
+    import re
+
+    v = v.strip()
+    if v.startswith("#"):
+        h = v[1:]
+        return tuple(float(int(h[i:i + 2], 16)) for i in (0, 2, 4)), 1.0
+    m = re.fullmatch(r"rgba\((\d+),\s*(\d+),\s*(\d+),\s*([\d.]+)\)", v)
+    assert m, v
+    return (float(m[1]), float(m[2]), float(m[3])), float(m[4])
+
+
+def _contrast(fg: str, bg: str, base: str) -> float:
+    """WCAG 2.x 对比度；半透明的底色按 alpha 混到 base 上。"""
+    def solid(v):
+        c, a = _rgb(v)
+        if a >= 1:
+            return c
+        b, _ = _rgb(base)
+        return tuple(a * x + (1 - a) * y for x, y in zip(c, b))
+
+    def lum(c):
+        c = [x / 255 for x in c]
+        c = [x / 12.92 if x <= 0.04045 else ((x + 0.055) / 1.055) ** 2.4 for x in c]
+        return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+
+    hi, lo = sorted([lum(solid(fg)), lum(solid(bg))], reverse=True)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def test_small_text_colors_meet_wcag_aa():
+    """frontother-6：主按钮的字、琥珀色警示条、涨跌数字对它们的底色都 ≥ 4.5:1（浅色、跟随系统的深色、手动深色三套）。"""
+    css = _static("css/app.css")
+    blocks = _css_blocks(css)
+    for theme, v in blocks.items():
+        for fg, bg, base in [("--on-accent", "--accent", "--panel"),
+                             ("--amber-text", "--amber-soft", "--panel"), ("--amber-text", "--amber-soft", "--bg"),
+                             ("--green", "--panel", "--panel"), ("--green", "--panel-2", "--panel"),
+                             ("--red", "--panel", "--panel"), ("--red", "--panel-2", "--panel")]:
+            ratio = _contrast(v[fg], v[bg], v[base])
+            assert ratio >= 4.5, (theme, fg, bg, round(ratio, 2))
+    assert blocks["auto-dark"] == blocks["dark"]  # 两套深色一致
+    # 用到这些变量的地方：不再写死白字、警示文字不再直接用 --amber
+    assert ".btn-primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }" in css
+    assert ".banner-warn { background: var(--amber-soft); color: var(--amber-text);" in css
+    assert ".ov-unread.alert { color: var(--on-accent);" in _static("css/overview.css")
+    cal = _static("css/calendar.css")
+    assert ".cal-alert { background: var(--amber-soft); color: var(--amber-text);" in cal
+    assert "color: #fff" not in cal
+
+
+def test_overview_clock_recomputes_tz_abbr_each_tick():
+    """frontother-5：时钟的时区缩写每次按当前时刻用 Intl 重算（跨过夏令时切换后 CDT → CST），取不到大写缩写时才沿用服务器给的。"""
+    js = _static("js/overview.js")
+    clock = js[js.index("// ── 时钟"):js.index("// ── 选项卡")]
+    assert 'timeZoneName: "short"' in clock
+    tick = clock[clock.index("var tick = function"):]
+    assert "abbrNow(now)" in tick and '(tzAbbr ? " " + tzAbbr' not in tick
+
+
+def test_status_dot_shows_server_down():
+    """frontother-7：顶栏运行状态的轮询连不上 / 5xx 时换成红点“网页服务连不上”（用 DOM 接口写），提示不每 30 秒弹一次。"""
+    js = _static("js/app.js")
+    assert 'closest("#status-dot")' in js
+    mark = js[js.index("function markStatusDown"):js.index('document.addEventListener("htmx:afterRequest"')]
+    assert "dot dot-bad" in mark and "网页服务连不上" in mark and "innerHTML" not in mark
+    send = js[js.index('document.addEventListener("htmx:sendError"'):]
+    send = send[:send.index("});")]
+    assert "markStatusDown(" in send and "if (statusDown) return;" in send
+    resp = js[js.index('document.addEventListener("htmx:responseError"'):]
+    assert resp.index("inStatusDot(elt)") < resp.index("toast(")

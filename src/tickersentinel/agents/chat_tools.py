@@ -23,10 +23,14 @@ import time
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
+from zoneinfo import ZoneInfo
 
-from tickersentinel.agents.render import alert_benchmark, link, macro_prompt_lines, sector_judgment, short_source
-from tickersentinel.config import BASKET_PREFIX, is_us_symbol
+from tickersentinel.agents.render import (
+    alert_benchmark, filing_label, item_time, link, macro_prompt_lines, sector_judgment, short_source,
+)
+from tickersentinel.config import BASKET_PREFIX, exchange_of, is_us_symbol
 from tickersentinel.detect.basket import add_baskets
+from tickersentinel.detect.splits import adjust_splits
 from tickersentinel.detect.baseline import (
     Baseline,
     SessionContext,
@@ -58,7 +62,7 @@ log = logging.getLogger(__name__)
 
 TOOL_TIMEOUT = 60.0  # 单个工具的超时（秒）：yfinance 偶尔很慢，不能让读者一直等
 MAX_NEWS = 10
-MAX_FILINGS = 4  # search_news 里留给 SEC 公告的名额（包含在 MAX_NEWS 之内）
+MAX_FILINGS = 4  # search_news 里留给公告（SEC / DART）的名额（包含在 MAX_NEWS 之内）
 MAX_ALERTS = 15
 MAX_EVENTS = 40  # 加入宏观日程后，两周内常有 30 多条
 DAILY_CACHE_SECONDS = 900  # β 用的日线在盘中不会变，缓存 15 分钟，连续追问时少一次下载
@@ -68,8 +72,29 @@ _SPLIT = re.compile(r"[,，、;；\s]+")
 _HANGUL = re.compile(r"[가-힯]")
 _CJK = re.compile(r"[一-鿿]")
 # 新闻编号：[n3]、【n3】、[n1, n2]，以及模型偶尔写成的 [**n7**]（实测 qwen3.8-27b 会这样加粗）
-_MD_URL_LINK = re.compile(r"\[([^\]\n]*)\]\(\s*https?://[^)\s]*\s*\)")
-_BARE_URL = re.compile(r"\(?<?https?://[^\s)>\]，。；、]+>?\)?")
+# 模型自己写的 Markdown 链接：目标像网址就算——任意协议（https:、javascript:）、www. 开头、或带域名后缀（evil.com/x）；
+# “[n3](路透)” 这类括号注释不算
+_MD_URL_LINK = re.compile(
+    r"\[([^\]\n]*)\]\(\s*(?=[a-z][a-z0-9+.\-]*:|www[.．]|[^\s()]*[.．][a-z]{2,}(?![a-z0-9]))[^)\s]*\s*\)", re.I)
+_REF_TEXT = re.compile(r"\s*\**\s*n\d{1,3}(?:\s*[,，、]\s*n\d{1,3})*\s*\**\s*", re.I)
+# 裸网址（协议不分大小写）= 主机名 + 可选的端口 / 路径。
+# 主机名按“点分的标签”认：前面的标签可以是 Unicode 字母数字（IDN “美光.com”、全角“ｅｖｉｌ.com”），最后一个标签优先只认 ASCII
+# 字母数字——于是中文正文紧跟网址（“据https://a.com报道…”）时停在 com；最后一个标签本身是非 ASCII 的（“例子.中国”、
+# “ｅｖｉｌ．ｃｏｍ”），要后面紧跟分隔符（/ ? # : 空白、括号、中文标点）或结尾才算，避免整句吞掉（2026-11-22 审查 agents-3）。
+# 标签之间的点也认全角“．”（浏览器会当成点）；中文句号“。”不认，否则“网址https://a.com。下一句”无从下手。
+# 路径只认 RFC 3986 允许的 ASCII 字符（不含括号和方括号），末尾的 .,;:!?' 当作句子标点留下：
+# 用“非某些字符”的否定类时，中文正文紧跟网址会被整句吞掉
+_URL_PATH = r"[A-Za-z0-9\-._~:/?#@!$&'*+,;=%]*[A-Za-z0-9\-_~/#@$&*+=%]"
+_BARE_URL = re.compile(
+    r"\(?<?(?:https?://"
+    r"(?:[A-Za-z0-9\-._~!$&'*+,;=%:]+@)?"  # 用户名（“https://google.com@evil.com”）
+    r"|(?<![A-Za-z0-9.@/\-])(?=www[.．]))"  # 不带协议的 www. 域名（飞书会自动识别成链接）
+    r"(?:(?:[\w-]+[.．])*[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?"
+    r"|(?:[\w-]+[.．])+[^\W_][\w-]*(?=[/?#:\s()<>\[\]，。；、！？：（）【】「」『』《》]|$))"
+    rf"(?:[/?#:]{_URL_PATH}|/)?"
+    r">?\)?",
+    re.I,
+)
 _REF = re.compile(r"[\[【]\s*\**\s*(n\d{1,3}(?:\s*[,，、]\s*n\d{1,3})*)\s*\**\s*[\]】]", re.I)
 
 
@@ -137,14 +162,23 @@ def market_status(calendar: "MarketCalendar", now: datetime, tz) -> str:
     day = calendar.exchange_date(now)
     s = calendar.session(day)
     hhmm = lambda ts: f"{fmt_local(ts, tz, '%H:%M')} {tz_abbr(ts, tz)}"  # noqa: E731
+    zone = ZoneInfo(tz) if isinstance(tz, str) else tz
+    today = now.astimezone(zone).date()
+
+    def when(ts: datetime) -> str:
+        """“今天 / 明天 / 昨天 / MM-DD 周X”按读者本地的日期说：美东已是 11-19、芝加哥还是 11-18 晚上时，开盘是读者的“明天”。"""
+        d = (ts.astimezone(zone).date() - today).days
+        return {0: "今天", 1: "明天", -1: "昨天"}.get(d) or f"{fmt_local(ts, tz, '%m-%d')} {weekday_cn(ts, tz)}"
+
     if s is not None:
         if s.open <= now < s.close:
-            return f"盘中（{hhmm(s.close)} 收盘" + ("，今天提前收盘" if s.early_close else "") + "）"
+            close_day = "" if when(s.close) == "今天" else f"{when(s.close)} "
+            return f"盘中（{close_day}{hhmm(s.close)} 收盘" + ("，今天提前收盘" if s.early_close else "") + "）"
         if now < s.open:
             label = "盘前" if now.astimezone(ET).hour >= 4 else "未开盘"
-            return f"{label}（今天 {hhmm(s.open)} 开盘）"
+            return f"{label}（{when(s.open)} {hhmm(s.open)} 开盘）"
         if now.astimezone(ET).hour < 20:
-            return f"盘后（今天已于 {hhmm(s.close)} 收盘）"
+            return f"盘后（{when(s.close)}已于 {hhmm(s.close)} 收盘）"
     nxt = calendar.next_session(day + timedelta(days=1))
     label = "已收盘" if s is not None else "休市"
     return f"{label}（下一个交易日 {fmt_local(nxt.open, tz, '%m-%d')} {weekday_cn(nxt.open, tz)} {hhmm(nxt.open)} 开盘）"
@@ -168,7 +202,9 @@ class ChatTools:
         self.events = events
         self.calendar = calendar
         self.clock = clock
-        self._daily_cache: dict[tuple[str, ...], tuple[float, dict]] = {}
+        # 代码集合 → (monotonic 时刻, 取数时刻 UTC, 日线)。取数时刻用来判断缓存里当天那一行是不是收盘后取的
+        self._daily_cache: dict[tuple[str, ...], tuple[float, datetime, dict]] = {}
+        self._calendars: dict[str, Any] = {}  # 海外交易所的交易日历（get_intraday 查海外持仓时用）
 
     # ───────── 名称与代码 ─────────
 
@@ -201,13 +237,14 @@ class ChatTools:
                 return sym
         u = self.settings.universe
         names: list[tuple[str, str]] = []  # 公司名 / 显示名：允许部分匹配（“海力士” → SK海力士 ADR）
-        for inst in u.watchlist:
+        held_first = sorted(u.watchlist, key=lambda i: not i.holding)  # 持仓优先：“海力士”先对到持仓，不是只盯盘的 ADR / 正股
+        for inst in held_first:
             names += [(inst.symbol, n) for n in [inst.name, *inst.name.split()]]
         names += [(s, n) for s, n in self.all_names().items()]
         # 推送里显示的名称（“SK海力士(首尔)”）也认：事件用的公司名会把主上市代码并到持仓名下，不能只看那一份
         names += [(s, n) for th in u.themes.values() for s, n in th.names().items()]
         names += list(u.display_names.items())
-        terms = [(inst.symbol, q) for inst in u.watchlist for qs in inst.queries.values() for q in qs]
+        terms = [(inst.symbol, q) for inst in held_first for qs in inst.queries.values() for q in qs]
         for sym, n in [*names, *terms]:  # 检索词只做完全匹配：“NAND”“stock”这类词不能被当成某只股票
             if n and n.strip().lower() == low:
                 return sym
@@ -226,7 +263,6 @@ class ChatTools:
     # ───────── 工具定义 ─────────
 
     def specs(self) -> list[ToolSpec]:
-        u = self.settings.universe
         out: list[ToolSpec] = []
         if self.macro is not None:
             out.append(ToolSpec(
@@ -241,17 +277,18 @@ class ChatTools:
                 out.append(ToolSpec(
                     "get_intraday",
                     "查询某只美股今天（休市时为最近一个交易日）的走势：较昨收涨跌、最近 N 分钟涨跌，"
-                    f"各自拆成板块部分（β × {u.benchmark} 涨跌）和个股特异部分，并列出同业同期涨跌。"
+                    "各自拆成板块部分（β × 这只股票所属板块的基准涨跌，基准见结果的 benchmark 字段）和个股特异部分，并列出同业同期涨跌。"
+                    "海外持仓（如首尔的 .KS）按它自己交易所的时段给较昨收和最近 N 分钟的涨跌（当地货币），列出同一交易所的同业，不做板块拆分。"
                     "读者问“为什么涨 / 跌”“是板块带的还是个股的”“这半小时怎么了”时调用。",
                     {"type": "object", "properties": {
-                        "symbol": {"type": "string", "description": "美股代码或名称，如 MU"},
+                        "symbol": {"type": "string", "description": "美股代码或名称，如 MU；也可以是海外持仓，如 000660.KS"},
                         "minutes": {"type": "integer", "description": "最近多少分钟的窗口，默认 30（1–390）"},
                     }, "required": ["symbol"]},
                 ))
         if self.news is not None:
             out.append(ToolSpec(
                 "search_news",
-                "检索最近的新闻与公告（含 SEC 公告）。query 可以是持仓代码 / 名称——会自动用预设的中英韩检索词一起查，"
+                "检索最近的新闻与公告（含 SEC / DART 公告）。query 可以是持仓代码 / 名称——会自动用预设的中英韩检索词一起查，"
                 "不需要换语言或换写法重复检索；也可以是任意关键词（如 “HBM 价格”）。"
                 "读者问最近有什么新闻、某件事的进展、涨跌的可能原因时调用。结果带编号 [n1] [n2]…，回答引用时只写编号。",
                 {"type": "object", "properties": {
@@ -304,14 +341,18 @@ class ChatTools:
             lines.append("取不到：" + "、".join(snap.errors))
         return "\n".join(lines)
 
-    async def _daily(self, symbols: list[str]) -> dict:
+    async def _daily(self, symbols: list[str], fresh_after: datetime | None = None) -> dict:
+        """日线（β、昨收、已收盘交易日的官方收盘）。fresh_after：只认这个时刻之后取的缓存——盘中取的日线当天那一行
+        是“到当时为止”的价格，收盘后拿它换官方收盘会把盘中旧价当成收盘价。"""
         key = tuple(sorted(symbols))
         hit = self._daily_cache.get(key)
-        if hit and time.monotonic() - hit[0] < DAILY_CACHE_SECONDS:
-            return hit[1]
+        if (hit and time.monotonic() - hit[0] < DAILY_CACHE_SECONDS
+                and (fresh_after is None or hit[1] >= fresh_after)):
+            return hit[2]
         assert self.prices is not None
+        fetched_at = self.clock()
         data = await self.prices.daily_bars(symbols, lookback_days=self.settings.monitor.price.beta_lookback_days + 10)
-        self._daily_cache[key] = (time.monotonic(), data)
+        self._daily_cache[key] = (time.monotonic(), fetched_at, data)
         return data
 
     async def get_intraday(self, args: dict[str, Any]) -> str:
@@ -320,9 +361,11 @@ class ChatTools:
         sym = self.resolve(_str_arg(args, "symbol"))
         if sym is None:
             raise ValueError("需要 symbol（美股代码或名称）")
-        if not is_us_symbol(sym):
-            raise ValueError(f"{sym} 不是美股代码；盘中拆分只支持美股")
         minutes = _int_arg(args, "minutes", 30, 1, 390)
+        if not is_us_symbol(sym):
+            if exchange_of(sym) is None or sym not in u.symbols:
+                raise ValueError(f"{sym} 不是美股代码；盘中拆分只支持美股和海外持仓")
+            return await self._intraday_foreign(sym, minutes)
         now = self.clock()
         session = self.calendar.session_at(now)
         live = session is not None
@@ -337,10 +380,11 @@ class ChatTools:
         fetch = list(dict.fromkeys([sym, *(members or [bench]), *peers]))
         bars = await self.prices.intraday_bars(fetch, session.open, now if live else session.close)
         try:
-            daily = await self._daily(fetch)
+            daily = await self._daily(fetch, fresh_after=None if live else session.close)
         except SourceError as exc:  # 没有日线时退化为：没有昨收（只算窗口涨跌）、β 用默认值
             log.warning("盘中拆分取日线失败：%s", exc)
             daily = {}
+        bars = adjust_splits(bars, daily)  # 拆股前的分钟线换成新价格（日线、昨收是换算过的）
         if members:  # 同业篮子：由成分算出来（detect/basket.py）
             bars, daily = add_baskets({bench: members}, intraday=bars, daily=daily, anchor=session.day)
         syms = list(dict.fromkeys([sym, bench, *peers]))
@@ -389,10 +433,71 @@ class ChatTools:
             "vs_prev_close": day_part, f"last_{minutes}m": win_part,
             "peers_vs_prev_close": day_peers, f"peers_last_{minutes}m": win_peers,
             "note": ("" if live else f"last_{minutes}m 是 {session.day:%m-%d} 收盘前最后 {minutes} 分钟，不是现在。")
-                    + f"sector_pct = β × {bench} 涨跌；idio_pct = move_pct − sector_pct（个股特异）。"
-                    f"β 为前 {self.settings.monitor.price.beta_lookback_days} 个交易日日收益对 {bench} 的回归"
+                    + f"sector_pct = β × {u.label(bench)} 涨跌；idio_pct = move_pct − sector_pct（个股特异）。"
+                    f"β 为前 {self.settings.monitor.price.beta_lookback_days} 个交易日日收益对 {u.label(bench)} 的回归"
                     + ("；β 数据不足，按 1.0 计算" if fallback else ""),
         }
+        return _dump(out)
+
+    async def _intraday_foreign(self, sym: str, minutes: int) -> str:
+        """海外股票（首尔 .KS 等）：按它自己交易所的正规时段，较昨收、最近 N 分钟的涨跌（当地货币），同一交易所的同业同期涨跌。
+        没有板块基准（海外股票不拆分，和检测一样）；hours: extended 时另给盘前盘后的最新价（首尔 NXT）。"""
+        from tickersentinel.market_calendar import MarketCalendar
+
+        assert self.prices is not None
+        u, tz = self.settings.universe, self.settings.tz
+        exch = exchange_of(sym)
+        cal = self._calendars.get(exch) or self._calendars.setdefault(exch, MarketCalendar(exch))
+        now = self.clock()
+        session = cal.session_at(now)
+        live = session is not None
+        if session is None:
+            session = cal.last_completed_sessions(now, 1)[0]
+        peers = [p for p in dict.fromkeys(u.peers_for(sym)) if p != sym and exchange_of(p) == exch][:6]
+        fetch = [sym, *peers]
+        bars = await self.prices.intraday_bars(fetch, session.open, now if live else session.close)
+        try:
+            daily = await self._daily(fetch, fresh_after=None if live else session.close)
+        except SourceError as exc:
+            log.warning("海外走势取日线失败：%s", exc)
+            daily = {}
+        views = {s: (f := session_frame(bars.get(s), session)).iloc[: f.attrs.get("n_obs", 0)] for s in fetch}
+        if views[sym].empty:
+            raise SourceError(f"没有取到 {sym} 在 {session.day:%m-%d} 的分钟数据")
+        if not live:
+            views = {s: _with_official_close(v, daily.get(s), session.day) for s, v in views.items()}
+        prev = {s: pc for s in fetch if (pc := prev_close_from_daily(daily.get(s), session.day))}
+
+        def moves(s: str) -> dict[str, Any]:
+            v = views.get(s)
+            if v is None or v.empty:
+                return {"note": "没有数据"}
+            c = v["close"].dropna()
+            last = float(c.iloc[-1])
+            d: dict[str, Any] = {"price": _num(last, _price_digits(s))}
+            if s in prev:
+                d["vs_prev_close_pct"] = _num((last / prev[s] - 1) * 100)
+            if len(c) > minutes:
+                d[f"last_{minutes}m_pct"] = _num((last / float(c.iloc[-1 - minutes]) - 1) * 100)
+            return d
+
+        last_ts = views[sym].index[-1].to_pydatetime()
+        status = "盘中" if live else ("今天已收盘" if cal.exchange_date(now) == session.day else "以下是最近一个交易日的数据")
+        out: dict[str, Any] = {
+            "symbol": sym, "exchange": exch, "date": session.day.isoformat(), "status": status,
+            "last_bar": f"{fmt_local(last_ts, tz, '%H:%M')} {tz_abbr(last_ts, tz)}", "currency_note": "价格为当地货币",
+            "prev_close": _num(prev.get(sym), _price_digits(sym)), **moves(sym),
+            "peers": {p: moves(p) for p in peers if views.get(p) is not None and not views[p].empty},
+            "note": "海外股票不做板块拆分；正规时段以外（首尔 NXT 盘前 08:00–08:50、盘后 15:40–20:00 KST）的价格见 extended",
+        }
+        if self.settings.hours_for(sym) in ("extended", "24x5"):
+            try:
+                q = (await self.prices.latest_quotes([sym])).get(sym)
+            except SourceError:
+                q = None
+            if q is not None and q.session in ("pre", "post") and q.price is not None:
+                out["extended"] = {"session": {"pre": "盘前", "post": "盘后"}[q.session],
+                                   "price": _num(q.price, _price_digits(sym)), "vs_prev_close_pct": _num(q.change_pct)}
         return _dump(out)
 
     async def collect_news(self, query: str, hours: int) -> tuple[str, list[NewsItem], dict[str, str]]:
@@ -404,7 +509,7 @@ class ChatTools:
         u = self.settings.universe
         sym = self.resolve(query, allow_unknown=False)
         sym = u.underlying_map.get(sym, sym) if sym else None
-        if sym and is_us_symbol(sym):
+        if sym and (is_us_symbol(sym) or sym in u.symbols):  # 持仓（含首尔主上市的持仓）走 NewsHub：预设检索词 + 公告
             items = await self.news.collect([sym], start, now, include_sector=False)
             preset = "已含预设的多语言检索词与公告" if sym in u.symbols else "按代码检索，含公告"
             return f"{sym}（{self.name_of(sym) or sym}；{preset}）", items, dict(self.news.last_errors)
@@ -467,7 +572,8 @@ class ToolSession:
         实测模型会沿用上一轮对话里的编号，而编号每次提问重新开始，留着只会指错或显示成乱码。"""
 
         # 模型自己写的网址一律去掉（只保留链接文字）：链接只能来自工具结果，提示词之外再加一道保险
-        text = _MD_URL_LINK.sub(lambda m: m.group(1), text)
+        # 链接文字本身是编号的（“[n3](https://…)”）留成 [n3]，下面照常换成工具给的链接
+        text = _MD_URL_LINK.sub(lambda m: f"[{m.group(1)}]" if _REF_TEXT.fullmatch(m.group(1)) else m.group(1), text)
         text = _BARE_URL.sub("", text)
 
         def sub(m: re.Match) -> str:
@@ -505,12 +611,12 @@ class ToolSession:
         news = [i for i in items if i.kind != "filing"][: MAX_NEWS - len(filings)]
         shown = sorted([*filings, *news], key=lambda i: i.published_at, reverse=True)
         n_filings = sum(1 for i in items if i.kind == "filing")
-        head = (f"关于 {label} 的新闻与公告（最近 {hours} 小时共 {len(items)} 条，其中 SEC 公告 {n_filings} 条；"
+        head = (f"关于 {label} 的新闻与公告（最近 {hours} 小时共 {len(items)} 条，其中公告（SEC / DART）{n_filings} 条；"
                 f"显示最新 {len(shown)} 条，公告优先；时间为 {tz_abbr(now, tz)}）{failed}：")
         lines = [head]
         for it in shown:
-            src = "SEC公告" if it.kind == "filing" else short_source(it)
-            lines.append(f"[{self._ref(it)}] {fmt_local(it.published_at, tz, '%m-%d %H:%M')}｜{src}｜{truncate(it.title, 110)}")
+            src = filing_label(it) if it.kind == "filing" else short_source(it)
+            lines.append(f"[{self._ref(it)}] {item_time(it, tz)}｜{src}｜{truncate(it.title, 110)}")
         lines.append("引用时只写编号，如 [n1]。")
         return "\n".join(lines)
 
@@ -535,7 +641,8 @@ class ToolSession:
         lines = [f"最近 {days} 天的 {scope}异动记录（共 {len(alerts)} 条，显示最近 {len(shown)} 条，新的在前；"
                  f"时间为 {tz_abbr(now, tz)}）："]
         for a in shown:
-            line = f"- {fmt_local(a.ts, tz, '%m-%d %H:%M')} {u.display(a.symbol)}{'【' + a.segment_label + '】' if a.segment_label else ''} {a.headline.describe(a.ref_label)}"
+            seg = f"【{a.segment_label}】" if a.segment_label else ""
+            line = f"- {fmt_local(a.ts, tz, '%m-%d %H:%M')} {u.display(a.symbol)}{seg} {a.headline.describe(a.ref_label)}"
             if a.day_change_pct is not None:
                 line += f"；现价 {_num(a.price, _price_digits(a.symbol))}，{a.ref_label} {a.day_change_pct:+.1f}%"
             if a.move_pct is not None and a.benchmark_move_pct is not None and a.beta is not None:

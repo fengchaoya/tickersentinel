@@ -152,6 +152,19 @@ def test_basket_levels_share_the_previous_close_of_100():
     assert "basket:t" in intra2 and "basket:t" in daily2 and "basket:t" not in intra  # 不改调用方的字典
 
 
+def test_basket_ignores_zero_price_bars():
+    """成分某一分钟 close = 0（Yahoo 偶尔给 0 价）：原来这一分钟这个成分的比值是 0，两只的篮子凭空跌 50%（夜间篮子推假警报、
+    以它为基准的板块拆分错一分钟）；现在当作没有成交、同一交易日内前向填充（审查 rules-5）。日线里的 0 收盘也不当昨收。"""
+    days = [pd.Timestamp("2026-10-07"), pd.Timestamp("2026-10-08")]
+    daily = {"A": pd.DataFrame({"close": [100.0, 110.0]}, index=days),
+             "B": pd.DataFrame({"close": [50.0, 0.0]}, index=days)}  # B 10-08 的日线收盘是 0：退回 10-07 的 50
+    idx = pd.DatetimeIndex([pd.Timestamp("2026-10-09 09:30", tz=ET) + timedelta(minutes=k) for k in range(3)]).tz_convert(UTC)
+    intra = {"A": pd.DataFrame({"close": [110.0, 110.0, 110.0]}, index=idx),
+             "B": pd.DataFrame({"close": [50.0, 0.0, 50.0]}, index=idx)}
+    m = basket_intraday(intra, daily, ["A", "B"])
+    assert list(m["close"].round(6)) == [100.0, 100.0, 100.0]
+
+
 async def test_monitor_splits_each_stock_against_its_own_theme_basket(settings, calendar):
     isolate(settings, ("MU",))
     th = settings.universe.themes["memory"]
@@ -347,6 +360,26 @@ async def test_lunch_break_gap_is_not_a_rapid_move(settings, calendar):
     mon, _, _ = monitor_for(settings, calendar, SegPrices(bars, daily), symbols=("285A.T", "SKHY"))
     alerts = await mon.tick(now=target.open + timedelta(minutes=272))
     assert [t.window_minutes for a in alerts for t in a.triggers if t.rule == "rapid"] == [5]
+
+
+def test_us_night_basket_uses_the_close_before_the_night_session(settings, calendar):
+    """美股夜盘 [D 日 20:00, D′ 04:00) 参照 D 日收盘：午夜前的 K 线也要除 D 日收盘（按美东自然日会除 D−1 的，
+    篮子在 00:00 凭空跳一下，跨午夜的窗口里板块涨跌全错，2026-11-21 审查 rules-3）。"""
+    from datetime import time
+
+    from tickersentinel.jobs.monitor import build_groups
+
+    days = pd.DatetimeIndex([pd.Timestamp("2026-10-19"), pd.Timestamp("2026-10-20")])  # 周一收 100、周二收 104
+    daily = {s: pd.DataFrame({"close": [100.0, 104.0]}, index=days) for s in ("A", "B")}
+    idx = pd.date_range(pd.Timestamp("2026-10-20 20:00", tz=ET), pd.Timestamp("2026-10-21 03:59", tz=ET),
+                        freq="1min").tz_convert(UTC)
+    intra = {s: pd.DataFrame({"close": np.full(len(idx), 104.0)}, index=idx) for s in ("A", "B")}  # 夜里一动没动
+    good = basket_intraday(intra, daily, ["A", "B"], roll=time(20, 0))
+    assert good["close"].round(6).unique().tolist() == [100.0]  # 整晚 = 参照价（D 日收盘）
+    bad = basket_intraday(intra, daily, ["A", "B"])
+    assert sorted(bad["close"].round(6).unique().tolist()) == [100.0, 104.0]
+    us = next(g for g in build_groups(settings, calendar) if g.key == "us")
+    assert us.basket_roll == time(20, 0)
 
 
 def test_sigma_ignores_the_lunch_break():

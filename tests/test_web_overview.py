@@ -203,7 +203,7 @@ async def test_history_backfill_before_first_message(settings):
     async with client(ctx) as c:
         html = (await c.get("/")).text
         assert html.count("历史记录") >= 4
-        keys = [f"m{st.last_message_id()}", f"a{old2}", f"b1", f"a{old1}", f"a{legacy}"]
+        keys = [f"m{st.last_message_id()}", f"a{old2}", "b1", f"a{old1}", f"a{legacy}"]
         pos = [html.index(f'data-key="{k}"') for k in keys]
         assert pos == sorted(pos)  # 从晚到早
         assert f'data-key="a{boundary}"' not in html and f'data-key="a{broken}"' not in html

@@ -17,15 +17,25 @@
         hour: "2-digit", minute: "2-digit", hourCycle: "h23"
       });
     } catch (e) { fmt = null; }
-    // 时区缩写沿用服务器给的（CDT / CST）：浏览器给的可能是 “GMT-5”
+    // 时区缩写：每次按当前时刻重算（常开的页面跨过夏令时切换后 CDT → CST，审查 frontother-5）；浏览器给的不是
+    // 2–5 个大写字母（“GMT+9”这类）时沿用服务器渲染时给的
     var tzAbbr = (clock.textContent.trim().split(/\s+/).pop() || "");
     if (!/^[A-Z]{2,5}$/.test(tzAbbr)) tzAbbr = "";
+    var abbrFmt = null;
+    try { abbrFmt = new Intl.DateTimeFormat("en-US", { timeZone: tz, timeZoneName: "short" }); } catch (e) { abbrFmt = null; }
+    var abbrNow = function (d) {
+      if (!abbrFmt || !abbrFmt.formatToParts) return tzAbbr;
+      var name = "";
+      abbrFmt.formatToParts(d).forEach(function (x) { if (x.type === "timeZoneName") name = x.value; });
+      return /^[A-Z]{2,5}$/.test(name) ? name : tzAbbr;
+    };
     var tick = function () {
       if (!fmt || !fmt.formatToParts) return;
-      var p = {};
-      fmt.formatToParts(new Date()).forEach(function (x) { p[x.type] = x.value; });
+      var now = new Date(), p = {};
+      fmt.formatToParts(now).forEach(function (x) { p[x.type] = x.value; });
+      var ab = abbrNow(now);
       clock.textContent = p.year + "-" + p.month + "-" + p.day + " " + (p.weekday || "") + " " +
-        p.hour + ":" + p.minute + (tzAbbr ? " " + tzAbbr : "");
+        p.hour + ":" + p.minute + (ab ? " " + ab : "");
     };
     setInterval(tick, 20000);
   }
@@ -77,6 +87,24 @@
   var ctxX = document.getElementById("chat-ctx-x");
   if (ctxX) ctxX.addEventListener("click", function () { setAskRef(null); });
 
+  // 从简报存档点“问一下”过来（/?ask_brief=<key>）：取这份简报的正文，切到对话；网址里的参数随即去掉（刷新不再重复）
+  (function () {
+    var key = null;
+    try { key = new URLSearchParams(window.location.search).get("ask_brief"); } catch (e) { key = null; }
+    if (!key || !/^[bm]?\d{1,12}$/i.test(key) || !T.json) return;
+    try {
+      var u = new URL(window.location.href);
+      u.searchParams.delete("ask_brief");
+      history.replaceState(null, "", u.pathname + u.search + u.hash);
+    } catch (e) { /* 老浏览器：参数留着也没关系 */ }
+    T.json("/api/briefs/" + encodeURIComponent(key)).then(function (r) {
+      setAskRef({ title: String(r.title || "简报").slice(0, 80), text: String(r.text || "").slice(0, 6000) });
+      showTab("chat", true);
+      var input = document.getElementById("chat-input");
+      if (input) input.focus();
+    }).catch(function () { if (T.toast) T.toast("这份简报找不到了"); });
+  })();
+
   // ── 网页提问（对话选项卡）：POST /api/chat（和飞书里同一套对话；本地模型约 20–50 秒，先显示“思考中”和已等的秒数） ──
   var chatForm = document.getElementById("chat-form");
   var chatInput = document.getElementById("chat-input");
@@ -121,6 +149,11 @@
         q.textContent = "关于：" + ref.title;
         ub.insertBefore(q, ub.firstChild);
       }
+      // 没答成：问题放回输入框（读者还没开始打下一个时）、“问一下”的那条也接回去，改一改或直接重发，不用重打
+      var restore = function () {
+        if (!chatInput.value) { chatInput.value = text; grow(); }
+        if (ref && !askRef) setAskRef(ref);
+      };
       var wait = bubble("assistant", "思考中…");
       wait.classList.add("chat-wait");
       var t0 = Date.now();
@@ -133,13 +166,14 @@
       }).then(function (r) {
         wait.classList.remove("chat-wait");
         if (r.ok) { wait.innerHTML = r.answer_html; }  // 服务器转好的 HTML（正文已转义，链接只认 http(s)）
-        else { wait.classList.add("chat-err"); wait.textContent = r.error || "出错了"; }
+        else { wait.classList.add("chat-err"); wait.textContent = r.error || "出错了"; restore(); }
       }).catch(function (err) {
         wait.classList.remove("chat-wait");
         wait.classList.add("chat-err");
         var msg = String((err && err.message) || err);
         try { msg = JSON.parse(msg).error || msg; } catch (x) { /* 不是 JSON */ }
         wait.textContent = msg;
+        restore();
       }).then(function () {
         clearInterval(timer);
         busy = false;
@@ -266,8 +300,13 @@
     try {
       es = new EventSource("/api/stream?after=" + encodeURIComponent(String(lastId)));
     } catch (err) { es = null; setLive("off"); return; }
-    es.onopen = function () { setLive("on"); };
-    es.onerror = function () { setLive("off"); };  // EventSource 会自己重连（带上 Last-Event-ID）
+    var dropped = false;
+    es.onopen = function () {
+      setLive("on");
+      if (dropped && window.tsen.refreshToken) window.tsen.refreshToken();  // 断开后重连上：服务可能重启过，先换上新 token
+      dropped = false;
+    };
+    es.onerror = function () { dropped = true; setLive("off"); };  // EventSource 会自己重连（带上 Last-Event-ID）
     es.addEventListener("message", function (e) {
       setLive("on");
       var msg = null;

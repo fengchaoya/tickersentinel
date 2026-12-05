@@ -1,0 +1,76 @@
+{
+ "status": "000",
+ "message": "정상",
+ "page_no": 1,
+ "page_count": 10,
+ "total_count": 6,
+ "total_page": 1,
+ "list": [
+  {
+   "corp_code": "01228515",
+   "corp_name": "앱튼",
+   "stock_code": "270520",
+   "corp_cls": "K",
+   "report_nm": "[기재정정]주요사항보고서(유상증자결정)",
+   "rcept_no": "20261120000633",
+   "flr_nm": "앱튼",
+   "rcept_dt": "20261123",
+   "rm": ""
+  },
+  {
+   "corp_code": "01228515",
+   "corp_name": "앱튼",
+   "stock_code": "270520",
+   "corp_cls": "K",
+   "report_nm": "주식등의대량보유상황보고서(약식)",
+   "rcept_no": "20261118000086",
+   "flr_nm": "다익인베스트대부",
+   "rcept_dt": "20261118",
+   "rm": ""
+  },
+  {
+   "corp_code": "01228515",
+   "corp_name": "앱튼",
+   "stock_code": "270520",
+   "corp_cls": "K",
+   "report_nm": "[기재정정]의결권대리행사권유참고서류",
+   "rcept_no": "20261116001648",
+   "flr_nm": "앱튼",
+   "rcept_dt": "20261116",
+   "rm": ""
+  },
+  {
+   "corp_code": "01228515",
+   "corp_name": "앱튼",
+   "stock_code": "270520",
+   "corp_cls": "K",
+   "report_nm": "[기재정정]주주총회소집공고",
+   "rcept_no": "20261116001507",
+   "flr_nm": "앱튼",
+   "rcept_dt": "20261116",
+   "rm": ""
+  },
+  {
+   "corp_code": "01228515",
+   "corp_name": "앱튼",
+   "stock_code": "270520",
+   "corp_cls": "K",
+   "report_nm": "[기재정정]주요사항보고서(감자결정)",
+   "rcept_no": "20261116001245",
+   "flr_nm": "앱튼",
+   "rcept_dt": "20261116",
+   "rm": ""
+  },
+  {
+   "corp_code": "01228515",
+   "corp_name": "앱튼",
+   "stock_code": "270520",
+   "corp_cls": "K",
+   "report_nm": "[기재정정]주주총회소집결의              (임시주주총회)",
+   "rcept_no": "20261116901394",
+   "flr_nm": "앱튼",
+   "rcept_dt": "20261116",
+   "rm": "코"
+  }
+ ]
+}

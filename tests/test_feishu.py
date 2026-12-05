@@ -80,7 +80,8 @@ async def test_inbound_only_from_own_chat_and_handled_on_main_loop():
     handle = ch.handlers["message"]
 
     def inbound(chat_id, text, reply=None):
-        return NS(chat_id=chat_id, content_text=text, message_id="om_in", reply=reply)
+        return NS(chat_id=chat_id, content_text=text, message_id="om_in", reply=reply, chat_type="p2p",
+                  sender=NS(open_id="ou_me"))
 
     # SDK 在自己的后台线程 / 事件循环里调用回调：模拟这一点
     def run_in_sdk_thread(m):
@@ -144,7 +145,177 @@ async def test_ack_is_sent_before_the_answer():
         return "答案"
 
     await n.start(on_message)
-    m = NS(chat_id="oc_me", content_text="MU 怎么样", message_id="om_in", reply=None)
+    m = NS(chat_id="oc_me", content_text="MU 怎么样", message_id="om_in", reply=None, chat_type="p2p",
+           sender=NS(open_id="ou_me"))
     await asyncio.to_thread(lambda: asyncio.run(ch.handlers["message"](m)))
     assert [x[1].markdown for x in ch.sent] == ["收到，思考中…", "答案"]
     assert order == [("answer-start", 1)] and all(x[2] == {"reply_to": "om_in"} for x in ch.sent)
+
+
+def msg(text, sender, chat_type="group", chat_id="oc_me"):
+    return NS(chat_id=chat_id, content_text=text, message_id=f"om_{text}", reply=None, chat_type=chat_type,
+              sender=NS(open_id=sender))
+
+
+class KV:
+    """主库 kv 的替身（feishu:user_open_id）；记下在哪个线程被访问。"""
+
+    def __init__(self, **values):
+        self.values = dict(values)
+        self.threads = set()
+
+    def kv_get(self, key):
+        self.threads.add(threading.get_ident())
+        return self.values.get(key)
+
+    def kv_set(self, key, value):
+        self.threads.add(threading.get_ident())
+        self.values[key] = value
+
+
+async def _inbound(ch, m):
+    await asyncio.to_thread(lambda: asyncio.run(ch.handlers["message"](m)))
+
+
+async def test_group_chat_only_accepts_the_owner():
+    """审查 feishu-1：FEISHU_CHAT_ID 是群时，同群的其他人不能提问、不能 /scope 改配置（也不能确认别人提出的改动）。"""
+    seen = []
+
+    async def on_message(m: IncomingMessage):
+        seen.append((m.text, m.sender_id))
+        return "答"
+
+    # 1) 群聊、还不知道主人：一律忽略，只提示一次怎么设置
+    ch = FakeChannel()
+    n = notifier(ch)
+    await n.start(on_message)
+    await _inbound(ch, msg("/scope remove MU", "ou_colleague"))
+    await _inbound(ch, msg("好", "ou_colleague"))
+    assert seen == [] and len(ch.sent) == 1 and "FEISHU_OWNER_OPEN_ID" in ch.sent[0][1].markdown
+    await n.stop()
+
+    # 2) .env 的 FEISHU_OWNER_OPEN_ID：只接受主人
+    ch = FakeChannel()
+    n = FeishuNotifier("cli_x", "secret", "oc_me", channel=ch, owner_open_id="ou_me")
+    await n.start(on_message)
+    await _inbound(ch, msg("/scope remove MU", "ou_colleague"))
+    await _inbound(ch, msg("MU 为什么跌", "ou_me"))
+    await _inbound(ch, msg("话题群", "ou_colleague", chat_type="topic"))
+    await _inbound(ch, msg("没有会话类型", "ou_colleague", chat_type=None))
+    assert seen == [("MU 为什么跌", "ou_me")] and [x[1].markdown for x in ch.sent] == ["答"]
+    await n.stop()
+
+    # 3) 没填时用日历 / 表格共享用的 open_id（主库 kv），在主循环里读
+    seen.clear()
+    ch = FakeChannel()
+    n = notifier(ch)
+    kv = KV(**{"feishu:user_open_id": "ou_me"})
+    n.bind_owner_store(kv)
+    await n.start(on_message)
+    await _inbound(ch, msg("问题 1", "ou_colleague"))
+    await _inbound(ch, msg("问题 2", "ou_me"))
+    assert seen == [("问题 2", "ou_me")] and kv.threads == {threading.get_ident()}
+    await n.stop()
+
+
+async def test_owner_id_that_is_not_an_open_id_is_ignored(caplog):
+    """FEISHU_OWNER_OPEN_ID 填成 union_id（on_）、user_id：原来比对永远对不上、群里主人的消息全被忽略，还盖过 kv 里正确的 open_id
+    （第五轮复查 feishu-1）。现在警告并忽略，退回 kv。"""
+    import logging
+
+    from tickersentinel.notify.feishu import valid_owner_open_id
+
+    with caplog.at_level(logging.WARNING):
+        assert valid_owner_open_id("on_me") is None and valid_owner_open_id("12345") is None
+    assert any("ou_" in r.getMessage() for r in caplog.records)
+    assert valid_owner_open_id(" ou_me ") == "ou_me" and valid_owner_open_id("") is None
+    seen = []
+
+    async def on_message(m: IncomingMessage):
+        seen.append(m.sender_id)
+        return "答"
+
+    ch = FakeChannel()
+    n = FeishuNotifier("cli_x", "secret", "oc_me", channel=ch, owner_open_id="on_me")
+    n.bind_owner_store(KV(**{"feishu:user_open_id": "ou_me"}))
+    await n.start(on_message)
+    await _inbound(ch, msg("MU 为什么跌", "ou_me"))
+    assert seen == ["ou_me"]
+    await n.stop()
+
+
+async def test_single_chat_keeps_working_and_remembers_the_owner():
+    """默认的单聊设置不用新配置：照常回答，并把发送人记成主人（之后日历 / 表格共享也用它）。"""
+    ch = FakeChannel()
+    n = notifier(ch)
+    kv = KV()
+    n.bind_owner_store(kv)
+    seen = []
+
+    async def on_message(m):
+        seen.append(m.sender_id)
+        return "答"
+
+    await n.start(on_message)
+    await _inbound(ch, msg("你好", "ou_me", chat_type="p2p"))
+    assert seen == ["ou_me"] and kv.values == {"feishu:user_open_id": "ou_me"}
+    kv.values["feishu:user_open_id"] = "ou_set_by_override"  # 已有的不覆盖；单聊里只有你自己，照常回答
+    await _inbound(ch, msg("再问", "ou_me", chat_type="p2p"))
+    assert seen == ["ou_me", "ou_me"] and kv.values["feishu:user_open_id"] == "ou_set_by_override"
+    await n.stop()
+
+
+async def test_answer_send_failure_is_logged(caplog):
+    """审查 feishu-7：SDK 的 send 对接口错误返回 success=False、不抛异常，回答发不出去时要留日志。"""
+    ch = FakeChannel(ok=False)
+    n = FeishuNotifier("cli_x", "secret", "oc_me", channel=ch, ack="收到")
+
+    async def on_message(m):
+        return "答案"
+
+    await n.start(on_message)
+    with caplog.at_level("WARNING", logger="tickersentinel.notify.feishu"):
+        await _inbound(ch, msg("问", "ou_me", chat_type="p2p"))
+    texts = [r.getMessage() for r in caplog.records]
+    assert any("先行提示发送失败" in t and "230001" in t for t in texts)
+    assert any("回答发送失败" in t and "230001" in t for t in texts)
+    await n.stop()
+
+
+class SlowChannel(FakeChannel):
+    """长连接一直连不上：start 阻塞（SDK 在后台无限重连），直到 disconnect。"""
+
+    def __init__(self):
+        super().__init__()
+        self.release = threading.Event()
+        self.disconnected = False
+
+    @property
+    def ws_client(self):
+        return None
+
+    def start(self):
+        self.release.wait(10)
+
+    async def disconnect(self):
+        self.disconnected = True
+        self._stop_requested = True
+        self.release.set()
+
+
+async def test_connect_timeout_still_listens_and_disconnects_on_stop(monkeypatch):
+    """审查 feishu-6：没在时限内连上时 SDK 仍在后台重连、处理函数已注册——不当作失败，退出时要断开。"""
+    import tickersentinel.notify.feishu as mod
+
+    real = mod.start_long_connection
+    monkeypatch.setattr(mod, "start_long_connection", lambda ch: real(ch, timeout=0.3))
+    ch = SlowChannel()
+    n = notifier(ch)
+
+    async def on_message(m):
+        return "答"
+
+    await n.start(on_message)  # 不抛异常
+    assert "message" in ch.handlers and ch._tsen_ws_thread.is_alive()
+    await n.stop()
+    assert ch.disconnected and not ch._tsen_ws_thread.is_alive()

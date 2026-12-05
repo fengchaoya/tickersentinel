@@ -4,7 +4,8 @@
 Yahoo 的财报日期有三种取法，数据同源，信息量不同：
 1) Ticker.calendar（quoteSummary 的 calendarEvents 模块）：{'Earnings Date': [date, ...], 'Earnings Average/Low/High',
    'Revenue Average/Low/High', ...}，只有下一次财报。yfinance 用**本机时区**把时间戳截成日期，并丢掉了原始数据里的
-   isEarningsDateEstimate。两个日期表示估计区间（这次抽查 29 个代码，全都只有一个日期）。
+   isEarningsDateEstimate——所以 fetch_yahoo_calendar 自己取 calendarEvents，
+   按上市地时区截日期（形状不变）。两个日期表示估计区间（这次抽查 29 个代码，全都只有一个日期）。
    这里只用它取一致预期（EPS / 营收的均值、低、高；营收为财报货币，SKHY 是韩元，EPS 是每份 ADR 的美元），
    并在 3) 不可用时兜底给日期。
 2) Ticker.get_earnings_dates()：抓 finance.yahoo.com/calendar/earnings 网页表格，时间精确到小时（"at 4 PM EDT"），
@@ -21,7 +22,7 @@ Yahoo 的财报日期有三种取法，数据同源，信息量不同：
 - 韩股 TNS → 06:00Z（15:00 KST），日股 TNS → 06:30Z（15:30 JST），即当地收盘时间。
 - 只有已经发布的财报（TAS，常精确到秒，如 MU 2026-09-30 20:01:00Z）才是真实时间；但已发布的韩股也出现过
   整点 00:00:00Z（日期占位，还是恰好 09:00 KST 发布，分不清），零点一律按“只有日期”处理。
-因此：at 只取“TAS、已经过去、且不在 UTC / 上市地 / 美东零点上”的时间；time_hint 取自时段代码（BMO → 盘前、
+因此：at 只取“TAS、已经发布（ERA 或有实际 EPS）、已经过去、且不在 UTC / 上市地 / 美东零点上”的时间；time_hint 取自时段代码（BMO → 盘前、
 AMC → 盘后）；有 at 的美股按美东时间推算（09:30 前盘前、16:00 起盘后、其余盘中）；其他情况留空。
 
 “已确认”的判据：dateisestimate。对照 2026-10-20 的公开信息：MU = True（尚未公布，预计 12 月）；WDC 10-22 盘后、
@@ -66,7 +67,7 @@ from zoneinfo import ZoneInfo
 import httpx
 
 from tickersentinel.config import is_us_symbol
-from tickersentinel.models import Event, earnings_key
+from tickersentinel.models import Event, dedupe_events, earnings_key
 from tickersentinel.sources.base import EventSource, SourceError
 from tickersentinel.sources.http import get_bytes, make_client, request
 from tickersentinel.timeutil import ET, UTC, utcnow
@@ -112,10 +113,45 @@ def fetch_yahoo_schedule(symbols: list[str], start: date, end: date, timeout: fl
 
 
 def fetch_yahoo_calendar(symbol: str) -> dict:
-    """（同步）Ticker.calendar：下一次财报的日期与一致预期。"""
+    """（同步）下一次财报的日期与一致预期，形状同 Ticker.calendar。
+
+    Ticker.calendar 用本机时区把时间戳截成日期（机器不在美中部时美股 AMC 占位 20:00Z 会差一天），所以自己取
+    quoteSummary 的 calendarEvents（同样经 yfinance 内部的 Quote._fetch，它负责 cookie / crumb），按上市地日期换算
+    （calendar_from_quote_summary）。yfinance 内部接口变了时退回 Ticker.calendar。"""
     import yfinance as yf
 
-    return dict(yf.Ticker(symbol).calendar or {})
+    ticker = yf.Ticker(symbol)
+    try:
+        fetch = ticker._quote._fetch
+    except AttributeError:
+        log.warning("yfinance 的 Quote._fetch 不可用，财报日历退回 Ticker.calendar（日期按本机时区）")
+        return dict(ticker.calendar or {})
+    return calendar_from_quote_summary(symbol, fetch(modules=["calendarEvents"]))
+
+
+def calendar_from_quote_summary(symbol: str, payload: dict | None) -> dict:
+    """quoteSummary 的 calendarEvents → Ticker.calendar 的形状（只取财报部分）；日期按上市地时区截取，与本机时区无关。"""
+    try:
+        events = (payload or {})["quoteSummary"]["result"][0]["calendarEvents"]
+    except (KeyError, IndexError, TypeError):
+        return {}
+    earnings = (events or {}).get("earnings") if isinstance(events, dict) else None
+    if not isinstance(earnings, dict):
+        return {}
+    tz = _symbol_tz(symbol)
+    days = []
+    for ts in earnings.get("earningsDate") or []:
+        if isinstance(ts, dict):  # formatted=true 时是 {"raw": ..., "fmt": ...}
+            ts = ts.get("raw")
+        if isinstance(ts, (int, float)) and not isinstance(ts, bool):
+            days.append(datetime.fromtimestamp(ts, UTC).astimezone(tz).date())
+    out: dict[str, Any] = {"Earnings Date": days}
+    for name, field in (("Earnings High", "earningsHigh"), ("Earnings Low", "earningsLow"),
+                        ("Earnings Average", "earningsAverage"), ("Revenue High", "revenueHigh"),
+                        ("Revenue Low", "revenueLow"), ("Revenue Average", "revenueAverage")):
+        v = earnings.get(field)
+        out[name] = v.get("raw") if isinstance(v, dict) else v
+    return out
 
 
 @dataclass(frozen=True)
@@ -171,8 +207,9 @@ def parse_yahoo_schedule(payload: dict) -> list[YahooEarningsRow]:
 
 
 def yahoo_real_time(row: YahooEarningsRow, now: datetime) -> datetime | None:
-    """Yahoo 给的时间能否当真：只有已发布（TAS 且不晚于 now）、且不在 UTC / 上市地 / 美东零点上的才算。"""
-    if row.timing != "TAS" or row.start > now:
+    """Yahoo 给的时间能否当真：只有已发布（TAS、ERA 或有实际 EPS，且不晚于 now）、且不在 UTC / 上市地 / 美东零点上的才算。
+    TAS 的占位时刻（19:00Z）过了、但 Yahoo 还没翻成 ERA 的那几个小时，时间仍是占位，不能当成发布时间。"""
+    if row.timing != "TAS" or not row.reported or row.start > now:
         return None
     if not is_us_symbol(row.symbol):  # 海外代码实测是 Yahoo 的入库时间（首尔凌晨 4–5 点），不是发布时间
         return None
@@ -264,22 +301,20 @@ def build_yahoo_events(
     symbols: list[str], rows: list[YahooEarningsRow], calendars: dict[str, dict], names: dict[str, str],
     now: datetime,
 ) -> list[Event]:
-    """合并日程行与 Ticker.calendar；某个代码没有日程行时退回 calendar。同一 key 只保留信息最全的一条。"""
+    """合并日程行与 Ticker.calendar；某个代码没有日程行时退回 calendar。同一次财报（同一 key、日期相距不远）只保留
+    信息最全的一条；同一日历季度里的两次财报（10-01 已发布、12-18 预定）各留一条（models.dedupe_events）。"""
     by_symbol: dict[str, list[YahooEarningsRow]] = defaultdict(list)
     for r in rows:
         by_symbol[r.symbol].append(r)
-    best: dict[str, Event] = {}
+    found: list[Event] = []
     for sym in symbols:
         cal = calendars.get(sym) or {}
         if by_symbol.get(sym):
-            events = [yahoo_row_to_event(r, names, now, cal) for r in by_symbol[sym]]
+            found += [yahoo_row_to_event(r, names, now, cal) for r in by_symbol[sym]]
         else:
-            events = calendar_to_events(sym, cal, names)
-        for ev in events:
-            prev = best.get(ev.key)
-            if prev is None or _rank(ev) > _rank(prev):
-                best[ev.key] = ev
-    return sorted(best.values(), key=lambda e: (e.day, e.symbol))
+            found += calendar_to_events(sym, cal, names)
+    best = dedupe_events(found, lambda new, cur: _rank(new) > _rank(cur))
+    return sorted(best, key=lambda e: (e.day, e.symbol))
 
 
 class YFinanceEarnings(EventSource):

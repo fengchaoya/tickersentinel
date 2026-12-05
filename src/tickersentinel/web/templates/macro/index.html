@@ -1,6 +1,30 @@
 {% extends "base.html" %}
 {% block title %}宏观 · tickersentinel{% endblock %}
-{% block head %}<link rel="stylesheet" href="{{ static('css/macro.css') }}">{% endblock %}
+{% block head %}<link rel="stylesheet" href="{{ static('css/macro.css') }}">{% if has_fed %}<link rel="stylesheet" href="{{ static('css/fed.css') }}">{% endif %}{% endblock %}
+
+{# 议息预期（web/pages/fed.py）：概率表由 htmx 取片段，小图由 static/js/fed.js 画（要分钟线库） #}
+{% macro fed_card(chart) %}
+<section class="card mc-fed" aria-labelledby="fd-title">
+  <div class="card-h">
+    <h2 id="fd-title">议息预期</h2>
+    <span class="muted small">市场隐含的 FOMC 决议概率：30 天联邦基金期货按 CME FedWatch 的方法算，Kalshi 预测市场对照</span>
+  </div>
+  <div class="card-b">
+    <div id="fd-table" hx-get="/partials/macro/fed" hx-trigger="load, every 300s" hx-swap="innerHTML" data-own-errors>
+      <div class="skeleton mv-skel"></div><div class="skeleton mv-skel"></div>
+    </div>
+    {% if chart %}
+    <div class="fd-chart-h small"><strong>下一次会议的概率走势</strong><span class="muted" id="fd-chart-note">（{{ win_name }}；实线期货、虚线 Kalshi）</span><span class="ov-legend" id="fd-legend"></span></div>
+    <div class="fd-chart" id="fd-chart"></div>
+    {% endif %}
+  </div>
+  <div class="card-f note">
+    期货（ZQ）的报价 = 100 − 当月 EFFR 均值，按会议所在月份前后“没有会议的月份”推出会前 / 会后利率，差值拆到相邻两档 25bp——
+    只能表示相邻两档（远期会议的降息尾部看 Kalshi）；最小变动 0.5bp，会议在月中时概率一格约 2–3 个百分点。
+    Kalshi 是买一卖一的中间价（五档相加略大于 100%）。期货在 Yahoo 上约延迟 10 分钟，周五 17:00 到周日 18:00（美东）休市；Kalshi 全天交易。
+  </div>
+</section>
+{% endmacro %}
 
 {% block content %}
 <div id="macro-root" data-query="{{ query }}" data-tz="{{ tzname }}" data-store="{{ '1' if has_store else '0' }}"
@@ -72,6 +96,7 @@
   <div class="mc-empty-t">分钟线库没有打开</div>
   <p>宏观页的数据来自本地分钟线库（<code>data/bars.sqlite3</code>）。运行 <code>tsen run</code>（会自动补最近 29 天）或 <code>tsen bars --backfill</code> 之后再打开这一页。</p>
 </div></div>
+{% if has_fed %}<div class="mc-fed-solo">{{ fed_card(False) }}</div>{% endif %}
 {% else %}
 
 <div id="mc-empty" class="card mc-empty hidden">
@@ -118,11 +143,20 @@
           <div class="tr-grid"><div class="skeleton tr-skel"></div><div class="skeleton tr-skel"></div><div class="skeleton tr-skel"></div></div>
         </div>
         <div id="tr-compare" class="hidden">
+          {# 两种对比方式（2026-11-07 用户要求加双轴，借鉴作者自己的 FinCharts 小工具）：
+             双轴 = 左右各一个变量、画实际值（VIX 看点数、美债看 %），附相关与领先滞后；多变量 = 原来的较起点 % / 几倍日波动 #}
+          <div class="cmp-top">
+            <nav class="seg-ctl" aria-label="对比方式">
+              <button type="button" data-cmode="dual" class="on" title="左右各一个变量，各用各的纵轴、画实际值">双轴 · 实际值</button>
+              <button type="button" data-cmode="multi" title="最多 8 个变量放进一张图，按较窗口起点的变化画">多变量 · 较起点</button>
+            </nav>
+          </div>
           <div class="cmp-picks" id="cmp-picks" role="group" aria-label="选要对比的变量"></div>
           <div class="cmp-h">
             <div class="cmp-legend" id="cmp-legend"></div>
             <div class="cmp-tools">
-              <nav class="seg-ctl" aria-label="纵轴">
+              <button type="button" class="btn btn-sm" id="cmp-swap" data-cmode-only="dual" title="左轴和右轴的变量对调">⇄ 左右互换</button>
+              <nav class="seg-ctl" aria-label="纵轴" data-cmode-only="multi">
                 <button type="button" data-norm="raw" class="on" title="较窗口起点的变化：右边纵轴 %，左边纵轴是收益率的 bp（虚线）">% / bp</button>
                 <button type="button" data-norm="sigma" title="变化 ÷ 这个变量平常一天的波动：所有变量同一根纵轴，可以直接比强弱">几倍日波动</button>
               </nav>
@@ -130,7 +164,15 @@
             </div>
           </div>
           <div class="ov-chart" id="cmp-chart"></div>
-          <p class="note">
+          <div class="cmp-stats hidden" id="cmp-stats" data-cmode-only="dual" aria-live="polite"></div>
+          <p class="note" data-cmode-only="dual">
+            点上面的标签：第一个放<strong>左轴</strong>、第二个放<strong>右轴</strong>，再点一下拿掉；两边都有时再点别的会换掉右轴。
+            也可以在“分开”视图里点小图的“＋对比”，或在“谁动了”里点一行。两根纵轴各用各的单位（VIX 是点数、美债是 %、股票是价格），
+            看走势和拐点的先后，别比两条线的高低。<strong>反转</strong>：把这根轴上下颠倒——VIX 对标普、美元/韩元对 KOSPI 这种反向关系，
+            反转后两条线同向，跟得紧不紧一眼就看出来。下面的<strong>相关</strong>和<strong>领先滞后</strong>按 5 分钟变化算（不是按水平值：
+            两条都有趋势的线水平值几乎总是“高度相关”），在图上拖一段只算那一段。
+          </p>
+          <p class="note hidden" data-cmode-only="multi">
             点上面的标签把变量加进来、再点一下拿掉（最多 8 个）；也可以在“分开”视图里点小图的“＋对比”，或在“谁动了”里点一行。
             <strong>% / bp</strong>：价格类按较起点的 %（右边纵轴），收益率按 bp（左边纵轴，虚线）——两根纵轴的刻度不一样，看走势的先后和方向，别比高低。
             <strong>几倍日波动</strong>：每个变量的变化除以它平常一天的波动（前两周 5 分钟变化的稳健标准差折算到一天），
@@ -139,11 +181,13 @@
         </div>
       </div>
       <div class="card-f">
-        <div class="row small"><strong>窗口里的异动</strong><span class="muted">（图上的箭头；点箭头或下面的条目打开详情）</span></div>
+        <div class="row small"><strong>窗口里的异动</strong><span class="muted">（点条目打开详情）</span></div>
         <ul class="mc-alerts" id="mc-alerts"><li class="muted small">—</li></ul>
-        <div class="note mc-credit">图表：<a href="https://www.tradingview.com/" target="_blank" rel="noopener">TradingView Lightweight Charts™</a></div>
+        <div class="note mc-credit">图表：<a href="https://echarts.apache.org/" target="_blank" rel="noopener">Apache ECharts</a>（趋势、对比）、<a href="https://www.tradingview.com/" target="_blank" rel="noopener">TradingView Lightweight Charts™</a>（收益率曲线、议息）</div>
       </div>
     </section>
+
+    {% if has_fed %}{{ fed_card(True) }}{% endif %}
 
     <section class="card mc-curve">
       <div class="card-h">
@@ -171,7 +215,9 @@
 
 {% block scripts %}
 {% if has_store %}
-<script src="{{ static('vendor/lightweight-charts.standalone.production.js') }}"></script>
+<script src="{{ static('vendor/lightweight-charts.standalone.production.js') }}"></script>{# 收益率曲线、议息小图 #}
+<script src="{{ static('vendor/echarts.min.js') }}"></script>{# 趋势小图、对比图（ECharts 6，Apache-2.0） #}
 <script src="{{ static('js/macro.js') }}"></script>
+{% if has_fed %}<script src="{{ static('js/fed.js') }}"></script>{% endif %}
 {% endif %}
 {% endblock %}

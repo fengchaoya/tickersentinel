@@ -11,7 +11,11 @@ def holdings_text(settings: Settings) -> str:
         extra = ""
         if inst.underlying and inst.adr_ratio:
             extra = f"，{inst.adr_ratio:g} 份 ADR = 1 股 {inst.underlying}"
-        note = f"；{inst.note}" if inst.note else ""
+        notes = [inst.note] if inst.note else []
+        if (adr := settings.universe.adr_of(inst.symbol)) is not None:  # 持有主上市股票，ADR 只盯盘
+            extra += f"，美国 ADR {adr.symbol}（{adr.adr_ratio:g} 份 = 1 股，只盯盘、不持有）"
+            notes += [f"{adr.symbol}：{adr.note}"] if adr.note else []
+        note = "；" + "；".join(notes) if notes else ""
         parts.append(f"{inst.name}（{inst.symbol}{extra}{note}）")
     return "、".join(parts)
 
@@ -58,7 +62,7 @@ def brief_system(settings: Settings) -> str:
 - 引用条目时在句末用方括号标注编号，例如 [3] 或 [3][7]；系统会自动把编号替换成链接。
 - 合并同一事件的多篇报道；忽略与标的无关的条目、纯行情复述（“某股今日上涨 x%”）和促销广告。
 - 区分事实（公告、财报、官方数据）与观点/传闻（分析师评级、媒体援引消息人士），后者要标明。
-- 有 SEC 公告时，单独点出其类型和要点。
+- 有公告（SEC / DART）时，单独点出其类型和要点。
 - 不给买卖建议。
 - 格式：轻量 Markdown，只用 **粗体** 和 “- ” 列表；不要表格，不要 # 标题。"""
 
@@ -85,6 +89,7 @@ def attribution_system(settings: Settings, symbol: str | None = None) -> str:
 分析原则：
 1. 时间先后：原因必须发生在异动开始之前或几乎同时。异动之后才出现、且只是复述行情的报道
   （如“XX 股价下跌 3%”）不是原因，最多作为佐证。注意候选条目里标注的时间差：“起点”是这波涨跌开始的时刻（日内高点 / 低点），“检测”是推送的时刻，原因应当出现在起点之前或几乎同时。
+  标“时间仅到日”的条目只知道是哪天（当地日期）提交的，不知道几点：不能据此断定它在异动之前，要写明时间不确定。
 2. 先拆分板块与个股：若同业和板块基准({bench})同向、幅度相近，优先考虑行业或宏观因素（同业财报或指引、
    宏观数据、利率、出口管制与关税政策、AI 资本开支消息等）；若主要是个股特异收益，优先找公司层面消息
   （公告、评级与目标价调整、管理层言论、客户与订单、产能与价格）。

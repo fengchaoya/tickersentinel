@@ -6,7 +6,8 @@
 - 收盘简报：收盘后 N 分钟（提前收盘日自动提前，例如感恩节次日）；
 - 周报：每周固定时间。
 - 事件日历：每天 events.collect_times 刷新（财报日、内部人拟减持……），events.digest.time 汇总推送；
-- 看门狗（每 15 分钟，启动 10 秒后第一次）：补上错过的事件刷新、事件汇总和简报（Mac 休眠、程序重启晚于定时点、生成失败）。简报每种每天最多一份，所以看门狗和正常的定时任务不会重复发送。
+- 看门狗（每 15 分钟，启动 10 秒后第一次）：补上错过的事件刷新、事件汇总和简报（Mac 休眠、程序重启晚于定时点、生成失败）。
+  简报每种每天最多一份，所以看门狗和正常的定时任务不会重复发送。
 说明：按本地日期规划，适用于美洲时区（本项目默认 America/Chicago）。
 """
 
@@ -31,6 +32,7 @@ log = logging.getLogger(__name__)
 
 PLAN_MINUTE = 5  # 每天 00:05（本地时间）规划当天
 WATCHDOG_TIMEOUT = timedelta(minutes=30)  # 看门狗一轮最多跑多久（刷新事件、补发简报：本地大模型写一份简报要一两分钟）
+HEARTBEAT_SECONDS = 60  # 不开盘中监控时，心跳与配置热更新单独的常驻任务多久跑一次
 
 
 class Planner:
@@ -83,6 +85,12 @@ class Planner:
         """异动监控是一个全天候的常驻任务：Mac 休眠醒来后接着跑（错过的那几次合并成一次），不依赖每天的规划。"""
         mon = self.settings.monitor
         if not mon.enabled:
+            # 心跳和配置热更新原来只挂在盘中检测上：关掉监控时网页一直显示“tsen run 没在运行”，改了监控范围也永远读不到
+            self.sched.add_job(self.app.heartbeat_tick,
+                               IntervalTrigger(seconds=HEARTBEAT_SECONDS, start_date=utcnow() + timedelta(seconds=15),
+                                               timezone=UTC),
+                               id="runtime:heartbeat", replace_existing=True, max_instances=1, coalesce=True,
+                               misfire_grace_time=None)
             return []
         self.sched.add_job(self.app.monitor_tick, IntervalTrigger(seconds=mon.interval_seconds,
                                                                   start_date=utcnow() + timedelta(seconds=15), timezone=UTC),

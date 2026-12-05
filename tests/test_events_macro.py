@@ -22,7 +22,9 @@ from tickersentinel.news.hub import NewsHub
 from tickersentinel.sources import build_event_sources
 from tickersentinel.sources.base import EventSource, SourceError
 from tickersentinel.sources.events_macro import (
+    BEAEvents,
     BOJEvents,
+    CensusEvents,
     bea_events,
     bls_events,
     boj_events,
@@ -41,7 +43,7 @@ from tickersentinel.sources.events_macro import (
     us_market_events,
 )
 from tickersentinel.storage import Storage
-from tickersentinel.timeutil import ET
+from tickersentinel.timeutil import ET, UTC
 
 from conftest import utc
 
@@ -143,6 +145,84 @@ def test_bls_ics_releases_and_reference_months():
     assert {e.key.split(":")[1] for e in only_cpi} == {"cpi"}
 
 
+def test_bls_two_jolts_releases_in_one_month_get_consecutive_periods():
+    # 2025 年的 JOLTS：04-01 发 2 月、04-29 发 3 月；07-01 发 5 月、07-29 发 6 月；09-03 发 7 月、09-30 发 8 月。
+    # 只按“发布月 − 2”推算时同月两次撞 key（一条被吞、过后再推一次假“改期”）
+    days = [(4, 1), (4, 29), (6, 3), (7, 1), (7, 29), (9, 3), (9, 30)]
+    entries = [(datetime(2025, m, d, 14, 0, tzinfo=UTC), "Job Openings and Labor Turnover Survey") for m, d in reversed(days)]
+    entries.append(entries[0])  # 同一条列了两遍：只算一次
+    evs = bls_events(entries, {"jolts"})
+    assert [(e.day, e.key, e.title) for e in evs] == [
+        (date(2025, 4, 1), "macro:jolts:2025-02", "美国 JOLTS 职位空缺（2 月）"),
+        (date(2025, 4, 29), "macro:jolts:2025-03", "美国 JOLTS 职位空缺（3 月）"),
+        (date(2025, 6, 3), "macro:jolts:2025-04", "美国 JOLTS 职位空缺（4 月）"),
+        (date(2025, 7, 1), "macro:jolts:2025-05", "美国 JOLTS 职位空缺（5 月）"),
+        (date(2025, 7, 29), "macro:jolts:2025-06", "美国 JOLTS 职位空缺（6 月）"),
+        (date(2025, 9, 3), "macro:jolts:2025-07", "美国 JOLTS 职位空缺（7 月）"),
+        (date(2025, 9, 30), "macro:jolts:2025-08", "美国 JOLTS 职位空缺（8 月）"),
+    ]
+
+
+JOLTS = "Job Openings and Labor Turnover Survey"
+
+
+def test_bls_jolts_period_does_not_depend_on_earlier_entries_in_the_ics():
+    """evts-4：ics 是滚动的（已发布的条目掉出去）时，同月第二次 JOLTS（04-29 发 3 月）的期间不能随 04-01 那条在不在而变。
+    原来按“前一次发布 + 1”递推：04-01 掉出去后 04-29 翻回 2 月（= 已发布那条的 key，报假“改期”），3 月那条被对账删掉。"""
+    full = [(datetime(2027, m, d, 14, 0, tzinfo=UTC), JOLTS) for m, d in [(3, 11), (4, 1), (4, 29), (6, 3)]]
+    want = ["macro:jolts:2027-01", "macro:jolts:2027-02", "macro:jolts:2027-03", "macro:jolts:2027-04"]
+    assert [e.key for e in bls_events(full, {"jolts"})] == want
+    for k in range(1, 4):  # 前面的条目一条条掉出去：剩下的 key 不变
+        assert [e.key for e in bls_events(full[k:], {"jolts"})] == want[k:]
+    # 2024–2026 年真实的 JOLTS 发布日（月底那次发上个月、月初那次发上上个月）
+    real = {(2024, 1, 3): "2023-11", (2024, 2, 1): "2023-12", (2024, 3, 6): "2024-01", (2024, 4, 2): "2024-02",
+            (2024, 5, 1): "2024-03", (2024, 6, 4): "2024-04", (2024, 7, 2): "2024-05", (2024, 7, 30): "2024-06",
+            (2024, 9, 4): "2024-07", (2024, 10, 1): "2024-08", (2024, 10, 29): "2024-09", (2024, 12, 3): "2024-10",
+            (2025, 1, 7): "2024-11", (2025, 2, 4): "2024-12", (2025, 3, 11): "2025-01", (2026, 11, 3): "2026-09",
+            (2026, 12, 1): "2026-10"}
+    for (y, m, d), period in real.items():
+        [e] = bls_events([(datetime(y, m, d, 15, 0, tzinfo=UTC), JOLTS)], {"jolts"})
+        assert e.key == f"macro:jolts:{period}", (y, m, d)
+
+
+def test_bls_same_release_listed_twice_does_not_shift_later_periods(caplog):
+    # 同一次发布同一天列了两个时间：只算最早那条；列在两天（推算出同一期间）：只留前一次，后面的期间不跟着错一个月
+    entries = [(datetime(2026, 11, 3, 15, 0, tzinfo=UTC), JOLTS), (datetime(2026, 11, 3, 15, 30, tzinfo=UTC), JOLTS),
+               (datetime(2026, 11, 5, 15, 0, tzinfo=UTC), JOLTS), (datetime(2026, 12, 1, 15, 0, tzinfo=UTC), JOLTS)]
+    evs = bls_events(entries, {"jolts"})
+    assert [(e.day, e.key) for e in evs] == [(date(2026, 11, 3), "macro:jolts:2026-09"),
+                                             (date(2026, 12, 1), "macro:jolts:2026-10")]
+    assert evs[0].at == utc(2026, 11, 3, 15, 0) and "跳过" in caplog.text
+
+
+async def test_bls_rolling_ics_no_false_reschedule_or_removal(settings):
+    full = [(datetime(2027, m, d, 14, 0, tzinfo=UTC), JOLTS) for m, d in [(3, 11), (4, 1), (4, 29), (6, 3)]]
+
+    class Src(EventSource):
+        name, authoritative = "bls", True
+
+        def __init__(self):
+            self.entries = full
+
+        async def collect(self, symbols, start, end):
+            return [e for e in bls_events(self.entries, {"jolts"}) if start <= e.day <= end]
+
+    st, src = Storage(":memory:"), Src()
+    hub = EventHub(settings, [src], st)
+    await hub.refresh(utc(2027, 3, 20, 12, 0))
+    src.entries = full[2:]  # 03-11、04-01 已发布，掉出 ics
+    res = await hub.refresh(utc(2027, 4, 2, 12, 0))
+    assert [c for _, c in res.changes] == []
+
+
+def test_cached_source_drops_duplicate_keys(caplog):
+    from tickersentinel.sources.events_macro import unique_keys
+
+    a = Event(kind="macro", symbol="US", day=date(2026, 11, 3), title="甲", key="macro:x:1", source="bea")
+    b = Event(kind="macro", symbol="US", day=date(2026, 12, 3), title="乙", key="macro:x:1", source="bea")
+    assert unique_keys("bea", [a, b]) == [a] and "重复的 key" in caplog.text
+
+
 def test_ics_folding_and_utc_times():
     text = ("BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nDTSTART:20261110T133000Z\r\nSUMMARY:Consumer Price\r\n  Index\r\nEND:VEVENT\r\n"
             "BEGIN:VEVENT\r\nDTSTART;TZID=US-Eastern:20260306T083000\r\nSUMMARY:Employment Situation\r\nEND:VEVENT\r\n")
@@ -169,6 +249,51 @@ def test_census_retail_sales():
     assert rs.title == "美国零售销售（12 月）" and et(rs) == "2027-01-15 08:30" and rs.source == "census"
     assert all(k.startswith("macro:retail_sales:") for k in evs)
     assert "macro:durable_goods:2026-12" in by_key(census_events(rows, {"durable_goods"}))
+
+
+CENSUS_2026_PAGE = """<table><tr height="20">
+    <td height="20"><a href="/retail">Advance Monthly Sales for Retail and Food Services</a></td>
+    <td sorttable_customkey="202612150830">December 15, 2026</td><td>8:30 AM</td><td>November 2026</td>
+</tr></table>"""
+
+
+async def test_census_partial_failure_is_not_complete_and_does_not_reconcile(settings):
+    """下一年的页面临时取不到（403 / 5xx / 网络错误）：这一轮不是完整清单，不能据此删掉库里明年的发布。
+    只有“下一年还没公布”（404，且从来没取到过）才算完整。"""
+    status = {"2026": 200, "2027": 200}
+
+    def handler(request):
+        year = "2027" if "2027" in str(request.url) else "2026"
+        if status[year] == "empty":  # 页面改版：200 但解析不出条目
+            return httpx.Response(200, text="<html><body>maintenance</body></html>")
+        if status[year] != 200:
+            return httpx.Response(status[year], text="blocked")
+        return httpx.Response(200, text=CENSUS_2026_PAGE if year == "2026" else read("census_listview_2027.html"))
+
+    src = CensusEvents(["retail_sales"], client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+                       today=date(2026, 11, 20))
+    st = Storage(":memory:")
+    hub = EventHub(settings, [src], st)
+    first = await hub.refresh(utc(2026, 11, 21, 0, 30))
+    keys = {e.key for e in first.events if e.source == "census"}
+    assert {"macro:retail_sales:2026-11", "macro:retail_sales:2026-12"} <= keys and src.complete()
+    for bad in (403, 404, "empty"):  # 取到过 2027 页之后再 404 / 空页也当临时失败
+        status["2027"] = bad
+        src._cached_at -= 7 * 3600  # 缓存过期，重新下载
+        res = await hub.refresh(utc(2026, 11, 21, 12, 40))
+        assert not src.complete() and not [c for _, c in res.changes if c == "removed"]
+        assert "macro:retail_sales:2026-12" in {e.key for e in st.events_between(date(2027, 1, 1), date(2027, 3, 1))}
+    # 今年的页面失败、明年的成功：同样不完整
+    status.update({"2026": 403, "2027": 200})
+    src._cached_at -= 7 * 3600
+    res = await hub.refresh(utc(2026, 11, 21, 13, 0))
+    assert not src.complete() and not [c for _, c in res.changes if c == "removed"]
+    assert "macro:retail_sales:2026-11" in {e.key for e in st.events_between(date(2026, 12, 1), date(2026, 12, 31))}
+    # 下一年还没公布（从来没取到过，404）：今年的清单是完整的
+    fresh = CensusEvents(["retail_sales"], today=date(2026, 11, 20), client=httpx.AsyncClient(transport=httpx.MockTransport(
+        lambda r: httpx.Response(404, text="nf") if "2027" in str(r.url) else httpx.Response(200, text=CENSUS_2026_PAGE))))
+    assert [e.key for e in await fresh.collect([], date(2026, 11, 1), date(2027, 3, 1))] == ["macro:retail_sales:2026-11"]
+    assert fresh.complete()
 
 
 # ───────── 国债拍卖 ─────────
@@ -230,6 +355,29 @@ async def test_cached_source_keeps_last_good_result():
     broken = BOJEvents(client=httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(200, text="<html/>"))))
     with pytest.raises(SourceError):
         await broken.collect([], date(2026, 10, 1), date(2027, 1, 31))
+
+
+async def test_cached_source_keeps_cache_on_empty_or_unparseable_result():
+    """维护页 / 改版：解析出空结果不覆盖缓存；解析器抛 ValueError（日期写坏）也走“沿用旧结果”，而不是整轮失败。"""
+    good = read("bea_release_dates.json")
+    bad_date = json.dumps({"Gross Domestic Product": {"release_dates": ["2026-13-40T08:30:00-05:00"]}})
+    replies = [good, json.dumps({"error": "maintenance"}), bad_date]
+
+    def handler(request):
+        return httpx.Response(200, text=replies.pop(0) if len(replies) > 1 else replies[0])
+
+    src = BEAEvents(["gdp", "pce"], client=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    first = await src.collect([], date(2026, 1, 1), date(2027, 12, 31))
+    assert first and any(e.key == "macro:gdp:2026Q3:1" for e in first)
+    src._cached_at -= 7 * 3600
+    assert await src.collect([], date(2026, 1, 1), date(2027, 12, 31)) == first  # 空结果：沿用
+    src._cached_at -= 7 * 3600
+    assert await src.collect([], date(2026, 1, 1), date(2027, 12, 31)) == first  # ValueError：沿用
+
+    fresh = BEAEvents(["gdp"], client=httpx.AsyncClient(transport=httpx.MockTransport(
+        lambda r: httpx.Response(200, text=bad_date))))
+    with pytest.raises(SourceError, match="解析失败"):  # 从来没成功过：抛 SourceError（不是裸的 ValueError）
+        await fresh.collect([], date(2026, 1, 1), date(2027, 12, 31))
 
 
 # ───────── 按规则推算 ─────────

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tickersentinel"
-version = "0.1.0"
+version = "0.2.0"
 description = "Portfolio-aware market monitor and research assistant: scheduled briefs, 24/5 intraday move alerts with LLM attribution, an event calendar, Feishu push and a local web UI; local LLM by default"
 readme = "README.md"
 license = "MIT"
@@ -30,9 +30,10 @@ dependencies = [
     "numpy>=1.26",
     "yfinance>=1.7,<2",  # 用到 1.x 的内部接口（yfinance.multi._download_impl、yf.config.debug），只在 1.7 上测过
     "apscheduler>=3.10,<4",
-    "exchange-calendars>=4.5",
+    "exchange-calendars>=4.5,<5",  # 用到交易日历的收录范围与 4.x 的接口（决策 10）；新大版本先测再放开
     "anthropic>=1.13",  # 用到 beta.messages 的 fallbacks / output_config
     "ruamel.yaml>=0.18",  # tsen scope / 飞书 /scope 改 assets.yaml 时保留注释和格式
+    "lxml>=4.9",  # DART 公告原文（交易所 KIND 的 HTML、不保证合法的 dart4 XML，用 recover 模式）；原先只是 yfinance 的间接依赖
 ]
 
 [project.urls]
@@ -43,7 +44,7 @@ Repository = "https://github.com/fengchaoya/tickersentinel"
 # 推送渠道：飞书 pip install -e ".[feishu]"（推送、对话、日历 / 多维表格同步都要）；telegram 是占位（渠道还没实现，见 TODO.md）
 telegram = ["python-telegram-bot>=21"]
 feishu = ["lark-oapi>=1.7"]  # 用到 1.7 起的 lark_oapi.channel.FeishuChannel
-dev = ["pytest>=8", "pytest-asyncio>=0.23"]
+dev = ["pytest>=8", "pytest-asyncio>=0.23", "ruff>=0.17"]
 # 本机网页（tsen web；tsen run 顺带启动）：pip install -e ".[web]"
 web = ["fastapi>=0.115", "uvicorn>=0.30", "jinja2>=3.1"]
 
@@ -57,8 +58,25 @@ where = ["src"]
 [tool.setuptools.package-data]
 tickersentinel = ["web/templates/**/*", "web/static/**/*"]
 
+[tool.ruff]
+# 只做最便宜的一层检查（pyflakes + pycodestyle + bugbear）；CI 和本机一样跑 `ruff check src tests`。版本在 CI 里固定
+line-length = 160  # 项目的注释和推送文案都是长行，160 以内
+target-version = "py311"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B"]
+ignore = [
+    "B905",  # zip() 不强制写 strict=：项目里的 zip 大多是有意截短 / 等长的，逐个标注收益很小
+]
+
+[tool.ruff.lint.per-file-ignores]
+"src/tickersentinel/llm/prompts.py" = ["E501"]  # 提示词正文：折行会改掉发给模型的文本
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# 让 pytest 总是测当前目录的 src/（在 worktree 里借用主仓库 .venv 时，editable 安装指向的是主仓库的 src/）
+pythonpath = ["src"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 filterwarnings = ["ignore::DeprecationWarning"]

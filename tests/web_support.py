@@ -24,13 +24,13 @@ BASE_URL = "http://127.0.0.1:8765"
 
 def make_ctx(settings, *, storage: Storage | None = None, calendar: MarketCalendar | None = None, prices=None,
              events=None, macro=None, mode: str = "standalone", now: datetime | None = None, bars=None,
-             collector=None) -> WebContext:
+             collector=None, fed=None) -> WebContext:
     kw = {}
     if now is not None:
         kw["clock"] = lambda: now
     return WebContext(settings=settings, storage=storage or Storage(":memory:"), calendar=calendar or MarketCalendar(),
                       prices=prices, events=events, macro=macro, mode=mode, token="test-token", bars=bars,
-                      collector=collector, **kw)  # type: ignore[arg-type]
+                      collector=collector, fed=fed, **kw)  # type: ignore[arg-type]
 
 
 @contextlib.asynccontextmanager

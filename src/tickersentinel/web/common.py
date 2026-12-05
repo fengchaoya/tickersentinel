@@ -24,8 +24,8 @@ HERE = Path(__file__).resolve().parent
 TEMPLATES_DIR = HERE / "templates"
 STATIC_DIR = HERE / "static"
 
-NAV = [("overview", "总览", "/"), ("alerts", "异动", "/alerts"), ("calendar", "日历", "/calendar"),
-       ("macro", "宏观", "/macro")]
+NAV = [("overview", "总览", "/"), ("alerts", "异动", "/alerts"), ("briefs", "简报", "/briefs"),
+       ("calendar", "日历", "/calendar"), ("macro", "宏观", "/macro"), ("tune", "灵敏度", "/tune")]
 
 # 监控分组（jobs/monitor.build_groups 的 key）的中文名
 GROUP_NAMES = {"us": "美股", "cme": "期货", "utc": "加密货币", "XKRX": "首尔", "XTKS": "东京", "XHKG": "香港",

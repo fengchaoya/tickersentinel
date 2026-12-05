@@ -23,6 +23,7 @@ from tickersentinel.config import is_us_symbol
 from tickersentinel.models import Quote
 from tickersentinel.sources.base import PriceSource, SourceError
 from tickersentinel.sources.http import get_json, make_client
+from tickersentinel.sources.prices_legs import merge_legs
 from tickersentinel.sources.prices_yfinance import build_quotes
 from tickersentinel.timeutil import ET, UTC, utcnow
 
@@ -54,7 +55,7 @@ class AlpacaPriceSource(PriceSource):
             raise SourceError("使用 Alpaca 需要在 .env 中填写 ALPACA_API_KEY_ID 和 ALPACA_API_SECRET_KEY")
         self.feed = feed
         self._auth = {"APCA-API-KEY-ID": key_id, "APCA-API-SECRET-KEY": secret}
-        self._client = client or make_client(timeout)
+        self._client = client or make_client(timeout, follow_redirects=False)  # 密钥在请求头里：不跟着重定向发出去（审查 prices-7）
 
     async def aclose(self) -> None:
         await self._client.aclose()
@@ -71,7 +72,9 @@ class AlpacaPriceSource(PriceSource):
             "start": _iso(start),
             "limit": 10000,
             "feed": self.feed,
-            "adjustment": "raw",
+            # 按拆股换算（2026-11-07 审查：raw 时 SOXX 一拆三以后，官方收盘把拆股前每天的收盘写回旧价格 ≈450，
+            # 和 yfinance 换算过的开高低（≈150）拼成一行，检测的昨收、β 全错）；不换算分红，和 yfinance 的 Close 同一口径
+            "adjustment": "split",
             "sort": "asc",
         }
         if end is not None:
@@ -139,12 +142,8 @@ class RoutedPriceSource(PriceSource):
         us, foreign = self._split(list(symbols))
         if self.us is self.foreign:
             return await getattr(self.us, method)(list(symbols), *args, **kw)
-        out: dict = {}
-        if us:
-            out.update(await getattr(self.us, method)(us, *args, **kw))
-        if foreign:
-            out.update(await getattr(self.foreign, method)(foreign, *args, **kw))
-        return out
+        # 部分失败的语义统一在 merge_legs：一路出错只少那一路（分钟线记进 failed），都失败才抛（审查 prices-4、detect-1）
+        return await merge_legs([(self.us, us), (self.foreign, foreign)], method, *args, **kw)
 
     async def intraday_bars(self, symbols, start, end=None, *, prepost: bool = False):
         return await self._route("intraday_bars", symbols, start, end, prepost=prepost)

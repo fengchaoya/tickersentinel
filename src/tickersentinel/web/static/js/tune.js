@@ -1,0 +1,260 @@
+/* 灵敏度页（/tune）：总表点一行 → 调整面板；按日波动建议、预览改动、回放对比（后台任务，轮询进度）、确认写入、撤销。
+   写请求走 tsen.fetch（自动带 X-Tsen-Token）。写入 / 撤销成功后刷新页面（“现在的标准”和来源都变了），结果先记在 sessionStorage。 */
+(function () {
+  "use strict";
+  var MSG_KEY = "tsen.tune.msg";
+
+  function ss(k, v) {
+    try { if (v === undefined) return sessionStorage.getItem(k); if (v === null) sessionStorage.removeItem(k); else sessionStorage.setItem(k, v); }
+    catch (e) { return null; }
+    return null;
+  }
+
+  // 接口出错时取出 {"detail": "..."} 里的中文说明
+  function api(url, opts) {
+    return tsen.fetch(url, opts).then(function (r) {
+      return r.text().then(function (t) {
+        var data = null;
+        try { data = t ? JSON.parse(t) : null; } catch (e) { data = null; }
+        if (!r.ok) {
+          var err = new Error((data && data.detail) || t || ("HTTP " + r.status));
+          err.status = r.status; err.data = data;
+          throw err;
+        }
+        return data;
+      });
+    });
+  }
+
+  function post(url, body) {
+    return api(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  }
+
+  function esc(s) {
+    return String(s).replace(/[&<>"']/g, function (c) { return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]; });
+  }
+
+  function lines(msg, items, cls) {
+    var h = '<div class="' + (cls || "ok") + '">' + esc(msg) + "</div>";
+    if (items && items.length) h += "<ul>" + items.map(function (x) { return "<li>" + esc(x) + "</li>"; }).join("") + "</ul>";
+    return h;
+  }
+
+  // 总表：点一行打开它的调整面板（表格是 htmx 换进来的，用事件委托）
+  document.addEventListener("click", function (e) {
+    var tr = e.target.closest("tr.clickable[data-href]");
+    if (tr && !e.target.closest("a, button, input")) window.location.href = tr.getAttribute("data-href");
+  });
+
+  // 撤销（撤销卡片也是 htmx 换进来的）
+  document.addEventListener("click", function (e) {
+    var b = e.target.closest('[data-tune="undo"]');
+    if (!b) return;
+    if (!window.confirm("撤销最近一次改动：" + (b.getAttribute("data-summary") || "") + "？")) return;
+    b.disabled = true;
+    // expect：确认框里写的是哪一次；服务器发现最近一次已经换了（别处又改过）就 409，不撤
+    post("/api/tune/undo", { expect: b.getAttribute("data-id") }).then(function (res) {
+      ss(MSG_KEY, JSON.stringify({ msg: res.message, lines: res.lines }));
+      window.location.reload();
+    }).catch(function (err) {
+      b.disabled = false;
+      tsen.toast("没有撤销：" + err.message);
+      if (err.status === 409 && window.htmx) htmx.trigger(document.body, "tune:changed");  // 撤销卡片和总表换成现在的
+    });
+  });
+
+  var saved = ss(MSG_KEY);
+  ss(MSG_KEY, null);
+
+  var root = document.getElementById("detail");
+  if (!root) {
+    if (saved) { try { tsen.toast(JSON.parse(saved).msg); } catch (e) { /* 忽略 */ } }
+    return;
+  }
+  var code = root.getAttribute("data-code");
+  var readonly = root.getAttribute("data-readonly") === "1";
+  var hasPrices = root.getAttribute("data-has-prices") === "1";
+  var form = document.getElementById("tn-form");
+  var dayIn = form.querySelector('input[name="day"]');
+  var rapidIn = form.querySelector('input[name="rapid"]');
+  var planEl = document.getElementById("tn-plan");
+  var noteEl = document.getElementById("tn-suggest-note");
+  var destEl = document.getElementById("tn-dest");
+  var applyBtn = root.querySelector('[data-tune="apply"]');
+  var replayBtn = root.querySelector('[data-tune="replay"]');
+  var resultEl = document.getElementById("tn-result");
+  var replayEl = document.getElementById("tn-replay");
+  var progEl = document.getElementById("tn-progress");
+  var phaseEl = document.getElementById("tn-phase");
+  var daysIn = document.getElementById("tn-days");
+  var suggestion = null;
+  var seq = 0;
+  var lastPlan = null;
+
+  if (saved) {
+    try { var m = JSON.parse(saved); resultEl.innerHTML = lines(m.msg, m.lines); } catch (e) { /* 忽略 */ }
+  }
+
+  function inputs() { return { code: code, day: dayIn.value.trim(), rapid: rapidIn.value.trim() }; }
+  // 输入框还是“现在的标准”（读者没动过）：只有这时才把按日波动的建议自动填进去，不覆盖读者已经写的数字
+  function untouched() {
+    return dayIn.value.trim() === (dayIn.getAttribute("data-current") || "").trim() &&
+           rapidIn.value.trim() === (rapidIn.getAttribute("data-current") || "").trim();
+  }
+
+  function preview() {
+    var my = ++seq;
+    var q = inputs();
+    var url = "/api/tune/plan?code=" + encodeURIComponent(code) + "&day=" + encodeURIComponent(q.day) + "&rapid=" + encodeURIComponent(q.rapid);
+    applyBtn.disabled = true;
+    lastPlan = null;
+    markReplay(null);
+    return api(url).then(function (p) {
+      if (my !== seq) return;
+      p.sent = { day: q.day, rapid: q.rapid };  // 这份预览是按哪两个数算的：确认写入时原样提交这两个（不读点击那一刻的输入框）
+      lastPlan = p;
+      planEl.innerHTML = p.html;
+      destEl.textContent = p.destination || "—";
+      applyBtn.disabled = !p.can_write;
+      markReplay(p);
+    }).catch(function (err) {
+      if (my !== seq) return;
+      lastPlan = null;
+      planEl.innerHTML = '<span class="tn-err">' + esc(err.message) + "</span>";
+    });
+  }
+
+  // 下面的回放对比是按哪组数字跑的（结果里的 data-day / data-rapid）：和现在这份预览的“改后”不一样（或者输入刚改、
+  // 新的预览还没回来）就灰掉并写明，别把旧数字的对比当成新预览的依据
+  function markReplay(p) {
+    var r = replayEl.querySelector(".tn-replay");
+    var old = replayEl.querySelector(".tn-stale-note");
+    if (old) old.remove();
+    if (!r) { replayEl.classList.remove("tn-replay-stale"); return; }
+    var same = p && p.new && p.new.day === r.getAttribute("data-day") && p.new.rapid === r.getAttribute("data-rapid");
+    replayEl.classList.toggle("tn-replay-stale", !same);
+    if (!same) {
+      var n = document.createElement("div");
+      n.className = "note tn-stale-note";
+      n.textContent = "输入已改：下面是按 全天 " + r.getAttribute("data-day") + "；急涨急跌 " + r.getAttribute("data-rapid") +
+                      " 回放的结果，不是现在这组数字。要看现在的，重新点回放对比。";
+      replayEl.insertBefore(n, replayEl.firstChild);
+    }
+  }
+
+  var timer = null;
+  // 一改输入框就作废上一份预览（包括还没回来的那次）：按钮要等新的预览回来才能点，确认框里写的就是会写进去的
+  function schedule() {
+    clearTimeout(timer);
+    ++seq;
+    lastPlan = null;
+    applyBtn.disabled = true;
+    markReplay(null);
+    timer = setTimeout(preview, 350);
+  }
+  dayIn.addEventListener("input", schedule);
+  rapidIn.addEventListener("input", schedule);
+
+  // 建议值写进输入框：建议里没有、现在却有的窗口写成 “w:0”（tsen scope tune 的建议是整组替换，输入框只改写出来的窗口）
+  function suggestionText(p) {
+    var now = {};
+    p.old.rapid.split(/\s+/).forEach(function (x) { var w = x.split(":")[0]; if (w) now[w] = true; });
+    var sug = {};
+    p.new.rapid.split(/\s+/).forEach(function (x) { var w = x.split(":")[0]; if (w) sug[w] = true; });
+    var extra = Object.keys(now).filter(function (w) { return !sug[w]; }).map(function (w) { return w + ":0"; });
+    return { day: p.new.day, rapid: [p.new.rapid].concat(extra).join(" ") };
+  }
+
+  function loadSuggestion(fill) {
+    if (!hasPrices) {
+      noteEl.textContent = "没有行情数据源：算不了日波动，可以直接改数字。";
+      return Promise.resolve();
+    }
+    noteEl.innerHTML = '<span class="spinner"></span> 正在按日波动算建议…';
+    return api("/api/tune/plan?suggest=1&code=" + encodeURIComponent(code)).then(function (p) {
+      suggestion = suggestionText(p);
+      noteEl.textContent = p.unchanged ? (p.basis + "：和现在的一样，不用改。") : (p.basis + "：全天 " + p.new.day + "；急涨急跌 " + p.new.rapid + "。");
+      if (fill && !p.unchanged && untouched()) { dayIn.value = suggestion.day; rapidIn.value = suggestion.rapid; }
+    }).catch(function (err) {
+      suggestion = null;
+      noteEl.textContent = err.message;
+    });
+  }
+
+  form.addEventListener("click", function (e) {
+    var b = e.target.closest("[data-tune]");
+    if (!b) return;
+    var act = b.getAttribute("data-tune");
+    if (act === "reset") {
+      clearTimeout(timer);
+      dayIn.value = dayIn.getAttribute("data-current");
+      rapidIn.value = rapidIn.getAttribute("data-current");
+      preview();
+    } else if (act === "suggest") {
+      (suggestion ? Promise.resolve() : loadSuggestion(false)).then(function () {
+        clearTimeout(timer);
+        if (suggestion) { dayIn.value = suggestion.day; rapidIn.value = suggestion.rapid; }
+        preview();
+      });
+    }
+  });
+
+  // 回放对比：开任务 → 每秒问一次进度
+  var polling = null;
+  function poll(id) {
+    clearTimeout(polling);
+    api("/api/tune/jobs/" + id).then(function (j) {
+      progEl.classList.remove("hidden");
+      progEl.querySelector("i").style.width = Math.round((j.progress || 0) * 100) + "%";
+      phaseEl.textContent = j.phase + "（" + Math.round(j.elapsed) + " 秒）";
+      if (j.status === "running") { polling = setTimeout(function () { poll(id); }, 1000); return; }
+      replayBtn.disabled = false;
+      progEl.classList.add("hidden");
+      if (j.status === "done") { replayEl.innerHTML = j.html || ""; markReplay(lastPlan); }
+      else replayEl.innerHTML = '<div class="tn-err">回放没做成：' + esc(j.error) + "</div>";
+    }).catch(function (err) {
+      replayBtn.disabled = false;
+      progEl.classList.add("hidden");
+      replayEl.innerHTML = '<div class="tn-err">' + esc(err.message) + "</div>";
+    });
+  }
+
+  replayBtn.addEventListener("click", function () {
+    var body = inputs();
+    body.days = parseInt(daysIn.value, 10) || 10;
+    replayBtn.disabled = true;
+    replayEl.innerHTML = "";
+    post("/api/tune/replay", body).then(function (j) { poll(j.id); }).catch(function (err) {
+      if (err.status === 409 && err.data && err.data.job && err.data.job.code === code) {
+        // 已经有一个这只资产的在跑（别的标签页点的）：接着看它，数字不一样时 markReplay 会标出来
+        replayEl.innerHTML = '<div class="note">' + esc(err.message) + "</div>";
+        poll(err.data.job.id);
+        return;
+      }
+      replayBtn.disabled = false;
+      replayEl.innerHTML = '<div class="tn-err">' + esc(err.message) + "</div>";
+    });
+  });
+
+  applyBtn.addEventListener("click", function () {
+    if (readonly || !lastPlan || !lastPlan.sent) return;
+    var plan = lastPlan;
+    // 提交的是确认框里那份预览用的数字；expect 让服务器核对它重新算出来的和确认框里的一样（中间配置被别处改了就不写）
+    var q = { code: code, day: plan.sent.day, rapid: plan.sent.rapid, expect: { day: plan.new.day, rapid: plan.new.rapid } };
+    if (!window.confirm("写入 " + plan.label + " 的警报标准？\n全天 " + plan.new.day + "；急涨急跌 " + plan.new.rapid +
+                        "\n写到：" + plan.destination)) return;
+    applyBtn.disabled = true;
+    post("/api/tune/apply", q).then(function (res) {
+      if (!res.ok) { resultEl.innerHTML = lines(res.message, [], "muted"); return; }
+      ss(MSG_KEY, JSON.stringify({ msg: res.message, lines: res.lines }));
+      window.location.reload();
+    }).catch(function (err) {
+      applyBtn.disabled = false;
+      resultEl.innerHTML = lines("没有写入：" + err.message, [], "err");
+      if (err.status === 409) preview();  // 预览之后标准变了：按现在的配置重新预览，读者再确认一次
+    });
+  });
+
+  // 打开面板：先显示现在的标准，再按日波动算建议填进输入框（和 tsen scope tune 不给数字时一样）
+  preview().then(function () { return saved ? loadSuggestion(false) : loadSuggestion(true); }).then(preview);
+})();

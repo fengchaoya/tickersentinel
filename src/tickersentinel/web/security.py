@@ -5,6 +5,8 @@
 2. 写请求（POST / PUT / PATCH / DELETE）必须带请求头 X-Tsen-Token，值等于页面 meta 里的 token（每个进程随机生成）。
    其他网站读不到这个值（同源策略），也没法跨域加自定义请求头（会先发预检，我们不开 CORS），所以伪造不了；
    带了 Origin 的再核对一次是本机。
+   进程重启后 token 换了：开着的旧页面用 GET /api/token（factory.py）取新的——和页面 meta 一样受同源策略保护，
+   别的网站读不到响应；带了 Sec-Fetch-Site 的只接受同源。
 """
 
 from __future__ import annotations
@@ -15,6 +17,7 @@ from typing import Any, Awaitable, Callable
 ALLOWED_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 UNSAFE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 TOKEN_HEADER = "x-tsen-token"
+STALE_HEADER = b"x-tsen-stale-token"  # token 不对时 403 带上它（前端据此换 token 重发，见 app.js）
 
 Scope = dict[str, Any]
 ASGIApp = Callable[[Scope, Callable, Callable], Awaitable[None]]
@@ -49,13 +52,15 @@ class LocalOnlyMiddleware:
                 await _reply(send, 403, "拒绝来自其他网站的请求")
                 return
             if not hmac.compare_digest(headers.get(TOKEN_HEADER, ""), self.token):
-                await _reply(send, 403, "缺少或错误的 X-Tsen-Token（请刷新页面再试）")
+                # 标一个响应头：页面能认出“token 过期”（tsen run / tsen web 重启过），去 /api/token 换新的再重发一次
+                await _reply(send, 403, "缺少或错误的 X-Tsen-Token（请刷新页面再试）", [(STALE_HEADER, b"1")])
                 return
         await self.app(scope, receive, send)
 
 
-async def _reply(send: Callable, status: int, text: str) -> None:
+async def _reply(send: Callable, status: int, text: str, extra: list[tuple[bytes, bytes]] | None = None) -> None:
     body = text.encode("utf-8")
     await send({"type": "http.response.start", "status": status,
-                "headers": [(b"content-type", b"text/plain; charset=utf-8"), (b"content-length", str(len(body)).encode())]})
+                "headers": [(b"content-type", b"text/plain; charset=utf-8"), (b"content-length", str(len(body)).encode()),
+                            *(extra or [])]})
     await send({"type": "http.response.body", "body": body})

@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import logging
 import os
 import signal
-from datetime import date, datetime, time, timedelta
+from datetime import datetime, time, timedelta
 
 from tickersentinel.agents.attribution import Attributor
 from tickersentinel.agents.brief import BriefBuilder, BriefKind
@@ -25,8 +26,11 @@ from tickersentinel.news.hub import NewsHub
 from tickersentinel.notify import build_notifier
 from tickersentinel.notify.recording import RecordingNotifier
 from tickersentinel.scope.chat import ScopeChat
+from tickersentinel.sources.fed_odds import FedOddsSource
 from tickersentinel.sources.macro import MacroSource
-from tickersentinel.sources import build_event_sources, build_news_sources, build_price_source, build_sec
+from tickersentinel.sources import (
+    build_dart, build_event_sources, build_news_sources, build_price_source, build_sec, korea_source,
+)
 from tickersentinel.storage import Storage
 from tickersentinel.timeutil import parse_hhmm, utcnow
 
@@ -36,6 +40,28 @@ DIGEST_SKIPPED_KEY = "events:digest_skipped"
 CATCH_UP_GRACE = timedelta(minutes=10)  # 过了定时点这么久还没发，才算“错过”（给正常的定时任务留时间）
 CATCH_UP_ATTEMPTS = 3  # 同一份简报当天最多补发几次（生成失败时不至于每 15 分钟报一次错）
 _WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+DRAIN_TIMEOUT = 60.0  # 退出时最多等后台归因这么多秒（launchd 默认 20 秒后 SIGKILL，再按一次 Ctrl+C 也能直接退出）
+
+
+def install_stop_signals(loop: asyncio.AbstractEventLoop, callback) -> list[int]:
+    """SIGINT / SIGTERM → callback（优雅退出）。返回装上了的信号（Windows 上装不了）。"""
+    out = []
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, callback)
+            out.append(sig)
+        except (NotImplementedError, RuntimeError):  # Windows
+            pass
+    return out
+
+
+def release_stop_signals(loop: asyncio.AbstractEventLoop, sigs: list[int]) -> None:
+    """卸掉 install_stop_signals 装的处理：之后 SIGINT 恢复成抛 KeyboardInterrupt、SIGTERM 恢复成直接结束进程。"""
+    for sig in sigs:
+        try:
+            loop.remove_signal_handler(sig)
+        except (NotImplementedError, RuntimeError, ValueError):  # pragma: no cover
+            pass
 
 
 JOB_LABELS = {"brief:premarket": "盘前简报", "brief:close": "收盘简报", "brief:weekly": "周报",
@@ -64,19 +90,25 @@ class App:
         self.calendar = MarketCalendar("XNYS")
         self.prices = build_price_source(settings)
         sec = build_sec(settings)  # 新闻（公告）与事件（Form 144、6-K）共用一个 SEC 客户端，限速全局有效
-        self.news = NewsHub(build_news_sources(settings, sec), settings.universe)
-        self.events = EventHub(settings, build_event_sources(settings, sec), self.storage)
+        # 韩国 DART 同样一个客户端：新闻（公告）与事件（业绩说明会、内部人交易计划）共用额度和缓存；预览模式不下载代码表
+        self.dart = build_dart(settings, read_only=dry_run)
+        self.news = NewsHub(build_news_sources(settings, sec, self.dart), settings.universe)
+        self.events = EventHub(settings, build_event_sources(settings, sec, self.dart), self.storage)
         self.llm = LLMClient(settings.llm)
         self.digest = EventDigest(settings, self.events, self.storage, self.llm)
         # 每条推送都记进 messages 表（网页的消息流从这里读），发送失败照样抛出、补发逻辑不变
         self.notifier = RecordingNotifier(build_notifier(settings, force_console=dry_run, log=not dry_run), self.storage)
         self.briefs = BriefBuilder(settings, self.calendar, self.prices, self.news, self.events, self.storage, self.llm)
         self.attributor = Attributor(settings, self.news, self.llm, events=self.events)
-        self.macro = MacroSource(settings, self.calendar) if settings.macro.enabled else None
         # 分钟线库（决策 21）：预览 / dry_run 只读打开正式库（还没有就是空的内存库），不采集
         bars_path = settings.resolve_path(settings.storage.bars_path)
         self.bars = BarStore.open_readonly(bars_path) if dry_run else BarStore(bars_path)
-        self.collector = (BarCollector(settings, self.calendar, self.bars, night=self.prices, macro=self.macro)
+        # 议息概率（macro.fed_odds）：ZQ 期货读分钟线库（采集在跑时），会议日期读事件表；挂在宏观快照上
+        self.fed = (FedOddsSource(settings, storage=self.storage, bars=self.bars)
+                    if settings.macro.enabled and settings.macro.fed_odds.enabled else None)
+        self.macro = MacroSource(settings, self.calendar, fed=self.fed) if settings.macro.enabled else None
+        self.collector = (BarCollector(settings, self.calendar, self.bars, night=self.prices, macro=self.macro,
+                                       korea=korea_source(self.prices))
                           if settings.bars.enabled and not dry_run else None)
         self.monitor = IntradayMonitor(settings, self.calendar, self.prices, self.storage, self.notifier, self.attributor,
                                        macro=self.macro)
@@ -90,6 +122,7 @@ class App:
         self._collect_alerted = False  # 这一段连续采集失败已经提醒过
         self._collect_alert_ok: datetime | None = None  # 提醒时采集最后一次成功的时刻（之后又成功过就重新计）
         self._briefs_running: set[str] = set()
+        self._digest_running = False  # 事件汇总正在生成：定时任务和看门狗不会同时各推一份
         self.feishu = self._build_feishu_sync()  # 飞书日历 / 多维表格同步；未开启时为 None
         self.started_at = utcnow()
         self.last_tick_at: datetime | None = None
@@ -106,9 +139,17 @@ class App:
     # ───────── 被调度的任务 ─────────
 
     def brief_sent_today(self, kind: str, now: datetime | None = None) -> bool:
+        """今天这种简报发过没有：只认今天定时点之后生成的那份。早上手动 tsen brief premarket --send 的那份不算，
+        否则它会把当天的定时简报和补发都挡掉。今天不排这种简报时（周报不在今天）按日期判断。"""
+        now = now or utcnow()
         last = self.storage.last_brief_at((kind,))
+        if last is None:
+            return False
+        due = next((d for k, d, _ in self.brief_windows(now) if k == kind), None)
+        if due is not None:
+            return last >= due
         tz = self.settings.tz
-        return last is not None and last.astimezone(tz).date() == (now or utcnow()).astimezone(tz).date()
+        return last.astimezone(tz).date() == now.astimezone(tz).date()
 
     async def run_brief(self, kind: BriefKind, *, force: bool = False, now: datetime | None = None) -> None:
         """定时任务和看门狗都会调用：同一种简报每天最多发一份、不会同时生成两份。
@@ -181,7 +222,12 @@ class App:
             await self._notify_error(f"事件日历刷新失败：{type(exc).__name__}: {exc}")
 
     async def send_event_digest(self, now: datetime | None = None) -> None:
-        """每晚的事件汇总：先刷新一次日历，再看明天有没有事件、有没有新增 / 改期，有才推送。"""
+        """每晚的事件汇总：先刷新一次日历，再看明天有没有事件、有没有新增 / 改期，有才推送。
+        定时任务和看门狗都会调用（Mac 在 20:00 之后醒来时两个同一刻到期）：正在生成时另一个直接跳过。"""
+        if self._digest_running:
+            log.info("事件汇总正在生成，跳过")
+            return
+        self._digest_running = True
         try:
             await self.events.refresh(now)
             await self.sync_feishu_calendar(now)
@@ -196,6 +242,8 @@ class App:
         except Exception as exc:
             log.exception("事件汇总失败")
             await self._notify_error(f"事件汇总失败：{type(exc).__name__}: {exc}")
+        finally:
+            self._digest_running = False
 
     async def catch_up_events(self, now: datetime | None = None) -> None:
         """看门狗（每 15 分钟）：日历超过 12 小时没刷新就刷新；过了汇总时间 4 小时内、今天还没汇总过就补发。
@@ -211,9 +259,16 @@ class App:
         h, m = parse_hhmm(ev.digest.time)
         due = datetime.combine(local.date(), time(h, m), tzinfo=tz)
         handled = self.digest.sent_today(now) or self.storage.kv_get(DIGEST_SKIPPED_KEY) == local.date().isoformat()
-        if due <= local < due + timedelta(hours=4) and not handled:
-            log.info("补发错过的事件汇总（原定 %s）", ev.digest.time)
-            await self.send_event_digest(now)
+        # 过了定时点 CATCH_UP_GRACE 才算错过（之前交给定时任务）；一直失败时当天最多补 CATCH_UP_ATTEMPTS 次，和简报一样
+        if not (due + CATCH_UP_GRACE <= local < due + timedelta(hours=4)) or handled or self._digest_running:
+            return
+        key = f"digest_attempts:{local.date().isoformat()}"
+        attempts = int(self.storage.kv_get(key) or 0)
+        if attempts >= CATCH_UP_ATTEMPTS:
+            return
+        self.storage.kv_set(key, str(attempts + 1))
+        log.info("补发错过的事件汇总（原定 %s）", ev.digest.time)
+        await self.send_event_digest(now)
 
     # ───────── 监控范围热更新（飞书 /scope 确认后立即生效；命令行 / 手工改了配置文件，一分钟内读到） ─────────
 
@@ -229,13 +284,20 @@ class App:
                 continue
         return tuple(out)
 
-    async def apply_scope(self, new: Settings) -> list[str]:
+    async def apply_scope(self, new: Settings, *, refresh_events: bool = True) -> list[str]:
         """换成新的监控范围（只换 universe：assets.yaml 与 config/themes/ 的内容；settings.yaml 里其他设置的改动要重启才生效）。
         返回范围的变化，给读者看。"""
         from tickersentinel.scope.edit import describe_change_effects
 
         # 只换 universe：阈值变化按“现在的 monitor.price + 新的 assets / 主题”算，和实际生效的一致
         effects = describe_change_effects(self.settings, self.settings.model_copy(update={"universe": new.universe}))
+        related = self.settings.events.related
+
+        def event_scope(u) -> tuple:  # 事件日历收集什么、标题里的公司名、只看持仓的来源看哪些代码、事件归到哪只持仓
+            return (tuple(u.event_symbols), tuple(sorted(u.filing_symbols)), tuple(sorted(u.holding_listings)),
+                    tuple(sorted(u.underlying_map.items())), tuple(sorted(u.event_names(related).items())))
+
+        events_changed = event_scope(self.settings.universe) != event_scope(new.universe)
         self.settings.universe = new.universe
         self.news.universe = new.universe
         self.monitor.reload()
@@ -246,7 +308,11 @@ class App:
             self.macro._cache = None  # 板块指标跟着主题变
         self._scope_sig = self.scope_signature()
         log.info("监控范围已更新：%s", "；".join(effects) or "没有变化")
-        if not self.dry_run:  # 新加的公司马上收集一次事件（后台进行）
+        # 新加的公司马上收集一次事件（后台进行）。只调了阈值（网页 /tune、tsen scope tune）时收集范围没变，不刷新：
+        # 刷新要把每个事件来源都请求一遍、再同步飞书日历；单独运行的 tsen web 写了配置，tsen run 一分钟内热更新又会做一遍
+        # 单独运行的 tsen web 重读配置时不刷新事件日历：交给正在跑的 tsen run 热更新时去做，免得两个进程各请求一遍所有事件来源、
+        # 同时写 events 表、出错各推一次（第五轮复查 web-1）
+        if not self.dry_run and events_changed and refresh_events:
             task = asyncio.create_task(self.refresh_events())
             self._bg.add(task)
             task.add_done_callback(self._bg.discard)
@@ -289,8 +355,9 @@ class App:
                 f"分钟线采集已连续失败 {st.failures} 轮（约 {mins} 分钟）：{st.last_error or '原因见日志'}\n"
                 "盯盘自己取数，不受影响；网页的宏观页、走势图会缺这一段，恢复后自动补上。")
 
-    async def maybe_reload_scope(self) -> None:
-        """配置文件变了就重新读。读不通（正在编辑、写错了）只提醒一次，继续按原来的范围运行，改好后自动读到。"""
+    async def maybe_reload_scope(self, *, notify: bool = True) -> None:
+        """配置文件变了就重新读。读不通（正在编辑、写错了）只提醒一次，继续按原来的范围运行，改好后自动读到。
+        notify=False：只记日志、不推送（单独运行的 tsen web 用：推送由正在运行的 tsen run 自己发，不重复）。"""
         sig = self.scope_signature()
         if sig == self._scope_sig:
             return
@@ -301,18 +368,22 @@ class App:
             new = load_settings(self.settings.paths[0], load_env=False)
         except Exception as exc:
             log.warning("配置文件读不通，还按原来的范围运行：%s", exc)
+            if not notify:
+                return
             await self._notify_error(f"配置文件读不通，还按原来的监控范围运行；改好后会自动重新读取：{type(exc).__name__}: {exc}")
             return
         new.secrets = self.settings.secrets
+        new.apply_overrides(self.settings)  # 运行时的覆盖（worktree 沙盒的推送渠道……）不算 settings.yaml 的改动
         others = (self.settings.model_dump(exclude={"universe", "secrets"}) != new.model_dump(exclude={"universe", "secrets"}))
         restart = "settings.yaml 里的改动（除了监控范围）要重启 tsen run 才生效"
         if self.settings.universe.model_dump() == new.universe.model_dump():  # 只改了 settings.yaml：不重载
             if others:
                 log.warning(restart)
-                await self._notify_error(restart)
+                if notify:
+                    await self._notify_error(restart)
             return
-        effects = await self.apply_scope(new)
-        if effects or others:
+        effects = await self.apply_scope(new, refresh_events=notify)
+        if notify and (effects or others):
             body = "\n".join([*(f"- {x}" for x in effects), *([f"（{restart}）"] if others else [])])
             try:
                 await self.notifier.send(Message(title="🔧 监控范围已更新", body=body, kind="info"))
@@ -342,6 +413,15 @@ class App:
             self.write_heartbeat()
             self.spawn_feishu_alerts()
 
+    async def heartbeat_tick(self) -> None:
+        """不开盘中监控（monitor.enabled: false）时代替 monitor_tick 的那两件事：读到配置文件的改动、写心跳。"""
+        try:
+            await asyncio.wait_for(self.maybe_reload_scope(), self.job_timeout("monitor"))
+        except Exception:  # 含超时：热更新出错不能让心跳停掉
+            log.exception("检查配置文件变化失败")
+        finally:
+            self.write_heartbeat()
+
     # ───────── 网页（web/）：心跳、上下文 ─────────
 
     def write_heartbeat(self) -> None:
@@ -368,6 +448,8 @@ class App:
             "events_refreshed_at": (lr.isoformat() if (lr := self.events.last_refresh()) else None),
             "web_url": getattr(self.web, "url", None), "next_jobs": jobs[:6],
             "bars": self.collector.status_json() if self.collector is not None else None,
+            # 当前段的基线是降级估计的组（段开始时日线 / 夜盘 / 某些代码取不到，jobs/monitor 会过几分钟重估）
+            "degraded": self.monitor.degraded_status() if getattr(self, "monitor", None) is not None else {},
         }
         try:
             self.storage.kv_set("runtime:heartbeat", json.dumps(hb, ensure_ascii=False))
@@ -379,7 +461,9 @@ class App:
 
         return WebContext(settings=self.settings, storage=self.storage, calendar=self.calendar, prices=self.prices,
                           events=self.events, macro=self.macro, bars=self.bars, collector=self.collector,
-                          chat=self.chat, mode=mode)  # type: ignore[arg-type]
+                          chat=self.chat, apply_scope=self.apply_scope, fed=self.fed, mode=mode,  # type: ignore[arg-type]
+                          # 灵敏度页用之前先核对配置文件有没有被别处改过（单独运行时没有检测任务替它做；推送留给 tsen run）
+                          refresh_scope=functools.partial(self.maybe_reload_scope, notify=mode == "embedded"))
 
     # ───────── 飞书日历 / 多维表格同步（notify.feishu_sync，默认关闭；失败只记日志，首次失败推送一条提醒） ─────────
 
@@ -429,6 +513,9 @@ class App:
 
         from tickersentinel.jobs.scheduler import Planner
 
+        bind_owner = getattr(self.notifier, "bind_owner_store", None)
+        if bind_owner is not None:  # 飞书：群聊里按库里记下的 open_id 认主人，单聊里第一次收到消息时记下主人
+            bind_owner(self.storage)
         try:
             await self.notifier.start(self._on_message)
         except Exception:  # 收不到消息不影响推送：记日志，继续运行
@@ -443,11 +530,7 @@ class App:
 
         stop = asyncio.Event()
         loop = asyncio.get_running_loop()
-        for sig in (signal.SIGINT, signal.SIGTERM):
-            try:
-                loop.add_signal_handler(sig, stop.set)
-            except (NotImplementedError, RuntimeError):  # Windows
-                pass
+        handled = install_stop_signals(loop, stop.set)
         try:
             await self.notifier.send(Message(title="✅ tickersentinel 已启动", body=self._startup_text(planned), kind="info"))
         except Exception:  # 启动时网络抖动不能让整个进程退出
@@ -456,10 +539,32 @@ class App:
         try:
             await stop.wait()
         finally:
+            # 退出过程中再按 Ctrl+C（或再发 SIGTERM）就直接退出：原来一直装着 stop.set，第二次 Ctrl+C 也只是再 set 一次
+            release_stop_signals(loop, handled)
             sched.shutdown(wait=False)
             if not isinstance(self.web, (str, type(None))):
                 await self.web.stop()
-            await self.monitor.drain()
+            await self.drain_attribution()
+
+    async def drain_attribution(self, timeout: float = DRAIN_TIMEOUT) -> int:
+        """退出前等还没写完的归因（本地模型一次最多 300 秒、还可能换几个供应商），最多 timeout 秒，超时的取消。
+        返回取消了几条。原来无限期地等，终端没有任何提示地卡住一到几分钟。"""
+        tasks = self.monitor._tasks
+        if not tasks:
+            return 0
+        msg = f"等 {len(tasks)} 条归因写完再退出（最多 {timeout:.0f} 秒；再按一次 Ctrl+C 直接退出）……"
+        log.info(msg)
+        try:
+            # shield：超时时 wait_for 取消的是外层，归因任务由下面统一取消、计数（取消 gather 会连带取消并移除它们）
+            await asyncio.wait_for(asyncio.shield(self.monitor.drain()), timeout)
+            return 0
+        except TimeoutError:
+            left = [t for t in tasks if not t.done()]
+            for t in left:
+                t.cancel()
+            await asyncio.gather(*left, return_exceptions=True)
+            log.warning("%d 条归因没写完就退出了（快讯已经推送；归因不再补）", len(left))
+            return len(left)
 
     async def start_web(self) -> None:
         """网页随 tsen run 启动；端口被占用、没装依赖都只记下原因（启动消息里写明），不影响监控和推送。"""
@@ -490,6 +595,7 @@ class App:
                      f"大模型：简报 {self.llm.describe('brief')}｜归因 {self.llm.describe('attribution')}｜"
                      f"对话 {self.llm.describe('chat')}")
         lines.append(self._feishu_sync_status())
+        lines += [f"⚠️ {w}" for w in self.monitor.calendar_warnings(self.calendar.exchange_date(now))]
         if self.web is not None:
             lines.append(f"网页：{self.web}" if isinstance(self.web, str) else f"网页：{self.web.url}")
         return "\n".join(lines)
@@ -514,7 +620,12 @@ class App:
         if self.feishu is not None:  # 不再开始新的同步，等正在跑的同步写完映射再关数据库（超时的取消）
             self.feishu.closing = True
             await self.feishu.drain()
-        for closer in (self.notifier.stop, self.prices.aclose, self.events.aclose, self.news.aclose, self.llm.aclose):
+        closers = [self.notifier.stop, self.prices.aclose, self.events.aclose, self.news.aclose, self.llm.aclose]
+        if self.fed is not None:
+            closers.append(self.fed.aclose)
+        if self.dart is not None:  # 新闻源、事件源都不关共享的 DART 客户端（也取消代码表的后台下载）
+            closers.append(self.dart.aclose)
+        for closer in closers:
             try:
                 await closer()
             except Exception:  # pragma: no cover

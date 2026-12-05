@@ -5,9 +5,10 @@ from __future__ import annotations
 import re
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
+from zoneinfo import ZoneInfo
 
 from tickersentinel.config import NIGHT_PREFIX, Settings, is_pseudo
-from tickersentinel.models import Alert, Message, NewsItem
+from tickersentinel.models import Alert, Message, NewsItem, is_sector
 from tickersentinel.textutil import truncate
 from tickersentinel.timeutil import fmt_local, tz_abbr
 
@@ -19,17 +20,24 @@ def pct(x: float | None, digits: int = 1) -> str:
     return "n/a" if x is None else f"{x:+.{digits}f}%"
 
 
+# 海外交易所后缀 → （币种符号，小数位），覆盖 config.FOREIGN_SUFFIXES 里的交易所（不写成美元）
+_CURRENCY_BY_SUFFIX = {
+    ".KS": ("₩", 0), ".KQ": ("₩", 0), ".T": ("¥", 0),
+    ".SZ": ("CN¥", 2), ".SS": ("CN¥", 2), ".HK": ("HK$", 2), ".TW": ("NT$", 2), ".TWO": ("NT$", 2),
+}
+
+
 def fmt_price(symbol: str, x: float | None) -> str:
     if x is None:
         return "n/a"
     if is_pseudo(symbol):  # 篮子：等权点位，昨收 = 100
         return f"{x:,.2f}"
-    if symbol.endswith((".KS", ".KQ")):
-        return f"₩{x:,.0f}"
-    if symbol.endswith(".T"):
-        return f"¥{x:,.0f}"
-    if symbol.endswith("=X"):
+    up = symbol.upper()
+    if up.endswith("=X"):
         return f"{x:,.2f}"
+    for suffix, (sign, digits) in _CURRENCY_BY_SUFFIX.items():
+        if up.endswith(suffix):
+            return f"{sign}{x:,.{digits}f}"
     return f"${x:,.2f}"
 
 
@@ -44,6 +52,24 @@ def link(text: str, url: str) -> str:
 
 def short_source(item: NewsItem) -> str:
     return truncate(item.source or item.provider or "链接", 14)
+
+
+FILING_LABELS = {"sec_edgar": "SEC公告", "dart": "DART公告"}
+
+
+def filing_label(item: NewsItem) -> str:
+    """公告条目在提示词 / 列表里的来源标签：SEC公告 / DART公告，其他来源的公告写“公告”。"""
+    return FILING_LABELS.get(item.provider, "公告")
+
+
+def item_time(item: NewsItem, tz: ZoneInfo | str, fmt: str = "%m-%d %H:%M") -> str:
+    """条目的发布时间。只知道日期的（time_precision="day"，DART 公告在 RSS 里找不到时刻）只写日期：
+    “11-20（时间仅到日，KST）”——日期按条目自己的时区（day_tz）取，那天当地的任何时刻都有可能。"""
+    if item.time_precision != "day":
+        return fmt_local(item.published_at, tz, fmt)
+    zone = ZoneInfo(item.day_tz) if item.day_tz else (ZoneInfo(tz) if isinstance(tz, str) else tz)
+    local = item.published_at.astimezone(zone)
+    return f"{local:%m-%d}（时间仅到日{'，' + local.tzname() if item.day_tz and local.tzname() else ''}）"
 
 
 def link_refs(text: str, items: list[NewsItem]) -> str:
@@ -207,6 +233,36 @@ def alert_start(alert: Alert) -> datetime | None:
     return t if t is not None and t < alert.ts else None
 
 
+def move_origin(alert: Alert, settings: Settings) -> datetime | None:
+    """挑候选新闻时“这波涨跌从哪里开始”：有起点（日内高低点）时是起点；从参照价算的全天累计（含开盘跳空）
+    是新闻窗口的开头（回看隔夜，覆盖上一段收盘后的消息，见 Attributor.window）；其余为 None。"""
+    if (start := alert_start(alert)) is not None:
+        return start
+    if alert.window_minutes is None:
+        return alert.ts - timedelta(hours=settings.attribution.overnight_hours_for_gaps)
+    return None
+
+
+def pick_near(items: list[NewsItem], refs: list[datetime], n: int) -> list[NewsItem]:
+    """从 items 里挑 n 条，按发布时间排序：按离各个参照时刻（检测时刻、这波涨跌的起点……）的远近轮流挑，
+    每个参照时刻都分到名额。只按检测时刻挑时，隔夜跳空 / 全天累计真正的催化剂（前一天收盘后的公告）离检测最远，
+    会被开盘前后的行情复述挤掉。"""
+    refs = list(dict.fromkeys(refs))
+    if len(items) <= n or not refs:
+        return sorted(items, key=lambda x: x.published_at)[:n]
+    ranked = [sorted(items, key=lambda x, r=r: abs((x.published_at - r).total_seconds())) for r in refs]
+    pos = [0] * len(ranked)
+    chosen: dict[int, NewsItem] = {}
+    while len(chosen) < n:
+        for k, lst in enumerate(ranked):
+            while pos[k] < len(lst) and id(lst[pos[k]]) in chosen:
+                pos[k] += 1
+            if pos[k] < len(lst) and len(chosen) < n:
+                chosen[id(lst[pos[k]])] = lst[pos[k]]
+                pos[k] += 1
+    return sorted(chosen.values(), key=lambda x: x.published_at)
+
+
 def rel_to_alert(alert: Alert, item_ts: datetime) -> str:
     """条目相对这条异动的时间：有起点时同时写“起点前后”和“检测前后”，原因应当出现在起点之前或几乎同时。"""
     start = alert_start(alert)
@@ -222,14 +278,53 @@ def rel_time(alert_ts: datetime, item_ts: datetime) -> str:
     return "与异动同时" if d == 0 else f"异动后{d}分钟"
 
 
+def _text(x) -> str:
+    """模型输出的文字字段：null / 数字 / 列表都转成一行字符串（列表用“；”连接）。"""
+    if x is None:
+        return ""
+    if isinstance(x, (list, tuple)):
+        return "；".join(t for t in (_text(v) for v in x) if t)
+    if isinstance(x, dict):
+        return _text(x.get("text") or x.get("cause") or "")
+    return str(x).strip()
+
+
+def normalize_attribution(raw: dict) -> dict:
+    """归因 JSON 先按 ATTRIBUTION_SCHEMA 归一再排版、入库：没有 json_schema 约束时（Anthropic 开联网检索）模型偶尔写出
+    "summary": null、"causes": ["板块下跌"]、"evidence": "#3"，排版时直接 .strip() 会抛异常、整条归因丢失（2026-11 审查 brief-2）。
+    未知的键原样保留（如 same_wave_as）。"""
+    out = dict(raw)
+    out["summary"] = _text(raw.get("summary"))
+    out["driver"] = _text(raw.get("driver")) or "不明"
+    out["watch"] = _text(raw.get("watch"))
+    causes = raw.get("causes")
+    if isinstance(causes, (str, dict)):
+        causes = [causes]
+    norm = []
+    for c in causes if isinstance(causes, list) else []:
+        if isinstance(c, str):
+            c = {"cause": c}
+        if not isinstance(c, dict):
+            continue
+        ev = c.get("evidence")
+        ev = [ev] if isinstance(ev, (str, int)) else (ev if isinstance(ev, list) else [])
+        cause = _text(c.get("cause"))
+        if not cause:
+            continue
+        norm.append({**c, "cause": cause, "confidence": _text(c.get("confidence")) or "低",
+                     "timing": _text(c.get("timing")), "evidence": [_text(e) for e in ev if _text(e)]})
+    out["causes"] = norm
+    return out
+
+
 def render_attribution(alert: Alert, data: dict, candidates: list[NewsItem], citations: list[dict], settings: Settings) -> str:
     conf_icon = {"高": "🟢", "中": "🟡", "低": "⚪"}
-    lines = [f"**结论**：{data.get('summary', '').strip()}（主导：{data.get('driver', '不明')}）"]
-    cite_titles = {c["url"]: c.get("title") or "" for c in citations}
-    for i, c in enumerate((data.get("causes") or [])[:3], 1):
+    data = normalize_attribution(data)
+    lines = [f"**结论**：{data['summary']}（主导：{data['driver']}）"]
+    cite_titles = {c["url"]: c.get("title") or "" for c in citations if isinstance(c, dict) and c.get("url")}
+    for i, c in enumerate(data["causes"][:3], 1):
         refs = []
-        for ev in c.get("evidence") or []:
-            ev = str(ev).strip()
+        for ev in c["evidence"]:
             m = re.fullmatch(r"#?(\d{1,3})", ev)
             if m and 0 < int(m.group(1)) <= len(candidates):
                 it = candidates[int(m.group(1)) - 1]
@@ -238,24 +333,39 @@ def render_attribution(alert: Alert, data: dict, candidates: list[NewsItem], cit
                 refs.append(link(truncate(cite_titles.get(ev) or "检索结果", 14), ev))
             elif ev.startswith("日程"):  # 事件日历里的条目（经济数据发布、议息、同业财报……）
                 refs.append(truncate(ev.replace("：", " ", 1).replace(":", " ", 1), 24))
-        timing = f"（{c['timing']}）" if c.get("timing") else ""
+        timing = f"（{c['timing']}）" if c["timing"] else ""
         src = f" 来源：{' '.join(refs)}" if refs else ""
-        lines.append(f"{i}. {conf_icon.get(c.get('confidence', ''), '⚪')}[{c.get('confidence', '?')}] {c.get('cause', '').strip()}{timing}{src}")
-    if data.get("watch"):
-        lines.append(f"**关注**：{data['watch'].strip()}")
+        lines.append(f"{i}. {conf_icon.get(c['confidence'], '⚪')}[{c['confidence']}] {c['cause']}{timing}{src}")
+    if data["watch"]:
+        lines.append(f"**关注**：{data['watch']}")
     return "\n".join(lines)
 
 
+def primary_symbol(item: NewsItem) -> str | None:
+    """条目归到哪个代码：第一个公司代码；只命中板块检索时是 SECTOR:主题。去重合并后公司代码和 SECTOR 都在的，按公司算。"""
+    return next((x for x in item.symbols if not is_sector(x)), item.symbols[0] if item.symbols else None)
+
+
+def news_tag(item: NewsItem, sector_label: str = "行业") -> str:
+    """条目在提示词里的“相关标的”标签：公司代码优先；同一篇也被板块检索命中时附注，不把公司新闻标成“行业”。"""
+    companies = [x for x in item.symbols if not is_sector(x)]
+    if not companies:
+        return sector_label if item.symbols else ""
+    return ",".join(companies) + (f"（也见于{sector_label}检索）" if len(companies) < len(item.symbols) else "")
+
+
 def render_attribution_fallback(alert: Alert, candidates: list[NewsItem], settings: Settings, reason: str) -> str:
-    lines = [f"（{reason}，以下为异动前后的相关新闻，按时间接近程度排列）"]
+    lines = [f"（{reason}，以下为异动前后、离检测时刻和这波涨跌起点最近的相关新闻，按发布时间排列）"]
     judgment = sector_judgment(alert)
     if judgment:
         lines.append(f"- 初步判断：{judgment}（基于板块拆分）")
     if not candidates:
         lines.append("- 时间窗口内没有找到相关新闻或公告：可能是板块传导、资金面或尚未见报的消息。")
-    for it in sorted(candidates, key=lambda x: abs(minutes_from(alert.ts, x.published_at)))[:6]:
-        lines.append(f"- {fmt_local(it.published_at, settings.tz, '%H:%M')}（{rel_to_alert(alert, it.published_at)}）"
-                     f"{link(truncate(it.title, 60), it.url)} — {short_source(it)}")
+    origin = move_origin(alert, settings)
+    for it in pick_near(candidates, [alert.ts, *([origin] if origin is not None else [])], 6):
+        when = (item_time(it, settings.tz) if it.time_precision == "day"
+                else f"{fmt_local(it.published_at, settings.tz, '%H:%M')}（{rel_to_alert(alert, it.published_at)}）")
+        lines.append(f"- {when}{link(truncate(it.title, 60), it.url)} — {short_source(it)}")
     return "\n".join(lines)
 
 
@@ -294,14 +404,30 @@ def render_macro_compact(snap: "MacroSnapshot", settings: Settings) -> list[str]
     括号里默认是较昨收，标“24h”的是较 24 小时前。"""
     keys = {i.key for i in settings.macro.indicators if i.in_alert}
     quotes = [q for q in snap.quotes if q.theme is None and q.key in keys]
-    if not quotes:
+    fed = _fed_compact(snap, settings)
+    if not quotes and fed is None:
         return []
     lines = ["", f"🌐 **宏观**（{fmt_local(snap.at, settings.tz, '%H:%M')}；括号内为较昨收，标 24h 的为较 24 小时前，"
                  "1h 为近 1 小时；利率与期货约延迟 10–15 分钟）"]
     lines += [f"- {'｜'.join(_macro_item(q) for q in qs)}" for _, qs in _macro_groups(quotes)]
     if (curve := _curve_line(snap)) is not None:
         lines.append(f"- {curve}")
+    if fed is not None:
+        lines.append(f"- {fed}")
     return lines
+
+
+def _fed_compact(snap: "MacroSnapshot", settings: Settings) -> str | None:
+    """议息概率一行（macro.fed_odds.in_alert）：下一次会议，概率最大的两档（ZQ 期货），附 Kalshi。"""
+    fed = getattr(snap, "fed", None)
+    if fed is None or not settings.macro.fed_odds.in_alert:
+        return None
+    return fed.compact_line()
+
+
+def _fed_lines(snap: "MacroSnapshot", settings: Settings) -> list[str]:
+    fed = getattr(snap, "fed", None)
+    return fed.lines(settings.tz) if fed is not None else []
 
 
 def theme_quotes(snap: "MacroSnapshot", themes: list[str] | None) -> list["MacroQuote"]:
@@ -326,6 +452,9 @@ def macro_prompt_lines(snap: "MacroSnapshot", settings: Settings, themes: list[s
     lines = [f"- {group}：" + "；".join(_macro_item(q) for q in qs) for group, qs in _macro_groups(base)]
     if (curve := _curve_line(snap)) is not None:
         lines.append(f"- {curve}")
+    if fed := _fed_lines(snap, settings):
+        lines.append("- 议息预期（30 天联邦基金期货按 CME FedWatch 方法算；Kalshi 是预测市场报价；24h 为较 24 小时前的变化，单位百分点）：")
+        lines += ["  " + x for x in fed]
     u = settings.universe
     for key in dict.fromkeys(q.theme for q in theme_quotes(snap, themes)):
         th = u.themes.get(key)
@@ -350,6 +479,8 @@ def render_macro(snap: "MacroSnapshot", settings: Settings) -> Message:
         lines += [row(q) for q in qs]
     if (curve := _curve_line(snap)) is not None:
         lines += ["**官方收益率**", f"- {curve}"]
+    if fed := _fed_lines(snap, settings):
+        lines += ["**议息预期**", *fed]
     for key in dict.fromkeys(q.theme for q in theme_quotes(snap, None)):  # 板块指标：每个生效主题一段
         th = settings.universe.themes.get(key)
         lines.append(f"**板块指标 · {th.name if th else key}**")
@@ -358,6 +489,9 @@ def render_macro(snap: "MacroSnapshot", settings: Settings) -> Message:
              "利率（Cboe 收益率指数）和期货在 Yahoo 上约延迟 10–15 分钟"]
     if any(q.off_hours for q in snap.quotes):
         notes.append("美股休市时股指换成期货（或盘前盘后也交易的 ETF），口径为“较美股收盘”（收盘以来的变化）")
+    if getattr(snap, "fed", None) is not None:
+        notes.append("议息预期：30 天联邦基金期货（Yahoo，约延迟 10 分钟）按 CME FedWatch 的方法算，只能给相邻两档；"
+                     "Kalshi 是预测市场的买卖中间价；24h = 较 24 小时前的变化（百分点）")
     if snap.errors:
         notes.append("取不到：" + "、".join(snap.errors))
     lines += ["", *(f"注：{n}" for n in notes)]

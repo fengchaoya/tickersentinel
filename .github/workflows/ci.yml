@@ -1,0 +1,37 @@
+# 每次推送 / PR：ruff 检查 + 全部离线测试（Python 3.11、3.12）。测试全部离线（tests/conftest.py），不需要任何密钥。
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+    env:
+      TZ: UTC  # 测试不依赖本机时区；在 UTC 下跑一遍能发现漏写时区的地方
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+      - name: 安装
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev,web,feishu]" "ruff==0.17.6"
+      - name: ruff
+        run: ruff check src tests
+      - name: pytest
+        # web / 飞书的测试缺依赖时会整文件静默跳过（importorskip）：有任何跳过就算失败
+        run: |
+          pytest -q -rs -p no:cacheprovider | tee pytest.log
+          if grep -q "SKIPPED" pytest.log; then echo "::error::有测试被跳过（缺依赖？）"; exit 1; fi

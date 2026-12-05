@@ -1,31 +1,39 @@
 """异动归因：收集异动前后的新闻/公告 → 交给模型判断最可能原因（可联网补充检索）→ 排版。
 
-没有大模型 key 或调用失败时，降级为“按时间接近程度列出相关新闻 + 板块拆分判断”。
+没有大模型 key 或调用失败时，降级为“列出离检测时刻和这波涨跌起点最近的相关新闻 + 板块拆分判断”。
 """
 
 from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import datetime, time, timedelta
+from functools import lru_cache
 from typing import TYPE_CHECKING
 
 from tickersentinel.agents.render import (
     alert_benchmark,
+    filing_label,
     fmt_price,
+    item_time,
     macro_prompt_lines,
+    move_origin,
+    news_tag,
     pct,
+    pick_near,
     alert_start,
     rel_to_alert,
+    normalize_attribution,
     render_attribution,
     render_attribution_fallback,
     sector_judgment,
     split_line,
 )
-from tickersentinel.config import NIGHT_PREFIX, Settings
+from tickersentinel.config import NIGHT_PREFIX, Settings, exchange_of
 from tickersentinel.llm.client import LLMClient, extract_json
 from tickersentinel.llm.prompts import ATTRIBUTION_SCHEMA, attribution_system
-from tickersentinel.models import Alert, Event, NewsItem, is_sector
+from tickersentinel.market_calendar import MarketCalendar
+from tickersentinel.models import Alert, Event, NewsItem
 from tickersentinel.news.hub import NewsHub
 from tickersentinel.textutil import truncate
 from tickersentinel.timeutil import ET, fmt_local, tz_abbr, utcnow
@@ -45,6 +53,49 @@ class AttributionResult:
     searches: int = 0
 
 
+# 只有日期的事件按时段（time_hint）最早可能发生的时刻（美东）：异动早于它时，当天的这个事件还没发生。
+# 盘前从 04:00 算起（盘前时段的开始，detect/clock.py 的惯例边界）；没写时段或不认识的时段一律按已发生处理（保守：宁可多列）
+HINT_EARLIEST_ET = {"盘前": time(4, 0), "开盘": time(9, 30), "盘中": time(9, 30), "收盘": time(16, 0), "盘后": time(16, 0)}
+
+
+def _hint_reached(hint: str, local_et: datetime) -> bool:
+    """美东时刻 local_et 是否已经到了当天这个时段（time_hint）最早可能发生的时刻。"""
+    t = HINT_EARLIEST_ET.get((hint or "").strip())
+    return t is None or local_et.time() >= t
+
+
+@lru_cache(maxsize=None)
+def _exchange_calendar(exchange: str) -> MarketCalendar:
+    return MarketCalendar(exchange)
+
+
+def _event_zone(e: Event):
+    """只有日期的事件，day 和 time_hint 是哪个时区的口径：海外代码是上市地的当地日期和时段
+    （铠侠的“盘后”是东京收盘之后 = 美东凌晨，2026-11-22 审查 agents-1），其余（美股、宏观日程）是美东。"""
+    ex = exchange_of(e.symbol) if e.kind != "macro" else None
+    if ex is None:
+        return ET, None
+    try:
+        return _exchange_calendar(ex).tz, ex
+    except Exception:  # 不认识的交易所：按美东
+        return ET, None
+
+
+def _foreign_hint_reached(hint: str, ts: datetime, day, exchange: str) -> bool:
+    """海外代码当地 day 这天的这个时段，到 ts 时是否已经到了最早可能发生的时刻：开盘 / 盘中按开盘，收盘 / 盘后按收盘
+    （exchange_calendars，含提前收盘）；盘前、没写时段、不认识的时段、休市日、查不到日历一律按已发生（宁可多列）。"""
+    hint = (hint or "").strip()
+    if hint not in ("开盘", "盘中", "收盘", "盘后"):
+        return True
+    try:
+        sess = _exchange_calendar(exchange).session(day)
+    except Exception:
+        return True
+    if sess is None:
+        return True
+    return ts >= (sess.open if hint in ("开盘", "盘中") else sess.close)
+
+
 EVENTS_BEFORE = timedelta(hours=24)  # 归因时列出异动前 24 小时内的日程（数据发布、议息、同业财报……）
 EVENTS_AHEAD = timedelta(hours=24)  # 以及接下来 24 小时的重大日程（事前布局 / 避险）
 MAX_EVENTS = 12
@@ -59,7 +110,9 @@ class Attributor:
 
     def nearby_events(self, alert: Alert) -> tuple[list[Event], list[Event]]:
         """事件日历里异动前后的日程：(异动前 24 小时内已经发生的, 接下来 24 小时内的)。
-        只有日期没有时间的（多数财报、期权到期）：日期在前一天到当天之间的算“已发生”（盘后财报常是隔夜跳空的原因）。"""
+        只有日期没有时间的（多数财报、期权到期）：日期在前一天到当天之间的算“已发生”（盘后财报常是隔夜跳空的原因）；
+        当天的、写了时段的，异动时还没到那个时段的最早时刻（美东）就算“接下来”：盘中异动时当天盘后的财报、
+        夜盘异动时当天盘前的财报都还没发布。海外代码的“前一天 / 当天”和时段按上市地当地的日期和开收盘判断（_event_zone）。"""
         if self.events is None:
             return [], []
         ts = alert.ts
@@ -69,7 +122,6 @@ class Attributor:
         except Exception as exc:
             log.info("归因时读取事件日历失败：%s", exc)
             return [], []
-        today = ts.astimezone(ET).date()
         before, ahead = [], []
         for e in evs:
             if e.at is not None:
@@ -77,6 +129,14 @@ class Attributor:
                     before.append(e)
                 elif ts < e.at <= hi:
                     ahead.append(e)
+                continue
+            zone, exchange = _event_zone(e)  # 海外代码：日期和时段都按上市地当地
+            local = ts.astimezone(zone)
+            today = local.date()
+            reached = (_foreign_hint_reached(e.time_hint, ts, e.day, exchange) if exchange is not None
+                       else _hint_reached(e.time_hint, local))
+            if e.day == today and not reached:
+                ahead.append(e)  # 当天盘后的财报、盘中异动：还没发布，只能算“接下来”的日程
             elif today - timedelta(days=1) <= e.day <= today:
                 before.append(e)
             elif e.day == today + timedelta(days=1):
@@ -92,11 +152,15 @@ class Attributor:
         end = min(alert.ts + timedelta(minutes=cfg.news_minutes_after), now or utcnow())
         return start, max(end, alert.ts + timedelta(minutes=1))
 
-    def select_candidates(self, alert: Alert, items: list[NewsItem]) -> list[NewsItem]:
-        """优先保留时间上最接近异动的条目，再按时间顺序编号。"""
-        n = self.settings.attribution.max_candidates
-        closest = sorted(items, key=lambda x: abs((x.published_at - alert.ts).total_seconds()))[:n]
-        return sorted(closest, key=lambda x: x.published_at)
+    def select_candidates(self, alert: Alert, items: list[NewsItem], others: list[Alert] | None = None) -> list[NewsItem]:
+        """条目太多时，轮流保留离检测时刻和离这波涨跌起点最近的（合并推送的几只各自的检测时刻与起点都算），
+        再按时间顺序编号。只按检测时刻截断时，开盘跳空 / 全天累计的催化剂（前一天收盘后的公告）最先被行情复述挤掉。"""
+        refs: list[datetime] = []
+        for a in [alert, *(others or [])]:
+            refs.append(a.ts)
+            if (origin := move_origin(a, self.settings)) is not None:
+                refs.append(origin)
+        return pick_near(items, refs, self.settings.attribution.max_candidates)
 
     def _news_symbols(self, alert: Alert) -> list[str]:
         """只盯盘的资产（夜间信号）按它对应的持仓检索新闻。"""
@@ -116,17 +180,25 @@ class Attributor:
         except Exception as exc:  # 新闻源全部失败也要给出结果
             log.warning("归因时获取新闻失败：%s", exc)
             items = []
-        candidates = self.select_candidates(alert, items)
+        candidates = self.select_candidates(alert, items, others)
 
         if not self.llm.available("attribution"):
             return AttributionResult(render_attribution_fallback(alert, candidates, self.settings, "未配置大模型"), None, candidates)
 
         cfg = self.settings.attribution
+        # 提示词单独构造：这里出错是程序的问题（不是大模型调用失败），按程序错误记日志、降级文案也照实写
+        try:
+            system = attribution_system(self.settings, alert.symbol)
+            prompt = self.build_prompt(alert, candidates, macro, others=others)
+        except Exception as exc:
+            log.exception("构造归因提示词出错（程序错误，未调用大模型）")
+            text = render_attribution_fallback(alert, candidates, self.settings, f"归因程序出错：{type(exc).__name__}")
+            return AttributionResult(text, None, candidates)
         try:
             res = await self.llm.complete(
                 "attribution",
-                system=attribution_system(self.settings, alert.symbol),
-                prompt=self.build_prompt(alert, candidates, macro, others=others),
+                system=system,
+                prompt=prompt,
                 json_schema=ATTRIBUTION_SCHEMA,
                 web_search=cfg.use_web_search,
                 max_searches=cfg.max_web_searches,
@@ -140,7 +212,12 @@ class Attributor:
         if data is None:
             log.warning("归因结果不是预期的 JSON，直接转发原文")
             return AttributionResult(res.text or "（模型未返回内容）", None, candidates, res.searches)
-        text = render_attribution(alert, data, candidates, res.citations, self.settings)
+        data = normalize_attribution(data)  # 字段类型不对（null、字符串 causes）时归一，排版和入库用同一份
+        try:
+            text = render_attribution(alert, data, candidates, res.citations, self.settings)
+        except Exception as exc:  # 排版出错也要有回复，不能让快讯一直停在“正在检索”
+            log.exception("归因结果排版出错")
+            text = render_attribution_fallback(alert, candidates, self.settings, f"归因排版出错：{type(exc).__name__}")
         return AttributionResult(text, data, candidates, res.searches)
 
     def build_prompt(self, alert: Alert, candidates: list[NewsItem], macro: "MacroSnapshot | None" = None,
@@ -163,8 +240,10 @@ class Attributor:
             lines.append(f"- 这是持仓 {who} 的关联标的（{u.label(alert.symbol)}，夜间信号），按 {who} 找原因")
         lines += [f"- 触发：{tr.describe(ref)}" for tr in alert.triggers]
         if (start := alert_start(alert)) is not None:
-            lines.append(f"- 这波涨跌的起点：{fmt_local(start, tz, '%H:%M')}（日内{'低点' if alert.direction > 0 else '高点'}，"
-                         f"{ref} {alert.headline.anchor_pct:+.1f}%）；检测到是 {fmt_local(alert.ts, tz, '%H:%M')}")
+            # 取不到参照价时（段开始时日线取数失败）起点没有“较昨收 x%”，只写时刻
+            anchor = alert.headline.anchor_pct
+            where = f"日内{'低点' if alert.direction > 0 else '高点'}" + (f"，{ref} {anchor:+.1f}%" if anchor is not None else "")
+            lines.append(f"- 这波涨跌的起点：{fmt_local(start, tz, '%H:%M')}（{where}）；检测到是 {fmt_local(alert.ts, tz, '%H:%M')}")
         if alert.symbol.startswith(NIGHT_PREFIX):
             members = "、".join(f"{u.label(m)}（{m}）" for m in u.basket_members(alert.symbol))
             lines.append(f"- 这是 {members} 的等权篮子，{ref} {pct(alert.day_change_pct)}；各成分的同期涨跌见下面的“同期”")
@@ -201,13 +280,13 @@ class Attributor:
 
         lines += ["", f"【候选新闻/公告】（按发布时间排序；时间为 {tz_abbr(alert.ts, tz)}）"]
         for i, it in enumerate(candidates, 1):
-            tag = "行业" if any(is_sector(x) for x in it.symbols) else ",".join(it.symbols)
-            kind = "公告" if it.kind == "filing" else (it.source or it.provider)
+            tag = news_tag(it)
+            kind = filing_label(it) if it.kind == "filing" else (it.source or it.provider)
             summary = f" — {truncate(it.summary, 200)}" if it.summary else ""
-            lines.append(
-                f"#{i} [{fmt_local(it.published_at, tz, '%m-%d %H:%M')}，{rel_to_alert(alert, it.published_at)}]"
-                f" [{kind}] [{tag}] {it.title}{summary}"
-            )
+            # 只知道日期的条目（DART 公告在 RSS 里找不到时刻）：只写日期，不写“异动前 N 分钟”（那个时刻是占位）
+            when = (item_time(it, tz) if it.time_precision == "day"
+                    else f"{fmt_local(it.published_at, tz, '%m-%d %H:%M')}，{rel_to_alert(alert, it.published_at)}")
+            lines.append(f"#{i} [{when}] [{kind}] [{tag}] {it.title}{summary}")
         if not candidates:
             lines.append("（时间窗口内没有找到候选条目）")
 

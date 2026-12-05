@@ -88,6 +88,24 @@ async def test_finnhub_news_and_earnings():
     assert ev[0].details["epsEstimate"] == 3.1
 
 
+async def test_finnhub_earnings_rows_resolved_to_a_foreign_listing_are_dropped():
+    """Finnhub 把 ADR 解析成海外主上市（2026-11-21 实测）：SKHY → 000660.KS（首尔日期、bmo）、TSM → 2330.TW。原来 symbol 取返回的代码、
+    key 取请求的代码：TSM 那条以更高的来源等级覆盖 yfinance、symbol 变成 2330.TW，被判为不在监控范围、从日历里消失。"""
+    rows = {"SKHY": [{"date": "2026-10-28", "hour": "bmo", "symbol": "000660.KS", "epsEstimate": 84149.2}],
+            "TSM": [{"date": "2027-01-13", "hour": "bmo", "symbol": "2330.TW"}],
+            "MU": [{"date": "2026-12-16", "hour": "amc", "symbol": "MU"}],
+            "WDC": [{"date": "2027-01-29", "hour": "amc"}],  # 没有 symbol 字段：按请求的代码
+            "BF-B": [{"date": "2026-12-03", "hour": "bmo", "symbol": "BF.B"}]}  # 美股类别股的另一种写法：照收
+
+    def handler(request: httpx.Request):
+        return httpx.Response(200, json={"earningsCalendar": rows[request.url.params["symbol"]]})
+
+    src = FinnhubSource("k", client=mock_client(handler), names={"MU": "美光"})
+    ev = await src.collect(["SKHY", "TSM", "MU", "WDC", "BF-B"], date(2026, 10, 1), date(2027, 3, 1))
+    assert [(e.symbol, e.key) for e in ev] == [("BF-B", "earnings:BF-B:2026Q4"), ("MU", "earnings:MU:2026Q4"),
+                                               ("WDC", "earnings:WDC:2027Q1")]
+
+
 async def test_alpaca_bars_pagination_and_daily_index():
     calls = []
 
@@ -115,6 +133,28 @@ async def test_alpaca_bars_pagination_and_daily_index():
     assert list(daily["MU"].index) == [pd.Timestamp("2026-10-08"), pd.Timestamp("2026-10-09")]
     with pytest.raises(SourceError):
         AlpacaPriceSource(None, None)
+
+
+async def test_alpaca_does_not_follow_redirects_with_its_key_headers(monkeypatch):
+    """Alpaca 的密钥在自定义请求头里：httpx 跨域重定向只去掉 Authorization / Cookie，APCA-API-* 会原样带到别的主机
+    （审查 prices-7）。默认的客户端不跟随重定向，3xx 当作取数失败。"""
+    from tickersentinel.sources import prices_alpaca as pa
+
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request):
+        seen.append(request)
+        if request.url.host == "data.alpaca.markets":
+            return httpx.Response(302, headers={"Location": "https://elsewhere.example/v2/stocks/bars"})
+        return httpx.Response(200, json={"bars": {}, "next_page_token": None})
+
+    real = pa.make_client
+    monkeypatch.setattr(pa, "make_client", lambda *a, **kw: real(*a, transport=httpx.MockTransport(handler), **kw))
+    src = AlpacaPriceSource("id", "secret")
+    with pytest.raises(SourceError, match="302"):
+        await src.daily_bars(["MU"], lookback_days=5)
+    assert seen and all(r.url.host == "data.alpaca.markets" for r in seen)
+    await src.aclose()
 
 
 def _sec_handler(subs: dict, headers: dict[str, str], calls: list[str], headers_status: int = 404):
@@ -177,6 +217,48 @@ async def test_sec_edgar_filings():
     n = len(calls)
     await src.fetch(q)  # 受理时间按 accession 缓存：第二次只多请求 submissions 和那份 404
     assert len(calls) - n == 2
+
+
+async def test_sec_edgar_cik_map_refreshes_for_new_listings():
+    """代码 → CIK 表：并发只下载一次；有代码查不到时隔一小时提前重下（常驻运行中新上市的股票）；满 24 小时也重下；
+    重新下载失败或是空表时沿用旧表。"""
+    import asyncio
+
+    tickers = {"0": {"cik_str": 723125, "ticker": "MU", "title": "MICRON"}}
+    state = {"downloads": 0, "status": 200}
+
+    def handler(request: httpx.Request):
+        assert request.url.path.endswith("company_tickers.json")
+        state["downloads"] += 1
+        if state["status"] != 200:
+            return httpx.Response(state["status"])
+        return httpx.Response(200, json=tickers)
+
+    clock = [1000.0]
+    src = SecEdgarFilings("test me@example.org", ["8-K"], min_interval=0, client=mock_client(handler))
+    src._clock = lambda: clock[0]
+    maps = await asyncio.gather(*[src._cik_map(["MU", "NEWCO"]) for _ in range(3)])
+    assert state["downloads"] == 1 and all(m == {"MU": 723125} for m in maps)
+
+    tickers["1"] = {"cik_str": 2099999, "ticker": "NEWCO", "title": "NEW LISTING"}
+    clock[0] += 600
+    assert "NEWCO" not in await src._cik_map(["NEWCO"]) and state["downloads"] == 1  # 不到一小时不重下
+    assert await src._cik_map(["MU", "005930.KS"]) == {"MU": 723125}  # 海外代码查不到不触发
+    clock[0] += 3001
+    assert (await src._cik_map(["NEWCO"]))["NEWCO"] == 2099999 and state["downloads"] == 2
+    await src._cik_map(["MU", "NEWCO"])
+    assert state["downloads"] == 2  # 都查得到：不重下
+
+    state["status"] = 404
+    clock[0] += 24 * 3600
+    assert (await src._cik_map())["NEWCO"] == 2099999 and state["downloads"] > 2  # 满 24 小时重下；失败沿用旧表
+    await src.aclose()
+
+    state.update(status=404, downloads=0)
+    fresh = SecEdgarFilings("test me@example.org", ["8-K"], min_interval=0, client=mock_client(handler))
+    with pytest.raises(SourceError):
+        await fresh._cik_map()  # 从来没成功过：抛错
+    await fresh.aclose()
 
 
 async def test_sec_edgar_acceptance_parsing():
@@ -280,3 +362,24 @@ def test_build_quotes_after_midnight_keeps_same_reference():
     after = build_quotes(daily, {"MU": post}, now=utc(2026, 10, 21, 4, 10))    # 10-20 23:10 CT = 美东已过午夜
     assert before["MU"].prev_close == after["MU"].prev_close == 904.90
     assert before["MU"].session == after["MU"].session == "post"
+
+
+def test_yfinance_chunks_in_different_timezones_are_concatenated(monkeypatch):
+    """跨 7 天分两段下载，两段的索引时区不同（yfinance 按每次下载里“有数据的代码”的众数时区转换）：原来先拼接再转 UTC，
+    拼出 object 索引、抛 ValueError（不是 SourceError，调用方接不住；审查 prices-5）。"""
+    from tickersentinel.sources.prices_yfinance import YFinancePriceSource
+
+    src = YFinancePriceSource()
+    tzs = iter(["America/New_York", "Asia/Seoul"])
+
+    def fake_download(symbols, **kw):
+        t = pd.Timestamp(kw["start"]).tz_convert(next(tzs))
+        idx = pd.DatetimeIndex([t, t + timedelta(minutes=1)])
+        return pd.DataFrame({"Close": [1.0, 2.0], "Volume": [0, 0]}, index=idx), {}
+
+    monkeypatch.setattr(src, "_download", fake_download)
+    out = src._intraday_sync(["000660.KS"], utc(2026, 10, 1, 0, 0), utc(2026, 10, 10, 0, 0), prepost=False)
+    df = out["000660.KS"]
+    assert str(df.index.tz) == "UTC" and df.index.is_monotonic_increasing
+    assert list(df.index) == [pd.Timestamp(s, tz="UTC") for s in
+                              ("2026-10-01 00:00", "2026-10-01 00:01", "2026-10-08 00:00", "2026-10-08 00:01")]

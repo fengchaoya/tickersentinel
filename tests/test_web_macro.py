@@ -1,6 +1,7 @@
 """宏观页的数据层（web/macro_data.py）与接口（web/pages/macro.py）：窗口、期货替换、较起点的变化、z 值排行、
 收益率曲线、小走势线、补抓。全部离线（合成的分钟线写进内存库）。"""
 
+import math
 from datetime import date, datetime, timedelta
 
 import numpy as np
@@ -103,6 +104,73 @@ def test_downsample_keeps_last_in_bucket_and_skips_gaps():
     s = s.drop(s.index[10:20])
     d = md.downsample(s, 5)
     assert list(d.to_numpy()) == [4.0, 9.0, 24.0, 29.0]
+    # webdata-2：点画在桶内最后一根自己的时间，不是桶的开头（否则涨跌画在真实时刻之前）
+    assert list(d.index) == [idx[4], idx[9], idx[24], idx[29]]
+
+
+def test_series_points_sit_at_real_bar_times(settings):
+    """webdata-2：多日窗口降采样后，每个点的时间就是那一根 K 线的时间：一根 10:50 的跳涨不会画到 10:00 那一格上。"""
+    st = BarStore(":memory:")
+    jump = NOW - timedelta(days=2, minutes=10)  # 落在某个 60 分钟桶的中间（xx:50）
+    gc = walk(NOW - timedelta(days=15), NOW, 4000.0, 0.0003, 3)
+    top = float(gc["close"].max())
+    gc.loc[gc.index >= pd.Timestamp(jump), ["open", "high", "low", "close"]] *= 2
+    st.upsert("GC=F", gc)
+    p = md.series_payload(st, settings, MarketCalendar("XNYS"), NOW - timedelta(days=30), NOW)
+    assert p["step_minutes"] == 60
+    gold = next(i for g in p["groups"] for i in g["items"] if i["symbol"] == "GC=F")
+    pts = gold["points"]
+    assert pts and all(t % 3600 == 3540 for t, _ in pts)  # 连续的分钟线：每格最后一根是 xx:59
+    at = shift(jump, settings.tz)
+    assert all(v <= top for t, v in pts if t < at)  # 跳涨之前的时刻，读数都是跳涨之前的价
+    assert any(v > top * 1.5 for t, v in pts if t >= at)
+
+
+def session_walk(days: int, sigma: float, gap_sigma: float, seed: int) -> pd.DataFrame:
+    """每天只在 14:30–21:00 UTC 有分钟线（像 VIX、首尔股票），收盘到第二天开盘跳一下（对数收益 ~ N(0, gap_sigma)）。"""
+    rng = np.random.default_rng(seed)
+    frames, level = [], 0.0
+    first = (NOW - timedelta(days=days)).replace(hour=14, minute=30)
+    for d in range(days + 1):
+        a = first + timedelta(days=d)
+        idx = pd.date_range(a, a + timedelta(hours=6, minutes=30), freq="1min", tz=UTC, inclusive="left")
+        idx = idx[idx < pd.Timestamp(NOW)]
+        if not len(idx):
+            continue
+        level += rng.normal(0, gap_sigma) if frames else 0.0
+        lv = level + np.cumsum(rng.normal(0, sigma, len(idx)))
+        level = float(lv[-1])
+        close = 20.0 * np.exp(lv)
+        frames.append(pd.DataFrame({"open": close, "high": close, "low": close, "close": close, "volume": 1.0}, index=idx))
+    return pd.concat(frames)
+
+
+def test_movers_z_counts_overnight_gap_variance(settings):
+    """webdata-3：24 小时窗口跨过一次收盘到开盘的跳空，z 的分母要算上跳空的方差：只在交易时段有数据、跳空大的变量
+    z 不再系统性偏大（这里跳空的方差是盘中一整天的 4 倍：不算它时 z 的标准差约 √5 ≈ 2.2）。"""
+    sigma = 0.0005
+    day_sigma = sigma * math.sqrt(390)
+    st = BarStore(":memory:")
+    st.upsert("^VIX", session_walk(80, sigma, 2 * day_sigma, 7))
+    zs = []
+    for k in range(1, 40):
+        end = NOW - timedelta(days=k)
+        res = md.movers(st, settings, MarketCalendar("XNYS"), end - timedelta(hours=24), end)
+        vix = next((i for i in res["items"] if i["key"] == "vix"), None)
+        if vix is not None and vix["z"] is not None:
+            zs.append(vix["z"])
+    assert len(zs) >= 30
+    assert float(np.std(zs)) < 1.5
+
+
+def test_gaps_between_counts_closes_crossed():
+    """从参照点（起点之前最后一根）到终点跨过的空档数：同一段里 0 个，跨一次收盘 1 个。"""
+    df = session_walk(3, 0.0005, 0.01, 1)
+    close = df["close"]
+    day = NOW.replace(hour=15, minute=0)
+    assert md.gaps_between(close, day - timedelta(minutes=20), day) == 0
+    assert md.gaps_between(close, day - timedelta(hours=24), day) == 1
+    assert md.gaps_between(close, day - timedelta(hours=24, minutes=40), day) == 2  # 起点在前一天开盘前：参照点是再前一天的收盘，跨两次
 
 
 def test_movers_ranks_shocked_variable_first(settings):
@@ -482,3 +550,228 @@ async def test_macro_page_has_compare_controls(settings):
         html = (await c.get("/macro")).text
     assert 'data-layout="compare"' in html and 'id="cmp-picks"' in html and 'data-norm="sigma"' in html
     assert "叠在一起" not in html
+    # 两种对比方式：双轴（默认，带相关与领先滞后）和多变量；各自的控件和说明只在自己的方式下显示
+    assert 'data-cmode="dual" class="on"' in html and 'data-cmode="multi"' in html
+    assert 'id="cmp-swap"' in html and 'id="cmp-stats"' in html
+    assert html.count('data-cmode-only="dual"') == 3 and html.count('data-cmode-only="multi"') == 2
+
+
+def test_macro_charts_draw_no_alert_arrows():
+    """宏观页的图（趋势小图、对比图）都不画异动箭头（2026-11-07 用户要求）；异动只列在右侧。"""
+    from pathlib import Path
+
+    import tickersentinel.web as web
+
+    js = (Path(web.__file__).parent / "static" / "js" / "macro.js").read_text(encoding="utf-8")
+    assert "createSeriesMarkers" not in js and "setMarkers" not in js
+
+
+def test_macro_js_review_fixes_are_in_place():
+    """宏观页前端（没有浏览器测试，只核对关键写法）：frontmacro-1～5、webdata-2 的拖选起止。"""
+    import re
+    from pathlib import Path
+
+    import tickersentinel.web as web
+
+    js = (Path(web.__file__).parent / "static" / "js" / "macro.js").read_text(encoding="utf-8")
+    # 1：双轴清空过（""）也写进网址，刷新后仍是双轴
+    assert 'if (dp !== null) params.set("dual", dp)' in js and 'if (dp) params.set("dual"' not in js
+    # 2：双轴读数不用纵轴刻度的位数
+    assert "function dualReading(it, v) {" in js and "fmtValue(v, it.kind, digits) + (ch" not in js
+    assert not re.search(r"dualReading\([^)]*digits", js)
+    # 3：收益率曲线（Lightweight Charts）用 remove() 释放
+    body = js[js.index("function destroy(list)"):js.index("// ───── 趋势小图")]
+    assert "o.chart.remove()" in body and 'typeof o.chart.dispose === "function"' in body
+    # 4：跨天的窗口里小图十字线带日期
+    hover = js[js.index("function showHover(o, t)"):js.index("function syncHover(")]
+    assert "wall(at, withDate)" in hover and "wall(t, withDate)" in hover
+    # 5：趋势取不到时不改视图、不写浏览器；过期响应丢掉
+    load = js[js.index("function loadAll()"):js.index("function loadCurve()")]
+    assert "setLayout(" not in load and "seq !== S.seriesSeq" in load and "seriesBox()" in load
+    # webdata-2：点画在 K 线自己的时间，拖选起止不再按步长平移
+    mq = js[js.index("function moversQuery()"):js.index("function loadMovers()")]
+    assert "var from = S.sel.from + 60, to = S.sel.to;" in mq and "step" not in mq.split("var from")[1]
+
+
+# ───────── 双轴对比图：相关与领先滞后 ─────────
+
+
+def follower(lead: pd.DataFrame, lag_min: int, beta: float, noise: float, seed: int, base: float) -> pd.DataFrame:
+    """跟着 lead 走、晚 lag_min 分钟的价格序列：r_b(t) = beta · r_a(t − lag) + 噪声。"""
+    ra = np.diff(np.log(lead["close"].to_numpy()), prepend=np.log(lead["close"].iloc[0]))
+    rng = np.random.default_rng(seed)
+    rb = beta * np.roll(ra, lag_min) + rng.normal(0, noise, len(ra))
+    rb[:lag_min] = 0
+    close = base * np.exp(np.cumsum(rb))
+    return pd.DataFrame({"open": close, "high": close, "low": close, "close": close, "volume": 1.0}, index=lead.index)
+
+
+def test_step_changes_skip_gaps_and_use_bp_for_yields():
+    idx = pd.DatetimeIndex([datetime(2026, 10, 28, 14, m, tzinfo=UTC) for m in (0, 5, 10, 30, 35)])
+    s = pd.Series([4.00, 4.01, 4.03, 4.10, 4.11], index=idx)
+    d = md.step_changes(s, "yield")
+    assert list(d.index) == [idx[1], idx[2], idx[4]]  # 10 → 30 中间没成交，不算一次变化
+    assert d.to_numpy() == pytest.approx([1.0, 2.0, 1.0])
+    p = md.step_changes(pd.Series([100.0, 101.0], index=idx[:2]), "price")
+    assert p.iloc[0] == pytest.approx(np.log(1.01) * 100)
+
+
+@pytest.mark.parametrize("lag", [10, -15])
+def test_lead_lag_finds_who_moves_first(lag):
+    start = NOW - timedelta(days=2)
+    a = walk(start, NOW, 80.0, 0.0006, 11)
+    if lag > 0:  # a 先动，b 晚 lag 分钟跟上
+        b = follower(a, lag, 0.9, 0.0002, 12, 4000.0)
+    else:  # b 先动，a 晚 |lag| 分钟跟上
+        b, a = a, follower(a, -lag, 0.9, 0.0002, 12, 4000.0)
+    st = md.lead_lag(md.step_changes(a["close"], "price"), md.step_changes(b["close"], "price"))
+    assert st["lead_min"] == lag
+    assert st["best"]["lag_min"] == lag and st["best"]["r"] > 0.8
+    assert abs(st["r"]) < 0.3  # 同期几乎不相关：真正的联系在错开的那几分钟
+
+
+def test_lead_lag_independent_series_have_no_lead():
+    start = NOW - timedelta(days=2)
+    a, b = walk(start, NOW, 80.0, 0.0006, 21), walk(start, NOW, 4000.0, 0.0006, 22)
+    st = md.lead_lag(md.step_changes(a["close"], "price"), md.step_changes(b["close"], "price"))
+    assert st["lead_min"] is None and abs(st["r"]) < 0.1 and not st["significant"]
+    assert len(st["lags"]) == 2 * md.PAIR_MAX_LAG + 1
+
+
+def test_lead_lag_contemporaneous_link_is_not_called_a_lead():
+    start = NOW - timedelta(days=2)
+    a = walk(start, NOW, 80.0, 0.0006, 31)
+    b = follower(a, 0, -0.8, 0.0003, 32, 20.0)  # 同时反向动（像 VIX 和标普）
+    st = md.lead_lag(md.step_changes(a["close"], "price"), md.step_changes(b["close"], "level"))
+    assert st["lead_min"] is None and st["best"]["lag_min"] == 0 and st["r"] < -0.8 and st["significant"]
+
+
+def test_lead_lag_too_few_overlapping_pairs():
+    a = walk(NOW - timedelta(hours=1), NOW, 80.0, 0.0006, 41)
+    b = walk(NOW - timedelta(hours=1), NOW, 80.0, 0.0006, 42)
+    st = md.lead_lag(md.step_changes(a["close"], "price"), md.step_changes(b["close"], "price"))
+    assert st["r"] is None and st["n"] < md.PAIR_MIN_N and st["lead_min"] is None
+
+
+def pair_store() -> BarStore:
+    st = BarStore(":memory:")
+    start = NOW - timedelta(days=3)
+    cl = walk(start, NOW, 80.0, 0.0006, 51)
+    st.upsert("CL=F", cl)
+    st.upsert("GC=F", follower(cl, 10, 0.9, 0.0002, 52, 4000.0))
+    return st
+
+
+def test_pair_payload_summary_names_the_leader(settings):
+    st = pair_store()
+    d = md.pair_payload(st, settings, None, NOW - timedelta(hours=24), NOW, "wti", "gold")
+    assert d["a"]["name"] == "WTI原油" and d["b"]["symbol"] == "GC=F"
+    assert d["lead_min"] == 10 and d["n"] > 200
+    assert d["summary"][1].startswith("WTI原油 领先 黄金 约 10 分钟")
+    d2 = md.pair_payload(st, settings, None, NOW - timedelta(hours=24), NOW, "gold", "wti")
+    assert d2["lead_min"] == -10 and d2["summary"][1].startswith("WTI原油 领先 黄金")
+    with pytest.raises(KeyError):
+        md.pair_payload(st, settings, None, NOW - timedelta(hours=24), NOW, "wti", "nope")
+    # 一边没数据：说清楚算不出
+    d3 = md.pair_payload(st, settings, None, NOW - timedelta(hours=24), NOW, "wti", "silver")
+    assert d3["r"] is None and "算不出相关" in d3["summary"][0]
+
+
+async def test_api_pair(settings):
+    st = pair_store()
+    ctx = make_ctx(settings, now=NOW, bars=st)
+    async with client(ctx) as c:
+        r = await c.get("/api/macro/pair?a=wti&b=gold&window=24h&live=1")
+        assert r.status_code == 200 and r.json()["lead_min"] == 10
+        # 拖选一段：和“谁动了”一样传本地时间的 start / end
+        e = NOW.astimezone(settings.tz).replace(tzinfo=None)
+        q = f"start={(e - timedelta(hours=6)).isoformat()}&end={e.isoformat()}"
+        r = await c.get(f"/api/macro/pair?a=wti&b=gold&{q}")
+        assert r.status_code == 200 and 50 < r.json()["n"] <= 72
+        assert (await c.get("/api/macro/pair?a=wti&b=nope&window=24h")).status_code == 404
+        assert (await c.get("/api/macro/pair?a=wti&window=24h")).status_code == 422
+
+
+def test_lead_lag_rarely_claims_a_lead_for_unrelated_series():
+    """24 个非零滞后里挑最强的是多重比较：毫不相干的两条随机游走，“谁领先”的误报要在 5% 上下（只用 2/√n 时有两三成）。"""
+    start = NOW - timedelta(hours=24)
+    false = 0
+    for k in range(60):
+        a, b = walk(start, NOW, 80.0, 0.001, 100 + 2 * k), walk(start, NOW, 80.0, 0.001, 101 + 2 * k)
+        false += md.lead_lag(md.step_changes(a["close"], "price"), md.step_changes(b["close"], "price"))["lead_min"] is not None
+    assert false <= 6
+
+
+def test_pair_payload_empty_left_side_and_flat_side(settings):
+    st = pair_store()
+    # 左边没有数据（以前左边空的时候平移 RangeIndex 报 TypeError → 500）
+    d = md.pair_payload(st, settings, None, NOW - timedelta(hours=24), NOW, "silver", "wti")
+    assert d["r"] is None and "算不出相关" in d["summary"][0]
+    # 一边一直不动：说它没动，不说“配对太少”
+    idx = pd.date_range(NOW - timedelta(hours=24), NOW, freq="1min", tz=UTC, inclusive="left")
+    st.upsert("SI=F", pd.DataFrame({"open": 30.0, "high": 30.0, "low": 30.0, "close": 30.0, "volume": 1.0}, index=idx))
+    d = md.pair_payload(st, settings, None, NOW - timedelta(hours=24), NOW, "silver", "wti")
+    assert d["r"] is None and d["summary"][0].startswith("白银这段时间没有变动") and "至少要" not in d["summary"][0]
+
+
+def test_pair_payload_uses_the_plotted_symbol(settings):
+    """拖选的一段落在一个美股盘中时，按这一段挑会换成现货；网页传来图上那条线的代码（期货），统计按它算、按它起名。"""
+    st = pair_store()
+    start = NOW - timedelta(days=3)
+    es = walk(start, NOW, 6800.0, 0.0005, 61)
+    st.upsert("ES=F", es)
+    st.upsert("^GSPC", walk(start, NOW, 6800.0, 0.0005, 62))
+    cal = MarketCalendar("XNYS")
+    a, b = NOW - timedelta(hours=3), NOW  # 同一个盘中：pick_symbol 会挑现货
+    assert md.pick_symbol(next(i for i in md.indicators(settings) if i.key == "spx"), cal, a, b) == ("^GSPC", False)
+    d = md.pair_payload(st, settings, cal, a, b, "spx", "wti", a_symbol="ES=F")
+    assert d["a"]["symbol"] == "ES=F" and d["a"]["name"] == "标普期货"
+    d = md.pair_payload(st, settings, cal, a, b, "spx", "wti", a_symbol="NOT-A-SYMBOL")  # 不是这个变量的代码：忽略
+    assert d["a"]["symbol"] == "^GSPC"
+
+
+async def test_market_end_runs_off_the_event_loop(settings, monkeypatch):
+    """webdata-1：market_end 要拿 BarStore 的线程锁，路由里不能在事件循环线程上算（别的线程持锁时整个循环卡住）。"""
+    import threading
+
+    on_loop: list[bool] = []
+    real = md.market_end
+
+    def spy(*a, **kw):
+        on_loop.append(threading.current_thread() is threading.main_thread())
+        return real(*a, **kw)
+
+    monkeypatch.setattr(md, "market_end", spy)
+    ctx = make_ctx(settings, now=SAT, bars=weekend_store())
+    async with client(ctx) as c:
+        d = (await c.get("/api/macro/series?window=24h")).json()
+        assert (await c.get("/api/macro/movers?window=24h")).status_code == 200
+        assert (await c.get("/macro?window=5d&live=1")).status_code == 200
+    assert d["anchored"] == FRI_CLOSE.isoformat()  # 结果不变
+    assert on_loop and not any(on_loop)
+
+
+def test_barstore_series_releases_lock_while_building_frames(monkeypatch):
+    """webdata-1：series 只在查询时持锁，建 DataFrame 时别的线程（采集、last_ts）拿得到锁。"""
+    import tickersentinel.barstore as bs
+
+    st = seeded_store()
+    held: list[bool] = []
+    real_df = pd.DataFrame
+
+    class Spy:
+        def __getattr__(self, name):
+            return getattr(pd, name)
+
+        @staticmethod
+        def DataFrame(*a, **kw):  # noqa: N802
+            got = st._lock.acquire(blocking=False)
+            held.append(not got)
+            if got:
+                st._lock.release()
+            return real_df(*a, **kw)
+
+    monkeypatch.setattr(bs, "pd", Spy())
+    out = st.series(["^TNX", "CL=F"], NOW - timedelta(days=1), NOW)
+    assert set(out) == {"^TNX", "CL=F"} and len(out["CL=F"]) > 1000
+    assert held and not any(held)

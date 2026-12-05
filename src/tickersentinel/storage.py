@@ -7,6 +7,7 @@ alerts 表同时是一个小型“事件研究”数据集：每次异动的特�
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 import threading
 from dataclasses import asdict
@@ -14,7 +15,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Iterable
 
-from tickersentinel.models import EVENT_SOURCE_RANK, Alert, Event, NewsItem, Trigger
+from tickersentinel.models import EARNINGS_FOLD_DAYS, EVENT_SOURCE_RANK, Alert, Event, NewsItem, Trigger
 from tickersentinel.timeutil import UTC, utcnow
 
 
@@ -32,6 +33,8 @@ def trigger_from_json(d: dict[str, Any]) -> Trigger:
         d["anchor_ts"] = datetime.fromisoformat(d["anchor_ts"])
     known = Trigger.__dataclass_fields__
     return Trigger(**{k: v for k, v in d.items() if k in known})
+
+log = logging.getLogger(__name__)
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS news_seen (
@@ -102,6 +105,13 @@ CREATE TABLE IF NOT EXISTS events (
     prev_day     TEXT            -- 改期前的日期
 );
 CREATE INDEX IF NOT EXISTS idx_events_day ON events (day);
+CREATE TABLE IF NOT EXISTS events_removed (    -- 对账时从库里删掉的事件（权威来源的日程里已经没有了），每晚汇总报一句
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    key          TEXT NOT NULL,
+    removed_at   TEXT NOT NULL,
+    event_json   TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_events_removed_at ON events_removed (removed_at);
 CREATE TABLE IF NOT EXISTS chat_messages (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     chat_id     TEXT NOT NULL,
@@ -198,7 +208,7 @@ class Storage:
         """把正式库只读地复制进内存：预览时能读到历史数据，写入不落盘。库不存在时就是空的内存库。"""
         st = cls(":memory:")
         if Path(path).exists():
-            src = sqlite3.connect(f"file:{Path(path).resolve()}?mode=ro", uri=True)
+            src = sqlite3.connect(f"{Path(path).resolve().as_uri()}?mode=ro", uri=True)
             try:
                 src.backup(st.conn)
             finally:
@@ -248,13 +258,14 @@ class Storage:
 
     # ───────── 异动 ─────────
 
-    def record_alert(self, alert: Alert, session_day: str) -> int:
+    def record_alert(self, alert: Alert, session_day: str, *, created_at: datetime | None = None) -> int:
+        """created_at：检出的时刻（默认现在；盯盘传这一次检测的时刻，补发窗口按它算）。"""
         cur = self._exec(
             "INSERT INTO alerts (created_at, symbol, ts, session_day, rule, direction, price, prev_close, window_minutes,"
             " move_pct, benchmark_move_pct, beta, abnormal_move_pct, volume_ratio, peers_json, triggers_json, is_escalation,"
             " segment, benchmark) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
-                _iso(utcnow()),
+                _iso(created_at or utcnow()),
                 alert.symbol,
                 _iso(alert.ts),
                 session_day,
@@ -278,13 +289,26 @@ class Storage:
         alert.id = int(cur.lastrowid)
         return alert.id
 
-    def undelivered_alerts(self, session_day: str, since: datetime) -> list[Alert]:
-        """推送失败、还没送达的异动（message_id 为空），只取 since 之后发生的。"""
+    def undelivered_alerts(self, session_day: str | None, since: datetime, *,
+                           created_since: datetime | None = None) -> list[Alert]:
+        """推送失败、还没送达的异动（message_id 为空），只取 since 之后发生的；session_day 为 None 时不分段。
+        created_since：入库时刻在这之后的也算（行情延迟时 K 线的时刻比检出早二十分钟，只按 ts 算补发窗口就剩几分钟）。"""
         with self._lock:
-            rows = self.conn.execute(
-                "SELECT * FROM alerts WHERE session_day = ? AND message_id IS NULL AND ts >= ? ORDER BY ts",
-                (session_day, _iso(since)),
-            ).fetchall()
+            if session_day is None:
+                if created_since is not None:
+                    rows = self.conn.execute(
+                        "SELECT * FROM alerts WHERE message_id IS NULL AND (ts >= ? OR created_at >= ?) ORDER BY ts",
+                        (_iso(since), _iso(created_since)),
+                    ).fetchall()
+                else:
+                    rows = self.conn.execute(
+                        "SELECT * FROM alerts WHERE message_id IS NULL AND ts >= ? ORDER BY ts", (_iso(since),)
+                    ).fetchall()
+            else:
+                rows = self.conn.execute(
+                    "SELECT * FROM alerts WHERE session_day = ? AND message_id IS NULL AND ts >= ? ORDER BY ts",
+                    (session_day, _iso(since)),
+                ).fetchall()
         return [self._row_to_alert(r) for r in rows]
 
     def set_alert_message_id(self, alert_id: int, message_id: str | None) -> None:
@@ -383,7 +407,8 @@ class Storage:
     # ───────── 事件日历 ─────────
 
     def upsert_event(self, e: Event, now: datetime | None = None) -> str | None:
-        """写入或更新一个事件，返回值得告诉用户的变化：new / rescheduled / retimed / confirmed，没有则 None。
+        """写入或更新一个事件，返回值得告诉用户的变化：new / rescheduled / retimed / confirmed / withdrawn，没有则 None。
+        withdrawn：details["withdrawn"] 从无到有（DART 内部人交易计划被撤回；日期不变，原来不会提醒）。
 
         不提醒、只静默更新的情况（避免误报）：
         - 事件已经过去（Form 144 除外，它本身就是“刚发生的消息”）：例如发布后 Yahoo 补上实际时间、标成已发布；
@@ -415,7 +440,13 @@ class Storage:
         if rank_new > rank_old and not e.confirmed and not stale:
             return None
         change = None
-        if row["day"] != e.day.isoformat():
+        try:
+            was_withdrawn = bool(json.loads(row["details_json"] or "{}").get("withdrawn"))
+        except (ValueError, AttributeError):
+            was_withdrawn = False
+        if e.details.get("withdrawn") and not was_withdrawn:
+            change = "withdrawn"
+        elif row["day"] != e.day.isoformat():
             change = "rescheduled"
         elif not row["confirmed"] and e.confirmed:
             change = "confirmed"
@@ -439,13 +470,86 @@ class Storage:
         return [self._row_to_event(r) for r in rows]
 
     def events_changed_since(self, ts: datetime) -> list[tuple[Event, str, date | None]]:
-        """(事件, 变化类型, 改期前日期)，按事件日期排序。"""
+        """(事件, 变化类型, 改期前日期)，按事件日期排序。对账删掉的事件（reconcile_events）变化类型为 removed。"""
         with self._lock:
             rows = self.conn.execute(
                 "SELECT * FROM events WHERE change IS NOT NULL AND changed_at > ? ORDER BY day, at", (_iso(ts),)
             ).fetchall()
-        return [(self._row_to_event(r), r["change"] or "new", date.fromisoformat(r["prev_day"]) if r["prev_day"] else None)
-                for r in rows]
+            # 删掉之后又回来了的（来源恢复报告）不算删除，以现在库里的为准
+            gone = self.conn.execute(
+                "SELECT key, event_json FROM events_removed WHERE removed_at > ?"
+                " AND key NOT IN (SELECT key FROM events) ORDER BY id", (_iso(ts),)
+            ).fetchall()
+        out = [(self._row_to_event(r), r["change"] or "new", date.fromisoformat(r["prev_day"]) if r["prev_day"] else None)
+               for r in rows]
+        live: set[str] = set()
+        for g in gone:
+            if g["key"] in live:
+                continue
+            try:
+                out.append((self._row_to_event(json.loads(g["event_json"])), "removed", None))
+            except (ValueError, KeyError, TypeError):
+                continue
+            live.add(g["key"])
+        return sorted(out, key=lambda x: (x[0].day, x[0].at.timestamp() if x[0].at else 0.0))
+
+    def earnings_index(self, symbols: set[str]) -> list[tuple[str, str, date]]:
+        """这些代码在库里的全部财报 (key, 代码, 日期)：EventHub.assign_earnings_keys 据此认出“同一次财报”。"""
+        if not symbols:
+            return []
+        syms = sorted(symbols)
+        with self._lock:
+            rows = self.conn.execute(
+                f"SELECT key, symbol, day FROM events WHERE kind = 'earnings' AND symbol IN ({','.join('?' * len(syms))})",
+                syms,
+            ).fetchall()
+        return [(r["key"], r["symbol"], date.fromisoformat(r["day"])) for r in rows]
+
+    def reconcile_events(self, source: str, keep_keys: set[str], now: datetime, today: date, end: date,
+                         max_delete: int | None = None) -> list[Event]:
+        """权威来源的对账：删掉它名下、还没发生（有精确时间的看 at > now，只有日期的看 day > today）、不晚于 end、
+        不在 keep_keys 里的宏观事件（不论是否已确认），记进 events_removed，返回删掉的事件。
+        一次要删的超过 max_delete 条时什么都不删（来源多半是解析出了问题），只记警告。"""
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT * FROM events WHERE kind = 'macro' AND source = ? AND day <= ?"
+                " AND ((at IS NOT NULL AND at > ?) OR (at IS NULL AND day > ?))",
+                (source, end.isoformat(), _iso(now), today.isoformat()),
+            ).fetchall()
+        drop = [r for r in rows if r["key"] not in keep_keys]
+        if max_delete is not None and len(drop) > max_delete:
+            log.warning("事件日历：%s 这一轮少了 %d 条未来的日程（超过 %d 条），疑似解析出错，暂不删除", source, len(drop), max_delete)
+            return []
+        out: list[Event] = []
+        now_s = _iso(now)
+        with self._lock:
+            for r in drop:
+                e = self._row_to_event(r)
+                self.conn.execute("DELETE FROM events WHERE key = ?", (r["key"],))
+                self.conn.execute(
+                    "INSERT INTO events_removed (key, removed_at, event_json) VALUES (?, ?, ?)",
+                    (r["key"], now_s, json.dumps({k: r[k] for k in r.keys()}, ensure_ascii=False)),
+                )
+                out.append(e)
+            # 只留最近 60 天的删除记录
+            self.conn.execute("DELETE FROM events_removed WHERE removed_at < ?", (_iso(now - timedelta(days=60)),))
+            self.conn.commit()
+        return out
+
+    def record_move(self, old: Event, new_key: str, now: datetime) -> bool:
+        """对账删掉的 old 其实是改了日期（key 带日期，同一来源这一轮以 new_key 新增了同一件事，见 events.hub.pair_moves）：
+        new_key 那条记成“改期（原 old.day）”，并撤掉 old 这一轮的删除记录——汇总里报一句改期，而不是“已从官方日程移除”
+        加一条不报的宏观“新增”。new_key 不在库里时什么都不做，返回 False。"""
+        now_s = _iso(now)
+        with self._lock:
+            cur = self.conn.execute(
+                "UPDATE events SET change = 'rescheduled', prev_day = ?, changed_at = ? WHERE key = ?",
+                (old.day.isoformat(), now_s, new_key),
+            )
+            if cur.rowcount:
+                self.conn.execute("DELETE FROM events_removed WHERE key = ? AND removed_at = ?", (old.key, now_s))
+            self.conn.commit()
+        return bool(cur.rowcount)
 
     def prune_stale_estimates(self, sources: list[str], now: datetime, from_day: date) -> int:
         """删掉这些来源已经 STALE_DAYS 天没再报告的“估计日期”事件（只管 from_day 及以后的）。
@@ -460,15 +564,23 @@ class Storage:
         )
         return cur.rowcount
 
-    def drop_superseded_estimates(self, confirmed: Event, window_days: int = 30) -> int:
-        """同一代码已有确认的财报日时，删掉它前后 window_days 天内其他 key 的估计（跨季度时 key 会不同）。"""
-        cur = self._exec(
-            "DELETE FROM events WHERE kind = 'earnings' AND confirmed = 0 AND symbol = ? AND key != ?"
-            " AND day >= ? AND day <= ?",
-            (confirmed.symbol, confirmed.key, (confirmed.day - timedelta(days=window_days)).isoformat(),
-             (confirmed.day + timedelta(days=window_days)).isoformat()),
-        )
-        return cur.rowcount
+    def drop_superseded_estimates(self, confirmed: Event, window_days: int = EARNINGS_FOLD_DAYS,
+                                  keep_keys: set[str] | None = None, skip_sources: set[str] | None = None) -> int:
+        """同一代码已有确认的财报日时，删掉它前后 window_days 天内其他 key 的估计（跨季度、两家来源差得远时 key 会不同）。
+        keep_keys：这一轮报告过的 key（EventHub 已经认定是另一次财报的，不删）；skip_sources：这一轮失败的来源
+        （它的记录这一轮没机会被报告，不能当成过时，否则恢复后又推一次“新增”）。"""
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT key, source FROM events WHERE kind = 'earnings' AND confirmed = 0 AND symbol = ? AND key != ?"
+                " AND day >= ? AND day <= ?",
+                (confirmed.symbol, confirmed.key, (confirmed.day - timedelta(days=window_days)).isoformat(),
+                 (confirmed.day + timedelta(days=window_days)).isoformat()),
+            ).fetchall()
+        drop = [r["key"] for r in rows if r["key"] not in (keep_keys or set())
+                and (r["source"] or "") not in (skip_sources or set())]
+        for key in drop:
+            self._exec("DELETE FROM events WHERE key = ?", (key,))
+        return len(drop)
 
     def sync_manual_events(self, keep_keys: set[str]) -> int:
         """手工录入（source=config）的事件以配置为准：配置里删掉或改了 key 的，从库里删掉。"""
@@ -480,7 +592,7 @@ class Storage:
         return len(drop)
 
     @staticmethod
-    def _row_to_event(r: sqlite3.Row) -> Event:
+    def _row_to_event(r: sqlite3.Row | dict) -> Event:
         return Event(
             kind=r["kind"], symbol=r["symbol"], day=date.fromisoformat(r["day"]), title=r["title"], key=r["key"],
             at=_from_iso(r["at"]) if r["at"] else None, time_hint=r["time_hint"] or "", confirmed=bool(r["confirmed"]),
@@ -590,6 +702,13 @@ class Storage:
         with self._lock:
             row = self.conn.execute("SELECT * FROM alerts WHERE id = ?", (alert_id,)).fetchone()
         return dict(row) if row else None
+
+    def alert_counts_since(self, since: datetime) -> dict[str, int]:
+        """since 以来每个代码记了几条异动（网页的灵敏度页）。"""
+        with self._lock:
+            rows = self.conn.execute("SELECT symbol, COUNT(*) AS n FROM alerts WHERE ts >= ? GROUP BY symbol",
+                                     (_iso(since),)).fetchall()
+        return {r["symbol"]: int(r["n"]) for r in rows}
 
     def alert_rows_between(self, start: datetime, end: datetime) -> list[dict]:
         """[start, end) 之间的异动原始行，按时间排序。"""

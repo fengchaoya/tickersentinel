@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime
 from typing import Any, Literal
@@ -52,6 +53,10 @@ class NewsItem:
     summary: str = ""
     lang: str = "en"
     kind: Literal["news", "filing"] = "news"
+    # 时间精度：exact（精确到分钟）/ day（只知道哪天：DART 公告在公司 RSS 里找不到提交时刻时）。day 的 published_at 只是占位
+    # （那天当地中午，晚于检索窗口时截到窗口末尾），显示时只写日期、不写“异动前 N 分钟”（agents/render.item_time）
+    time_precision: Literal["exact", "day"] = "exact"
+    day_tz: str = ""  # time_precision="day" 时按哪个时区取日期（DART：Asia/Seoul）；空 = 读者本地时区
 
     @property
     def key(self) -> str:
@@ -190,6 +195,9 @@ class Alert:
     contexts: dict[int | None, SplitContext] = field(default_factory=dict, repr=False, compare=False)
     # 推送时附上的宏观快照（sources.macro.MacroSnapshot）；入库的是它的 JSON（alerts.macro_json）
     macro: Any = field(default=None, repr=False, compare=False)
+    # 检测时这一段到现在的收盘价（pandas Series，按时间索引；盘前盘后是 despike 之后的）。冷却判断“急涨急跌推送以后
+    # 价格有没有收复”时用（detect/cooldown.py 的 ABSORB）。不入库：重启后由检测重新给出，判断照样一致。
+    path: Any = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         self.triggers = sorted(self.triggers, key=lambda t: RULE_PRIORITY[t.rule])
@@ -258,7 +266,7 @@ class Quote:
 EventKind = Literal["earnings", "insider_sale", "lockup_expiry", "custom", "macro"]
 # 事件来源的可靠程度（越小越可靠）：手工录入 > 公司 / 交易所 / 官方机构公告 > 按规则推算 > Finnhub > yfinance 估计
 EVENT_SOURCE_RANK: dict[str, int] = {
-    "config": 0, "sec_6k": 1, "jpx": 1, "sec_144": 1,
+    "config": 0, "sec_6k": 1, "jpx": 1, "sec_144": 1, "dart_ir": 1, "dart_insider": 1,
     "fed": 1, "bls": 1, "bea": 1, "census": 1, "treasury": 1, "boj": 1, "calendar_rules": 2,  # 宏观日程（sources/events_macro.py）
     "finnhub": 3, "yfinance": 4,
 }
@@ -271,7 +279,7 @@ class Event:
     - day：事件日期。有精确时间时取 at 换算到美东的日期；只有日期时取数据源给的日期（该上市地的当地日期）。
     - at：精确时间（UTC）；只知道日期时为 None，时段写在 time_hint（"盘前" / "盘后" / "盘中"）。
     - key：稳定 ID。同一事件的日期被更新（估计 → 确认、改期）时 key 不变，据此识别“变更”；
-      财报用 earnings_key()，按日历季度区分；Form 144 用 accession 编号。
+      财报用 earnings_key()（日历季度；同一季度两次财报时由 EventHub 再分配，见 earnings_key）；Form 144 用 accession 编号。
     - confirmed：公司或交易所已经公布为 True；数据源只是估计（如按历史节奏推算）为 False。
     - 宏观事件（kind = "macro"）：symbol 是分组代码（FED / US / UST / BOJ / KR / MKT，见 sources/events_macro.MACRO_GROUPS），
       不是股票代码。
@@ -285,11 +293,45 @@ class Event:
     at: datetime | None = None
     time_hint: str = ""
     confirmed: bool = False
-    source: str = ""  # yfinance / jpx / sec_6k / sec_144 / finnhub / config，可靠程度见 EVENT_SOURCE_RANK
+    source: str = ""  # yfinance / jpx / sec_6k / sec_144 / dart_ir / dart_insider / finnhub / config，可靠程度见 EVENT_SOURCE_RANK
     url: str = ""
     details: dict[str, Any] = field(default_factory=dict, compare=False, hash=False)  # 结构化补充信息
 
 
+# 同一家公司的两次财报至少隔两个月（季报节奏约 90 天），改期很少超过一个月：日期相距不超过这么多天的算同一次财报
+EARNINGS_MATCH_DAYS = 45
+# 两家来源对同一次未来的财报偶尔差得更远（Finnhub 02-20、yfinance 01-04）：相距不超过这么多天、没有同一家来源两头都报、
+# 至多一头已确认时也算同一次（EventHub.assign_earnings_keys）；公司确认日期后，这么多天内别的 key 的过时估计删掉
+# （Storage.drop_superseded_estimates）。作者库里同一代码前后两次财报最近相距 83 天（285A.T 11-06 → 01-28）
+EARNINGS_FOLD_DAYS = 60
+
+
 def earnings_key(symbol: str, day: date) -> str:
-    """财报事件的稳定 ID：同一代码、同一日历季度内只有一次财报，日期在季度内变动时 key 不变。"""
+    """财报事件的基础 ID：代码 + 日历季度，日期在季度内变动时 key 不变。各来源都按它生成 key。
+
+    同一日历季度里可能有两次财报（MU 的 FQ4 在 9 月底 / 10 月初、FQ1 在 12 月中下旬）：入库前由
+    events.hub.assign_earnings_keys 按日期远近重新分配——和库里已有、相距 EARNINGS_MATCH_DAYS 天以内的那次用同一个 key，
+    基础 key 已被另一次财报占用时换成 earnings_alt_key。"""
     return f"earnings:{symbol}:{day.year}Q{(day.month - 1) // 3 + 1}"
+
+
+def earnings_alt_key(symbol: str, day: date) -> str:
+    """基础 key 已被同一季度里的另一次财报占用时用的 key（带首次见到的日期；之后按日期远近沿用，不随改期变）。"""
+    return f"earnings:{symbol}:{day.isoformat()}"
+
+
+def dedupe_events(events: Iterable[Event], better: Callable[[Event, Event], bool]) -> list[Event]:
+    """同一 key 只留一条：按顺序遍历，better(new, cur) 为真时换成 new。来源内部合并用（修订、重复预告、同一行的几种取法）。
+
+    财报例外：同一 key（同一日历季度）但日期相距超过 EARNINGS_MATCH_DAYS 天的是两次财报，各留一条（key 由 EventHub 再分配）。"""
+    chosen: dict[str, list[Event]] = {}
+    for e in events:
+        group = chosen.setdefault(e.key, [])
+        for i, cur in enumerate(group):
+            if e.kind != "earnings" or abs((cur.day - e.day).days) <= EARNINGS_MATCH_DAYS:
+                if better(e, cur):
+                    group[i] = e
+                break
+        else:
+            group.append(e)
+    return [e for group in chosen.values() for e in group]

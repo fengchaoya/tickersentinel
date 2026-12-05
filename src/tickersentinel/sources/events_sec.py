@@ -50,7 +50,7 @@ from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from tickersentinel.config import is_us_symbol
-from tickersentinel.models import Event, earnings_key
+from tickersentinel.models import Event, dedupe_events, earnings_key
 from tickersentinel.sources.base import EventSource, SourceError
 from tickersentinel.sources.filings_sec_edgar import (
     ARCHIVE_URL, MAX_FILINGS_PER_SYMBOL, SUBMISSIONS_URL, Filing, SecEdgarFilings, list_filings,
@@ -298,7 +298,10 @@ _DATE_PATTERNS = [
     (re.compile(r"\b(?P<y>20\d{2})\s?[-./]\s?(?P<m>\d{1,2})\s?[-./]\s?(?P<d>\d{1,2})\b"), "ymd"),
 ]
 _TIME_RE = re.compile(
-    r"\b(?P<h>\d{1,2})(?::(?P<m>[0-5]\d))?\s*(?P<ap>[ap])\.?\s?m\b\.?"  # 9:00 a.m. / 4 PM
+    # 时间段 “4:30 - 5:30 p.m.” / “from 4:30 to 5:30 PM”：am / pm 写在结尾、管整段，取开始时刻（要排在 24 小时制前面，
+    # 否则 4:30 会被当成凌晨 4:30）
+    r"\b(?P<rh>\d{1,2})(?::(?P<rm>[0-5]\d))?\s*(?:-|–|—|~|to|until)\s*(?P<eh>\d{1,2})(?::[0-5]\d)?\s*(?P<rap>[ap])\.?\s?m\b\.?"
+    r"|\b(?P<h>\d{1,2})(?::(?P<m>[0-5]\d))?\s*(?P<ap>[ap])\.?\s?m\b\.?"  # 9:00 a.m. / 4 PM
     r"|\b(?P<h24>[01]?\d|2[0-3]):(?P<m24>[0-5]\d)(?!\s*[ap]\.?\s?m\b)",  # 09:00 / 16:30
     re.I,
 )
@@ -318,9 +321,22 @@ _TZ_TABLE: list[tuple[str, str]] = [
     (r"gmt|utc", "UTC"),
 ]
 _TZ_RE = re.compile(r"\b(" + "|".join(p for p, _ in _TZ_TABLE) + r")\b(?:\s+(?:standard\s+|daylight\s+)?time)?", re.I)
+# 业绩主题。不认单独的 “earnings”：“distribution of earnings”“retained earnings” 是分红 / 会计用语。
+# 季度 / 半年和 earnings 之间允许夹一个年份（“Q3 2026 earnings”“third quarter 2026 earnings”“3Q FY26 earnings”）；
+# “fiscal / annual + 年份 + earnings” 不认：“distribution of fiscal 2025 earnings” 是分红
 _TOPIC_RE = re.compile(
-    r"earnings|(?:quarter|half|annual|year|fiscal|financial|business|operating|interim)[^.;]{0,30}?\bresults"
+    r"\bearnings\s+(?:call|release|results?|announcement|conference|presentation|report|webcast)"
+    r"|(?:\b[1-4]Q|\bQ[1-4]|\b[12]H|quarter|half)\S*"
+    r"(?:\s+(?:of\s+)?(?:FY\s*|fiscal\s+(?:year\s+)?)?'?(?:20)?\d{2})?\s+earnings\b"
+    r"|(?:annual|fiscal|interim)\S*\s+earnings\b"
+    r"|(?:quarter|half|annual|year|fiscal|financial|business|operating|interim)[^.;]{0,30}?\bresults"
     r"|results\s+(?:of\s+operations|for\s+the)\b", re.I)
+# 日期前面紧挨着这些说法时，它是报告期的期末日（“for the quarter ending December 31, 2026 on January 28, 2027”），不是发布日
+_PERIOD_END_RE = re.compile(r"\b(?:end(?:ed|ing)|as\s+of|through)\s*$", re.I)
+# 日期所在的分句里有这些说法时，它是分红 / 股东大会这类日程，不是业绩发布
+_OTHER_EVENT_RE = re.compile(
+    r"dividend|record\s+date|payment\s+date|book\s+clos|general\s+meeting|shareholders['’]?\s+meeting|\b[AE]GM\b",
+    re.I)
 _ACTION_RE = re.compile(
     r"conference\s+call|earnings\s+call|webcast|(?:will|plans?\s+to|intends?\s+to|expects?\s+to)\s+"
     r"(?:hold|host|announce|release|report|publish|disclose)|(?:will|to)\s+be\s+(?:held|announced|released|reported|"
@@ -417,6 +433,16 @@ def _match_date(m: re.Match[str], kind: str) -> date | None:
 
 
 def _match_time(m: re.Match[str]) -> tuple[int, int] | None:
+    if m["rh"] is not None:  # 时间段：开始时刻沿用结尾的 am / pm，开始晚于结束时（“11:00 - 12:30 p.m.”）开始是上午
+        h, mi, eh = int(m["rh"]), int(m["rm"] or 0), int(m["eh"])
+        if not (1 <= h <= 12 and 1 <= eh <= 12):
+            return None
+        pm = m["rap"].lower() == "p"
+        end = eh % 12 + (12 if pm else 0)
+        start = h % 12 + (12 if pm else 0)
+        if start > end:
+            start -= 12
+        return (start, mi)
     if m["h"] is not None:
         h, mi = int(m["h"]), int(m["m"] or 0)
         if not 1 <= h <= 12:
@@ -442,7 +468,12 @@ class EarningsAnnouncement:
 
 def find_datetimes(text: str) -> list[tuple[date, tuple[int, int] | None, ZoneInfo | None]]:
     """按出现顺序列出文本里的日期，以及紧挨着它的时刻（前后都找）和时区。"""
-    out: list[tuple[date, tuple[int, int] | None, ZoneInfo | None]] = []
+    return [(day, hm, zone) for _, day, hm, zone in _find_datetimes(text)]
+
+
+def _find_datetimes(text: str) -> list[tuple[int, date, tuple[int, int] | None, ZoneInfo | None]]:
+    """find_datetimes，另带日期在文本里的起始位置。"""
+    out: list[tuple[int, date, tuple[int, int] | None, ZoneInfo | None]] = []
     matches = sorted(((m, kind) for pat, kind in _DATE_PATTERNS for m in pat.finditer(text)),
                      key=lambda x: x[0].start())
     for m, kind in matches:
@@ -470,8 +501,15 @@ def find_datetimes(text: str) -> list[tuple[date, tuple[int, int] | None, ZoneIn
             zone = _find_zone(gap_before)
         if zone is None:
             zone = _find_zone(text[m.end():m.end() + 40])
-        out.append((day, hm, zone))
+        out.append((m.start(), day, hm, zone))
     return out
+
+
+def _clause_before(text: str, pos: int, limit: int = 100) -> str:
+    """日期前面同一分句里的文字（到上一个句号 / 分号为止，最多 limit 个字符）。"""
+    before = text[max(0, pos - limit):pos]
+    cut = max(before.rfind(". "), before.rfind("; "))
+    return before[cut + 2:] if cut >= 0 else before
 
 
 def parse_earnings_announcement(text: str, filed: date | None = None) -> EarningsAnnouncement | None:
@@ -486,7 +524,9 @@ def parse_earnings_announcement(text: str, filed: date | None = None) -> Earning
     def plausible(d: date) -> bool:
         return filed is None or filed <= d <= filed + timedelta(days=MAX_DAYS_AHEAD)
 
-    candidates = [c for c in find_datetimes(body) if plausible(c[0])]
+    candidates = [(day, hm, zone) for pos, day, hm, zone in _find_datetimes(body)
+                  if plausible(day) and not _PERIOD_END_RE.search(body[max(0, pos - 30):pos])
+                  and not _OTHER_EVENT_RE.search(_clause_before(body, pos))]
     if not candidates:
         return None
     # 优先“日期 + 时刻”，否则取第一个合理的日期
@@ -536,9 +576,9 @@ class _SecEventSource(EventSource):
             await self.sec.aclose()
 
     async def collect(self, symbols: list[str], start: date, end: date) -> list[Event]:
-        cik_map = await self.sec._cik_map()  # 失败即整个来源不可用，SourceError 直接上抛
+        cik_map = await self.sec._cik_map(symbols)  # 从来没取到过代码表时整个来源不可用，SourceError 直接上抛
         cutoff = self._today() - timedelta(days=self.lookback_days)
-        events: dict[str, Event] = {}
+        found: list[Event] = []
         attempted = failed = 0
         last_error: SourceError | None = None
         for sym in symbols:
@@ -561,13 +601,11 @@ class _SecEventSource(EventSource):
                 log.warning("%s：%s 最近 %d 天有 %d 份公告，只看最新的 %d 份",
                             self.name, sym, self.lookback_days, len(filings), MAX_FILINGS_PER_SYMBOL)
                 filings = filings[:MAX_FILINGS_PER_SYMBOL]
-            # 旧的在前：同一 key（修订、重复预告）以最新提交的那份为准
-            for ev in await self._symbol_events(sym, cik, list(reversed(filings))):
-                if start <= ev.day <= end:
-                    events[ev.key] = ev
+            # 旧的在前：同一事件（同一 key；财报还要日期相距不远）以最新提交的那份为准
+            found += [ev for ev in await self._symbol_events(sym, cik, list(reversed(filings))) if start <= ev.day <= end]
         if attempted and failed == attempted and last_error is not None:
             raise SourceError(f"[{self.name}] 所有代码的公告列表都获取失败：{last_error}", status=last_error.status)
-        return sorted(events.values(), key=lambda e: (e.day, e.symbol, e.key))
+        return sorted(dedupe_events(found, lambda new, cur: True), key=lambda e: (e.day, e.symbol, e.key))
 
     async def _symbol_events(self, sym: str, cik: int, filings: list[Filing]) -> list[Event]:
         raise NotImplementedError
@@ -585,6 +623,7 @@ class Form144Events(_SecEventSource):
 
     name = "sec_144"
     forms = {"144"}  # list_filings 会自动带上 144/A
+    scope_from = "filing_symbols"  # 只看持仓（含持仓的美国 ADR），不看相关公司
 
     def __init__(self, sec: SecEdgarFilings, names: dict[str, str], min_value_usd: float = 0.0, lookback_days: int = 30,
                  *, today: Callable[[], date] | None = None, close_sec: bool = False):

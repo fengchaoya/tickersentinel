@@ -382,7 +382,9 @@ async def find_user_open_id(api: FeishuApi, chat_id: str) -> str | None:
     """找出你的 open_id：先看会话 FEISHU_CHAT_ID 里最近由“用户”发出的消息（推送那一步开通的权限就够），
     再用会话成员列表（需要 im:chat:readonly）核对。只在能确定是同一个人时返回；
     群聊里有多人发言或多个成员时返回 None（找错人会把多维表格的编辑权限和日历共享给别人，2026-10-21 审查发现），
-    这时请用 --open-id 指定。两条路都缺权限时抛第一条的错误。"""
+    这时请用 --open-id 指定。读不到成员列表时也返回 None：只有一个人发过言的群和单聊分不出来（审查 feishu-4）。
+    单聊的主人另有一条不需要额外权限的路：tsen run 收到单聊消息时直接记下发送人（notify/feishu.py）。
+    两条路都缺权限时抛第一条的错误。"""
     first_error: FeishuError | None = None
     senders: list[str] = []
     try:
@@ -399,11 +401,13 @@ async def find_user_open_id(api: FeishuApi, chat_id: str) -> str | None:
         return None
     try:
         ids = await api.chat_member_ids(chat_id)
-    except FeishuError:
-        if senders:  # 没有成员列表权限：只有一个人发过言，按单聊处理
-            return senders[0]
+    except FeishuError as exc:
+        if senders:  # 没有成员列表权限：分不出是单聊还是只有一个人发过言的群，不猜（找错人会把表格、日历共享给别人）
+            log.warning("读不到会话 %s 的成员列表（%s），没法确认唯一发过言的 %s 就是你；请用 --open-id 指定，"
+                        "或者在 tsen run 运行时在单聊里给机器人发一句话（会自动记下）", chat_id, exc.code, senders[0])
+            return None
         if first_error is not None:
-            raise first_error
+            raise first_error from exc
         return None
     if len(ids) > 1:  # 群聊里有多个成员：即使只有一个人发过言，也不能断定就是你
         log.warning("会话 %s 有 %d 个成员，没法判断哪个是你；请用 --open-id 指定", chat_id, len(ids))

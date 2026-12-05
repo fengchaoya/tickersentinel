@@ -6,13 +6,15 @@ SKHY 对 SOXX 0.60、对存储同业篮子 0.70。
 口径（让分钟线和日线的“较昨收”一致，β 估计与全天累计规则可以直接复用 ETF 的那一套）：
 - 分钟线：每根 K 线 = 100 × 成分“现价 / 该交易日的昨收”的平均（同一交易日内前向填充，某成分还没成交时不计入）。
   于是篮子在每个交易日的昨收都是 100，“篮子较昨收” = 成分较昨收的平均。
+  K 线属于哪个交易日：交易所当地日期；美股夜盘 [D 日 20:00, D′ 04:00) 整段属于 D′（参照 D 日收盘，和钟的切法一致，
+  roll = 20:00）——按美东自然日划分时，午夜前的 K 线除的是 D−1 的收盘，篮子在 00:00 凭空跳一下（2026-11-21 审查 rules-3）。
 - 日线：成分日收益的等权平均连乘（每天再平衡），再缩放到“anchor 那天之前的最后一个收盘 = 100”，
   与分钟线的口径对齐；不给 anchor 时缩放到最后一行 = 100（只用来算涨跌和 β 时，缩放不影响结果）。
 """
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, time
 
 import numpy as np
 import pandas as pd
@@ -57,25 +59,36 @@ def _prev_closes(daily_close: pd.Series, days: np.ndarray) -> np.ndarray:
     return out
 
 
+def trade_days(index: pd.DatetimeIndex, tz=ET, roll: time | None = None) -> np.ndarray:
+    """每根 K 线属于哪个交易日（datetime64[D]）：tz 当地日期；roll 给了时，当地 roll 以后的算下一天
+    （美股：20:00 以后是下一个交易日的夜盘，detect/clock.POST_CLOSE）。"""
+    local = index.tz_convert(tz).tz_localize(None)  # 按当地钟面时间算（夏令时切换那天不差一小时）
+    if roll is not None:
+        local = local + (pd.Timedelta(days=1) - pd.Timedelta(hours=roll.hour, minutes=roll.minute))
+    return np.array(local.date, dtype="datetime64[D]")
+
+
 def basket_intraday(intraday: dict[str, pd.DataFrame], daily: dict[str, pd.DataFrame], members: list[str], *,
-                    tz=ET) -> pd.DataFrame | None:
+                    tz=ET, roll: time | None = None) -> pd.DataFrame | None:
     """成分分钟线 + 日线（用来取每个交易日的昨收）→ 篮子分钟线（close，volume 记 0：篮子没有成交量画像）。
-    tz：按哪个时区的日期划分交易日——美股用美东；海外篮子用交易所当地时区（首尔的交易时段跨过美东午夜，按美东日期会被劈成两天）。"""
+    tz：按哪个时区的日期划分交易日——美股用美东；海外篮子用交易所当地时区（首尔的交易时段跨过美东午夜，按美东日期会被劈成两天）。
+    roll：当地这个时刻以后的 K 线算下一个交易日的（美股夜盘，见 trade_days）。"""
     rel: dict[str, pd.Series] = {}
     for m in members:
         df, d = intraday.get(m), daily.get(m)
         if df is None or df.empty or d is None or d.empty or "close" not in d:
             continue
         c = df["close"].dropna().astype(float)
-        if c.empty:
+        c = c[np.isfinite(c) & (c > 0)]  # 0 价 / 负价的 K 线当作没有（审查 rules-5，和 session_frame 同一口径）：
+        if c.empty:                       # 否则那一分钟这个成分的比值是 0，两只的篮子凭空跌 50%
             continue
-        days = np.array(c.index.tz_convert(tz).date, dtype="datetime64[D]")
-        pc = _prev_closes(d["close"].dropna().astype(float), days)
+        dc = d["close"].dropna().astype(float)
+        pc = _prev_closes(dc[dc > 0], trade_days(c.index, tz, roll))
         rel[m] = pd.Series(c.to_numpy() / pc, index=c.index)
     if not rel:
         return None
     frame = pd.DataFrame(rel).sort_index()
-    day_key = pd.Index(frame.index.tz_convert(tz).date)
+    day_key = pd.Index(trade_days(frame.index, tz, roll))
     frame = frame.groupby(day_key).ffill()  # 只在同一交易日内前向填充：不能把昨天的比值带进今天的盘前
     level = 100.0 * frame.mean(axis=1, skipna=True)
     level = level.dropna()
@@ -84,7 +97,7 @@ def basket_intraday(intraday: dict[str, pd.DataFrame], daily: dict[str, pd.DataF
 
 def add_baskets(baskets: dict[str, list[str]], *, intraday: dict[str, pd.DataFrame] | None = None,
                 daily: dict[str, pd.DataFrame] | None = None, anchor: date | None = None,
-                tz=ET) -> tuple[dict[str, pd.DataFrame], dict[str, pd.DataFrame]]:
+                tz=ET, roll: time | None = None) -> tuple[dict[str, pd.DataFrame], dict[str, pd.DataFrame]]:
     """把篮子（伪代码 basket:<主题>）加进分钟线 / 日线字典，返回新的字典（不改调用方的）。
     日线每次按 anchor 重算（回放里每一段的 anchor 不同）；分钟线要用成分的日线取昨收，已经有的不重算
     （口径与 anchor 无关，回放时整段分钟线只算一次）。"""
@@ -95,7 +108,7 @@ def add_baskets(baskets: dict[str, list[str]], *, intraday: dict[str, pd.DataFra
         if b is not None:
             day[code] = b
         if intraday is not None and code not in intra:
-            m = basket_intraday(intra, day, members, tz=tz)
+            m = basket_intraday(intra, day, members, tz=tz, roll=roll)
             if m is not None:
                 intra[code] = m
     return intra, day

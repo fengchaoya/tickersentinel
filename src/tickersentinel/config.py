@@ -16,7 +16,9 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import yaml
 from dotenv import load_dotenv
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field, PrivateAttr, SecretStr, field_validator, model_validator
+from pydantic import (
+    AliasChoices, BaseModel, ConfigDict, Field, PositiveFloat, PrivateAttr, SecretStr, field_validator, model_validator,
+)
 
 PROJECT_ROOT = Path(os.getenv("TICKERSENTINEL_HOME") or Path(__file__).resolve().parents[2])
 DEFAULT_SETTINGS = PROJECT_ROOT / "config" / "settings.yaml"
@@ -37,7 +39,8 @@ _HHMM = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
 FOREIGN_EXCHANGES = {".KS": "XKRX", ".KQ": "XKRX", ".T": "XTKS", ".HK": "XHKG", ".TWO": "XTAI", ".TW": "XTAI",
                      ".SS": "XSHG", ".SZ": "XSHG"}
 EXCHANGE_NAMES = {"XKRX": "首尔", "XTKS": "东京", "XHKG": "香港", "XTAI": "台湾", "XSHG": "上海 / 深圳"}
-BASKET_PREFIX = "basket:"  # 同业篮子（板块基准）的伪代码：basket:<主题>
+BASKET_PREFIX = "basket:"  # 同业篮子（板块基准）的伪代码：basket:<主题>；basket:<主题>:-<代码> = 不含这只的篮子（留一法）
+BASKET_EXCLUDE = ":-"  # 持仓本身就是自己主题的同业时，它的板块基准不含它自己（Universe.benchmark_for）
 NIGHT_PREFIX = "night:"  # 夜间信号篮子的伪代码：night:<主题>:<交易所>
 PSEUDO_PREFIXES = (BASKET_PREFIX, NIGHT_PREFIX)  # 由成分算出来的伪代码，永远不去数据源取
 
@@ -53,7 +56,15 @@ def pseudo_label(symbol: str) -> str:
         return f"{parts[1]} 夜间篮子（{EXCHANGE_NAMES.get(parts[2], parts[2])}）"
     if symbol.startswith(BASKET_PREFIX) and len(parts) == 2:
         return f"{parts[1]} 同业篮子"
+    if symbol.startswith(BASKET_PREFIX) and len(parts) == 3 and parts[2].startswith("-"):
+        return f"{parts[1]} 同业篮子（不含 {parts[2][1:]}）"
     return symbol
+
+
+def split_basket_code(code: str) -> tuple[str, str | None]:
+    """basket:<主题>[:-<代码>] → (主题, 不含的代码)。"""
+    key, _, excluded = code[len(BASKET_PREFIX):].partition(BASKET_EXCLUDE)
+    return key, excluded or None
 
 
 def exchange_of(symbol: str) -> str | None:
@@ -97,6 +108,15 @@ class MacroIndicator(_Base):
     # 收益率没数据的时段（^TNX / ^TYX 在 Yahoo 上只有美东 08:20–15:00）用国债期货的涨跌折算成 bp 补上，只用于网页趋势图。
     # auto = 按 YIELD_PROXIES 选（10 年 → ZN=F、30 年 → ZB=F……）；写代码指定；null 不补
     night_proxy: str | None = "auto"
+    # 在哪个交易所交易（exchange_calendars 的代码，如 XKRX）：ref: close 时“昨收”按这个交易所的交易日取。
+    # 不写时按代码推断（.KS / .SZ 这类后缀、^KS11 这类常见指数，见 INDEX_EXCHANGES）；推断不出的按美股
+    exchange: str | None = None
+
+    @property
+    def exchange_code(self) -> str | None:
+        """海外交易所的代码；美股（含美国的指数、期货、汇率、币，都按美股收盘算昨收）为 None。"""
+        code = self.exchange or exchange_of(self.symbol) or INDEX_EXCHANGES.get(self.symbol.upper())
+        return None if code == "XNYS" else code
 
     @property
     def proxy_symbol(self) -> str | None:
@@ -106,6 +126,9 @@ class MacroIndicator(_Base):
             return YIELD_PROXIES.get(self.symbol.upper())
         return self.night_proxy
 
+
+# 没有交易所后缀的海外指数 → 交易所（宏观快照的“较昨收”按当地交易日取）；不在这里的可以在指标上写 exchange
+INDEX_EXCHANGES = {"^KS11": "XKRX", "^KQ11": "XKRX", "^KS200": "XKRX", "^N225": "XTKS", "^HSI": "XHKG", "^TWII": "XTAI"}
 
 # 收益率指数 → 对应期限的 CME 国债期货（Yahoo 上几乎 24 小时都有分钟线；实测 5 分钟变化相关约 −0.95）
 YIELD_PROXIES = {"^IRX": None, "^FVX": "ZF=F", "^TNX": "ZN=F", "^TYX": "ZB=F"}
@@ -121,7 +144,7 @@ class AlertRules(_Base):
     z: float | None = Field(default=None, gt=0)  # 急涨急跌的 z 值下限：涨跌 / (近期每分钟波动 × √窗口)
     # 全天累计：从昨收和今天的最高点里更高的那个算起跌了这么多（涨的方向对称），每一档推一次；创出新的高 / 低点后重新计。
     # 旧名 levels_pct（较昨收的“关口”）照样能读，按新规则解释
-    day_pct: list[float] | None = Field(default=None, validation_alias=AliasChoices("day_pct", "levels_pct"))
+    day_pct: list[PositiveFloat] | None = Field(default=None, validation_alias=AliasChoices("day_pct", "levels_pct"))
     # 只对美股：regular 只盯常规时段；extended 盘前 + 盘中 + 盘后（美东 04:00–20:00）；24x5 再加夜盘（美东 20:00–04:00，
     # 周日晚到周五凌晨，和 24 小时交易的券商一致；数据来自 sources.night）。周末（周五 20:00–周日 20:00）不盯——
     # 以后要盯就加一档 24x7（detect/clock.py 里加 weekend 段）
@@ -274,7 +297,8 @@ class Universe(_Base):
 
     model_config = ConfigDict(extra="forbid")
 
-    watchlist: list[Instrument]  # assets.yaml 里的资产（含只盯盘的）；主题的夜间信号另外自动加入（见 instruments）
+    # 可以为空（还没有持仓、或 tsen scope remove 了最后一只）：只剩宏观快照、宏观日程这些与持仓无关的功能
+    watchlist: list[Instrument] = Field(default_factory=list)  # assets.yaml 里的资产（含只盯盘的）；主题的夜间信号另外自动加入（见 instruments）
     classes: dict[str, AlertRules] = Field(default_factory=default_class_rules)  # 各类资产的默认警报标准
 
     @field_validator("classes")
@@ -314,7 +338,23 @@ class Universe(_Base):
             th.key = key
             if th.basket and len(th.basket_members) < 2:
                 raise ValueError(f"主题 {key} 的 benchmark 写了 basket，但 peers 里的美股不到 2 只，凑不成篮子")
+        seen: dict[str, int] = {}
+        for n, inst in enumerate(self.watchlist, 1):
+            # 同一代码写两项：find / rules_for 只认第一项（第二项的设置静默无效），检测却会跑两遍
+            k = inst.symbol.strip().upper()
+            if k in seen:
+                raise ValueError(f"assets.yaml 的 assets 里 {inst.symbol} 写了两遍（第 {seen[k]} 项和第 {n} 项）："
+                                 "同一代码只能写一项，把设置合并到一项里（只盯盘的那项写 holding: false）")
+            seen[k] = n
+        holdings = {i.symbol for i in self.watchlist if i.holding}
         for inst in self.watchlist:
+            # related_to 只能指向持仓：写错 / 持仓被移除后会静默落到默认主题（基准退回 SPY、按持仓检索新闻也没了）；
+            # 指向自己或别的只盯盘资产时 theme_keys_of 递归下去，互相指就无限递归（tsen run 启动即 RecursionError）
+            bad = [r for r in inst.related_to if r not in holdings]
+            if bad:
+                have = "、".join(sorted(holdings)) or "（还没有）"
+                raise ValueError(f"{inst.symbol} 的 related_to 写了 {'、'.join(bad)}，但它不是持仓（assets.yaml 里 holding 不是 false 的资产）："
+                                 f"related_to 只能写持仓的代码；现有持仓：{have}。移除持仓时要把指向它的 related_to 一起改掉")
             missing = [t for t in inst.themes if t not in self.themes]
             if missing:
                 have = "、".join(k for k in self.themes if k != DEFAULT_THEME) or "（还没有）"
@@ -330,10 +370,10 @@ class Universe(_Base):
         listed = {i.symbol for i in out}
         auto: dict[str, Instrument] = {}
         for th in self.active_themes:
-            members = self.theme_holdings(th.key)
             for code, cfg in th.overnight.items():
                 if code in listed:
                     continue
+                members = self.overnight_targets(th.key, code)
                 if code in auto:  # 几个主题都把它当夜间信号：对应的持仓合在一起，设置以第一个主题为准
                     inst = auto[code]
                     inst.related_to = list(dict.fromkeys([*inst.related_to, *members]))
@@ -344,9 +384,17 @@ class Universe(_Base):
                                         queries=cfg.queries, origin="theme")
         baskets = [Instrument(symbol=code, name=f"{th.name}夜间信号（{EXCHANGE_NAMES.get(ex, ex)}篮子）",
                               asset_class="foreign_equity", holding=False, themes=[th.key],
-                              related_to=self.theme_holdings(th.key), alert=th.overnight_alert, origin="theme")
+                              related_to=self.overnight_targets(th.key, code), alert=th.overnight_alert, origin="theme")
                    for code, (th, ex, _) in self.night_baskets.items()]
         return out + list(auto.values()) + baskets
+
+    def overnight_targets(self, key: str, code: str) -> list[str]:
+        """夜间信号 code 替主题 key 的哪些持仓盯着：“夜间信号”预示的是下一个美股时段，所以海外的夜间信号只对美股持仓
+        （持有首尔 000660.KS 时，三星、铠侠和它同一时段交易，谈不上是它的夜间信号）；主题里没有美股持仓时照旧列全部持仓。"""
+        members = self.theme_holdings(key)
+        if exchange_of(code) is None:
+            return members
+        return [m for m in members if is_us_symbol(m)] or members
 
     @property
     def night_baskets(self) -> dict[str, tuple[Theme, str, list[str]]]:
@@ -359,7 +407,8 @@ class Universe(_Base):
             by_ex: dict[str, list[str]] = {}
             for code in th.overnight:
                 listed = next((i for i in self.watchlist if i.symbol == code), None)
-                if listed is not None and not listed.monitor:
+                # 不盯盘的不算；本身就是持仓的（例如持有首尔的 000660.KS）按持仓单独盯，不再当夜间信号进篮子
+                if listed is not None and (not listed.monitor or listed.holding):
                     continue
                 if ex := exchange_of(code):
                     by_ex.setdefault(ex, []).append(code)
@@ -379,8 +428,11 @@ class Universe(_Base):
     def label(self, symbol: str) -> str:
         """推送里显示的名称：持仓显示代码，篮子显示“主题名篮子”，其他代码用主题 / display_names 里的名称。"""
         if symbol.startswith(BASKET_PREFIX):
-            th = self.themes.get(symbol[len(BASKET_PREFIX):])
-            return f"{th.name}篮子" if th else symbol
+            key, excluded = split_basket_code(symbol)
+            th = self.themes.get(key)
+            if th is None:
+                return symbol
+            return f"{th.name}篮子" + (f"（不含 {self.label(excluded)}）" if excluded else "")
         inst = self.find(symbol)
         if inst is not None and inst.holding:
             return symbol
@@ -475,14 +527,23 @@ class Universe(_Base):
         if inst is not None and inst.asset_class != "us_equity":
             return None
         th = self.theme_of(symbol)
-        return th.basket_code if th.basket else th.benchmark
+        if not th.basket:
+            return th.benchmark
+        # 持仓本身也是这个主题的同业（例如持有 LITE 后又加持 COHR）：它的板块基准不含它自己，
+        # 否则 β 偏高、个股特异被稀释 1/N（2026-11-21 审查 config-3）。夜间篮子的成分相对含自己的篮子，是另一回事（见上）
+        if symbol in th.basket_members:
+            return f"{th.basket_code}{BASKET_EXCLUDE}{symbol}"
+        return th.basket_code
 
     def basket_members(self, code: str) -> list[str]:
         if code.startswith(NIGHT_PREFIX):
             hit = self.night_baskets.get(code)
             return list(hit[2]) if hit else []
-        th = self.themes.get(code[len(BASKET_PREFIX):]) if code.startswith(BASKET_PREFIX) else None
-        return th.basket_members if th is not None else []
+        if not code.startswith(BASKET_PREFIX):
+            return []
+        key, excluded = split_basket_code(code)
+        th = self.themes.get(key)
+        return [m for m in th.basket_members if m != excluded] if th is not None else []
 
     def peers_for(self, symbol: str) -> list[str]:
         """同期对比的代码：同主题的其他持仓 + 主题的同业（不含它自己）。夜间篮子对比它的成分，成分对比篮子里的其他成分。"""
@@ -572,9 +633,35 @@ class Universe(_Base):
 
     @property
     def underlying_map(self) -> dict[str, str]:
-        """海外主上市代码 → 持仓（000660.KS → SKHY）：同一家公司的事件合并到持仓名下。
+        """同一家公司的另一个上市代码 → 持仓：这家公司的事件、公告、新闻都归到持仓名下。两种写法：
+        - 持仓是 ADR、主上市只盯盘：主上市代码 → ADR（000660.KS → SKHY）；
+        - 持仓是主上市股票、ADR 只盯盘（ADR 那一项 holding: false、underlying 写这只持仓）：ADR → 主上市（SKHY → 000660.KS）。
         只看 underlying（同一家公司）；夜间信号（related_to）不算，不然中国光模块股的财报会被记到美股持仓头上。"""
-        return {inst.underlying: inst.symbol for inst in self.holdings if inst.underlying}
+        held = set(self.symbols)
+        out = {inst.underlying: inst.symbol for inst in self.holdings if inst.underlying and inst.underlying not in held}
+        for inst in self.watchlist:
+            if not inst.holding and inst.underlying in held and inst.symbol not in held:
+                out.setdefault(inst.symbol, inst.underlying)
+        return out
+
+    def adr_of(self, symbol: str) -> Instrument | None:
+        """持仓是主上市股票时，它的只盯盘 ADR（underlying 写的是这只持仓）；没有为 None。"""
+        return next((i for i in self.watchlist if not i.holding and i.underlying == symbol and i.adr_ratio), None)
+
+    def aliases_of(self, symbol: str) -> list[str]:
+        """归到这只持仓名下的其他上市代码（underlying_map 里指向它的）。"""
+        return [k for k, v in self.underlying_map.items() if v == symbol]
+
+    @property
+    def holding_listings(self) -> list[str]:
+        """持仓公司的全部上市代码：有财报的持仓，加上归到持仓名下的其他上市代码（underlying_map 的键：持仓是 ADR 时的
+        首尔主上市、持仓是首尔股票时的 ADR）。两种写法下都含首尔主上市：DART 内部人交易计划只看这些。"""
+        return list(dict.fromkeys([*self.equity_symbols, *self.underlying_map]))
+
+    @property
+    def filing_symbols(self) -> list[str]:
+        """看 SEC 公告 / 内部人减持的代码：有财报的持仓，加上持仓是主上市股票时它在美国上市的 ADR（SKHY 的 6-K、Form 144）。"""
+        return list(dict.fromkeys([*self.equity_symbols, *(k for k in self.underlying_map if is_us_symbol(k))]))
 
     @property
     def intraday_symbols(self) -> list[str]:
@@ -637,11 +724,11 @@ class Briefs(_Base):
 
 class IdioRule(_Base):
     enabled: bool = False
-    z_threshold: float = 4.5
-    min_move_pct: float = 2.0
+    z_threshold: float = Field(default=4.5, gt=0)
+    min_move_pct: float = Field(default=2.0, gt=0)
     # 自己的涨跌也要至少这么大才推（None = 不要求）。夜间篮子的成分要求：只有两三只成分时，一只大涨、另一只没动，
     # 没动的那只相对篮子也会“走弱”同样的幅度——它自己没动，不该推
-    min_raw_move_pct: float | None = None
+    min_raw_move_pct: float | None = Field(default=None, ge=0)
 
 
 class PriceRules(_Base):
@@ -649,17 +736,19 @@ class PriceRules(_Base):
 
     # 规则 A 急涨急跌：最近 w 分钟内的最高（最低）点到现价的跌（涨）幅 ≥ min_move_pct[w]，且 z ≥ z_threshold
     windows_minutes: list[int] = Field(default_factory=lambda: [5, 15, 30, 60])
-    z_threshold: float = 4.0
-    min_move_pct: dict[int, float] = Field(default_factory=lambda: {5: 1.5, 15: 2.5, 30: 3.0, 60: 3.0})
+    z_threshold: float = Field(default=4.0, gt=0)  # 写成 0 或负数（符号写反）时 z 过滤形同虚设
+    min_move_pct: dict[int, PositiveFloat] = Field(default_factory=lambda: {5: 1.5, 15: 2.5, 30: 3.0, 60: 3.0})
     # 规则 B 全天累计：从“昨收与日内最高点里更高的那个”算起的跌幅（涨幅对称）越过这些档位时推送，每档一次
-    day_pct: list[float] = Field(default_factory=lambda: [5, 8, 12], validation_alias=AliasChoices("day_pct", "day_levels_pct"))
+    # 档位都要为正：写 0（想写 0.5 漏了）时每段第一次检测就“越过”，每段每个方向各推一条“全天 0%”
+    day_pct: list[PositiveFloat] = Field(default_factory=lambda: [5, 8, 12],
+                                         validation_alias=AliasChoices("day_pct", "day_levels_pct"))
     idiosyncratic: IdioRule = Field(default_factory=IdioRule)
     # 只跑这些规则（None = 全部：急涨急跌、全天累计，个股特异看 idiosyncratic.enabled）。夜间篮子的成分只跑 idio：
     # 整体的涨跌由篮子触发，成分只在相对篮子单独大动时推送。旧名 level 等同 day
     rules: list[Literal["rapid", "day", "idio"]] | None = None
-    cooldown_minutes: int = 15
+    cooldown_minutes: int = Field(default=15, ge=0)
     escalation_factor: float = 2.0  # 冷却期内幅度扩大到上次的这么多倍才再推（“扩大”）；1.5 时一波大行情会连推三四条
-    open_warmup_minutes: int = 10
+    open_warmup_minutes: int = Field(default=10, ge=0)
     sigma_lookback_sessions: int = 5
     beta_lookback_days: int = 60
     min_sigma_obs: int = 150
@@ -709,6 +798,8 @@ class EventSourcesCfg(_Base):
     jpx: bool = True  # 东京交易所官方“決算発表予定日”（铠侠等 .T 代码，已确认）
     sec_6k: bool = True  # SKHY 等外国发行人用 6-K 公布的业绩发布 / 电话会时间（已确认）
     sec_144: bool = True  # 持仓（watchlist）的内部人拟减持通知 Form 144；相关公司不看
+    dart_ir: bool = True  # 首尔代码（.KS / .KQ）在 DART 申报的业绩说明会时间（已确认）；要 OPENDART_API_KEY
+    dart_insider: bool = True  # 首尔持仓的内部人交易计划（D005）里的卖出；相关公司不看；要 OPENDART_API_KEY
 
 
 class EventDigestCfg(_Base):
@@ -797,6 +888,10 @@ class PriceSourceCfg(_Base):
     fallback: Literal["none", "yfinance", "alpaca"] = "alpaca"  # 主源失败或缺代码时补（需要对应的 key；没有就不启用）
     official_closes: bool = True  # 日线收盘价优先用 Alpaca SIP 的官方收盘（需要 Alpaca key）
     alpaca_feed: Literal["iex", "sip"] = "iex"  # Alpaca 实时分钟线用的数据源（免费账户只能 iex；sip 只给 15 分钟以前）
+    # 首尔股票（.KS / .KQ）的分钟线和报价：yfinance（默认；延迟约 20 分钟、14:59 以后没有、没有 NXT 盘前盘后）或
+    # naver（Naver 证券的非官方接口：实时、KRX 正规时段完整含收盘竞价、NXT 08:00–20:00；取不到时整段退回 yfinance）。
+    # 日线 / 官方收盘一律 yfinance。见 sources/prices_naver_kr.py
+    korea: Literal["yfinance", "naver"] = "yfinance"
 
 
 class NightPricesCfg(_Base):
@@ -839,9 +934,15 @@ class SecEdgarCfg(_Base):
     forms: list[str] = Field(default_factory=lambda: ["8-K", "6-K", "4", "10-Q", "10-K"])
 
 
+class DartCfg(_Base):
+    """韩国 DART 公告（sources/filings_dart.py）：只对首尔代码（.KS / .KQ）起作用；没有 OPENDART_API_KEY 时跳过。"""
+
+    enabled: bool = True
+
+
 class FilingsCfg(_Base):
     sec_edgar: SecEdgarCfg = Field(default_factory=SecEdgarCfg)
-    dart: Toggle = Field(default_factory=Toggle)
+    dart: DartCfg = Field(default_factory=DartCfg)
 
 
 class Sources(_Base):
@@ -1022,6 +1123,7 @@ class Secrets(BaseModel):
     feishu_app_id: SecretStr | None = None
     feishu_app_secret: SecretStr | None = None
     feishu_chat_id: SecretStr | None = None
+    feishu_owner_open_id: SecretStr | None = None  # FEISHU_CHAT_ID 是群时，只接受这个人的提问（也是日历 / 表格共享给谁）
     opendart_api_key: SecretStr | None = None
     openai_api_key: SecretStr | None = None
     sec_edgar_user_agent: SecretStr | None = None  # 不是密钥，但含个人邮箱，同样只放 .env
@@ -1061,6 +1163,16 @@ def _default_macro_indicators() -> list[MacroIndicator]:
             for k, n, s, g, kd, r, o, on in rows]
 
 
+class FedOddsCfg(_Base):
+    """市场隐含的议息概率（FedWatch 式，sources/fed_odds.py）：30 天联邦基金期货（Yahoo ZQ 各月合约）按 CME 的方法算，
+    当前目标区间与 EFFR 取自纽约联储；Kalshi 的议息市场作对照。都不要 key。"""
+    enabled: bool = True
+    meetings: int = Field(default=4, ge=1, le=8)  # 算接下来几次会议（/macro、网页表格；推送只写下一次）
+    in_alert: bool = True  # 异动推送的宏观快照里加一行（下一次会议，概率最大的两档）
+    kalshi: bool = True  # 同时取 Kalshi 的报价（公开行情接口，每 kalshi_cache_seconds 一次请求）
+    kalshi_cache_seconds: int = Field(default=300, ge=30)
+
+
 class MacroCfg(_Base):
     enabled: bool = True
     attach_to_alerts: bool = True  # 异动推送里附带一段宏观快照（in_alert 为 true 的变量）
@@ -1068,6 +1180,7 @@ class MacroCfg(_Base):
     cache_seconds: int = Field(default=60, ge=0)
     treasury_curve: bool = True  # 美国财政部官方收益率曲线（前一交易日收盘）：补 2 年期与 2s10s 利差
     indicators: list[MacroIndicator] = Field(default_factory=_default_macro_indicators)
+    fed_odds: FedOddsCfg = Field(default_factory=FedOddsCfg)
 
 
 class Settings(_Base):
@@ -1088,6 +1201,24 @@ class Settings(_Base):
     web: WebCfg = Field(default_factory=WebCfg)
     secrets: Secrets = Field(default_factory=Secrets.from_env, exclude=True)
     _paths: tuple[Path, Path, Path] | None = PrivateAttr(default=None)  # 从哪几个文件读的（tsen scope 写回同一处）
+    # 运行时的覆盖（不在配置文件里）：点分路径 → 值，例如 worktree 沙盒把 notify.provider 换成 console（worktree.protect）
+    _overrides: dict[str, Any] = PrivateAttr(default_factory=dict)
+
+    def override(self, path: str, value: Any) -> None:
+        """运行时改一项设置并记下来。热更新从磁盘重读配置后用 apply_overrides 套上同样的覆盖再比较，
+        否则磁盘上的原值（feishu）和内存里的覆盖（console）每次都对不上，误报“settings.yaml 有改动、要重启”。"""
+        *parents, last = path.split(".")
+        obj: Any = self
+        for name in parents:
+            obj = getattr(obj, name)
+        setattr(obj, last, value)
+        self._overrides[path] = value
+
+    def apply_overrides(self, source: "Settings") -> "Settings":
+        """把 source 的运行时覆盖套到这一份上（返回自己）。"""
+        for path, value in source._overrides.items():
+            self.override(path, value)
+        return self
 
     @property
     def paths(self) -> tuple[Path, Path, Path]:
@@ -1196,7 +1327,7 @@ def merge_assets(data: dict, assets: dict, path: Path | str = ASSETS_FILE) -> No
     if extra:
         raise ValueError(f"{path} 只认 defaults 和 assets 两段，多了：{', '.join(sorted(extra))}")
     universe = data.setdefault("universe", {})
-    if assets.get("assets"):
+    if assets.get("assets"):  # 空列表 / 全注释掉（None）= 没有资产，Universe.watchlist 默认就是空的
         if universe.get("watchlist"):
             raise ValueError(f"资产清单写了两处（settings.yaml 的 universe.watchlist 和 {path}）：请只保留 {path}")
         universe["watchlist"] = assets["assets"]

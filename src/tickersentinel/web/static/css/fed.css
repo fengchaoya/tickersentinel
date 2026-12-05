@@ -1,0 +1,28 @@
+/* 宏观页的“议息预期”卡片（web/pages/fed.py、static/js/fed.js）。颜色用 app.css 的分类色：
+   不变蓝、加 25bp 橙、加 ≥50bp 紫、降 25bp 绿、降 ≥50bp 黄——不用涨跌色（加息不等于“涨”），浅色 / 深色跟着 app.css 变。 */
+:root {
+  --fd-hold: var(--series-1);
+  --fd-h1: var(--series-2);
+  --fd-h2: var(--series-7);
+  --fd-c1: var(--series-3);
+  --fd-c2: var(--series-4);
+}
+.mc-fed .card-h { flex-wrap: wrap; }
+.mc-fed-solo { margin-top: 16px; }
+.fd-head { display: flex; flex-wrap: wrap; gap: 4px 14px; align-items: baseline; margin-bottom: 8px; }
+.fd-table td { vertical-align: middle; }
+.fd-cell { min-width: 180px; }
+.fd-bar { display: flex; height: 10px; border-radius: 3px; overflow: hidden; background: var(--panel-2); }
+.fd-seg { display: block; height: 100%; min-width: 1px; }
+.fd-seg + .fd-seg { border-left: 1px solid var(--panel); }
+.fd-txt { font-size: 12px; color: var(--text-2); margin-top: 3px; font-variant-numeric: tabular-nums; }
+.b-hold { background: var(--fd-hold); }
+.b-h1 { background: var(--fd-h1); }
+.b-h2 { background: var(--fd-h2); }
+.b-c1 { background: var(--fd-c1); }
+.b-c2 { background: var(--fd-c2); }
+.fd-legend { display: flex; flex-wrap: wrap; gap: 4px 14px; color: var(--muted); margin: 8px 2px 4px; }
+.fd-key { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 4px; vertical-align: -1px; }
+.fd-chart-h { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; margin: 14px 0 6px; }
+.fd-chart { position: relative; height: 200px; }
+.fd-chart .chart-msg { color: var(--muted); font-size: 13px; padding: 40px 12px; text-align: center; }

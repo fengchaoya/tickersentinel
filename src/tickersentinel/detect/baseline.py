@@ -1,8 +1,8 @@
-"""开盘前估计的基线参数 —— 借用事件研究的思路：用“估计窗口”（此前若干交易日）估参数，
-在“事件窗口”（当日盘中）里判断收益是否异常。
+"""每段开始时估计的基线参数 —— 借用事件研究的思路：用“估计窗口”（此前若干个同类段 / 交易日）估参数，
+在“事件窗口”（当前这一段）里判断收益是否异常。
 
 - β：前 60 个交易日日收益对板块基准回归（每只股票用自己主题的基准：ETF，或同业等权篮子，见 detect/basket.py）；
-- σ：前 5 个交易日、会话内不重叠的 5 分钟对数收益，用 MAD 稳健估计后折算到每分钟
+- σ：前 5 个同类段（盘中就是前 5 个交易日的盘中）、会话内不重叠的 5 分钟对数收益，用 MAD 稳健估计后折算到每分钟
   （用 5 分钟而不是 1 分钟，是为了减弱买卖价跳动和稀疏成交带来的噪声；IEX 数据尤其需要）；
 - 成交量画像：开盘后第 k 分钟的历史成交量中位数，用于“同时段相对成交量”。
 """
@@ -51,6 +51,18 @@ class SessionContext:
     # 同一个 key（同一个参照价）里更早几段的最高 / 最低点：夜盘带上盘后的，盘前带上盘后和夜盘的，盘中再加上盘前的，
     # “全天累计”的起点才能跨段连起来（否则前一段推过的档位，下一段开头会再推一次）。代码 → Extremes
     carry: dict[str, "Extremes"] = field(default_factory=dict)
+    # 参照价还是临时的代码（首尔盘后：收盘竞价的 K 线还没出来，先用 Yahoo 日线当天那一行），检测时再换成官方收盘
+    provisional: set[str] = field(default_factory=set)
+    # 实盘检测到目前为止看到的最后一根 K 线（jobs/monitor 的段尾补检据此判断有没有新的）
+    last_bar: datetime | None = None
+    # 估计时出了什么问题（日线 / 夜盘 / 某些代码的分钟线取不到、参照价退回分钟价……）：非空时 jobs/monitor 过几分钟重估
+    # （限次数），并写进心跳。空表示正常
+    degraded: list[str] = field(default_factory=list)
+    estimated_at: datetime | None = None  # 这份上下文是什么时候估的（降级时按它算下一次重估）
+    retries: int = 0  # 这一段已经重估了几次
+    # 篮子成分在这一段里已经出现过的（之后某一次取数又没有它 = 这一次没取到，不是还没成交）、这一次缺成分没算的篮子
+    basket_seen: set[str] = field(default_factory=set)
+    basket_skipped: set[str] = field(default_factory=set)
 
     def benchmark_for(self, symbol: str) -> str | None:
         return self.benchmarks[symbol] if symbol in self.benchmarks else self.benchmark
@@ -61,41 +73,67 @@ class SessionContext:
 
 def session_frame(df: pd.DataFrame | None, session: Session) -> pd.DataFrame:
     """把分钟 K 线对齐到完整的交易时段网格：close 前向填充到最后一根真实 K 线为止，之后为 NaN；
-    volume 缺失记 0。attrs["n_obs"] = 已有数据的分钟数。"""
+    volume 缺失记 0；real 标出哪些分钟有真实 K 线（前向填充出来的是 False）。attrs["n_obs"] = 已有数据的分钟数。
+    close ≤ 0 或不是有限数的 K 线当作没有（Yahoo 偶尔给 0 价：落在最新一根时 log 会抛异常，夹在中间会成为“日内低点”）。
+
+    real 的用处（2026-11-21，审查 rules-1 / rules-6）：前向填充以后，“这一分钟有没有成交”的信息就没了——
+    despike 的中位数会把错价和它补出来的副本算成两根，σ 的 5 分钟收益里混进大量补出来的 0。"""
     grid = session_grid(session)
-    out = pd.DataFrame({"close": np.nan, "volume": np.nan}, index=grid)
+    out = pd.DataFrame({"close": np.nan, "volume": np.nan, "real": False}, index=grid)
     out.attrs["n_obs"] = 0
     if df is None or df.empty:
         return out
     sub = df[(df.index >= session.open) & (df.index < session.close)]
+    if not sub.empty:
+        c = sub["close"].astype(float)
+        sub = sub[np.isfinite(c) & (c > 0)]
     if sub.empty:
         return out
     idx = sub.index.floor("min")
     sub = sub.set_axis(idx)
     sub = sub[~sub.index.duplicated(keep="last")]
     n = int(grid.get_indexer([sub.index[-1]])[0]) + 1
-    close = sub["close"].astype(float).reindex(grid).ffill()
+    raw = sub["close"].astype(float).reindex(grid)
+    real = raw.notna()
+    close = raw.ffill()
     vol = sub["volume"].astype(float).reindex(grid).fillna(0.0) if "volume" in sub else pd.Series(0.0, index=grid)
     close.iloc[n:] = np.nan
     vol.iloc[n:] = np.nan
-    out = pd.DataFrame({"close": close, "volume": vol}, index=grid)
+    out = pd.DataFrame({"close": close, "volume": vol, "real": real}, index=grid)
     out.attrs["n_obs"] = n
     if session.break_offsets is not None:
         out.attrs["break"] = session.break_offsets
     return out
 
 
+def real_mask(v: pd.DataFrame) -> np.ndarray:
+    """哪些行是真实 K 线（session_frame 的 real 列）；没有这一列时（调用方自己拼的表）把有价格的都当真实的。"""
+    if "real" in v.columns:
+        return v["real"].to_numpy(dtype=bool)
+    return v["close"].notna().to_numpy()
+
+
 THIN_SEGMENTS = ("pre", "post", "night")  # 成交稀疏、零星错价多的时段（夜盘是合约，偶尔有强平造成的插针）
 
 
 def despike(v: pd.DataFrame, n: int = 3) -> pd.DataFrame:
-    """盘前盘后用最近 n 根 K 线收盘价的中位数代替最新价：一笔错价（实测：收盘集合竞价的成交 17:21 才补报，
-    分钟线上凭空出现 -2% 再弹回）过不了中位数，真实的移动只晚 1–2 分钟。盘前盘后 yfinance 的成交量都是 0，
-    没法按成交量过滤。"""
+    """盘前盘后用最近 n 根真实 K 线收盘价的中位数代替最新价：一笔错价（实测：收盘集合竞价的成交 17:21 才补报，
+    分钟线上凭空出现 -2% 再弹回）过不了中位数，真实的移动只晚 1–2 笔成交。盘前盘后 yfinance 的成交量都是 0，
+    没法按成交量过滤。
+    只在真实 K 线上取中位数、再前向填充回网格：在补齐的网格上取的话，错价后面隔一分钟没成交，
+    [错价, 错价（补的）, 正常] 的中位数就是错价（2026-11-21 审查 rules-1）。"""
     if v.empty:
         return v
     out = v.copy()
-    out["close"] = v["close"].rolling(n, min_periods=1).median()
+    real = v["close"][real_mask(v)]
+    if real.empty:
+        return out
+    # 段开头真实成交还不到 n 笔时，用第一笔补足 n 个样本：只有两笔时中位数是两笔的平均，第 2 笔是错价就会漏过一半
+    # （审查 D-1：盘后 16:00 一笔 100、16:08 一笔错价 96，原来推出 -2 / +2 一对假警报）。第一笔照旧直接信（和以前一样）
+    pad = pd.concat([pd.Series(real.iloc[0], index=real.index[:1].repeat(n - 1)), real])
+    med = pad.rolling(n, min_periods=1).median().iloc[n - 1:]
+    med.index = real.index
+    out["close"] = med.reindex(v.index).ffill()
     return out
 
 
@@ -119,11 +157,60 @@ class Extremes:
         return Extremes(hi[0], hi[1], lo[0], lo[1], hi[2], lo[2])
 
 
-def carry_extremes(intraday: dict[str, pd.DataFrame], symbols: list[str], segments: list[Session]) -> dict[str, Extremes]:
-    """几段（时间升序）合起来的最高 / 最低点：夜盘、盘前、盘中要带上同一个参照价的更早几段。"""
+MAX_CARRY_LOG = 0.5  # 带过来的高低点离参照价超过 e^0.5 ≈ 1.65 倍（涨 65% / 跌 39%）：当成拆股或坏数据，不带
+
+
+def split_ratio(daily: pd.DataFrame | None, day: date) -> float | None:
+    """day 是不是这只股票的除权日：yfinance 日线的 splits 列（actions=True）那一天的比例（3.0 = 一拆三）；不是或不知道：None。"""
+    if daily is None or daily.empty:
+        return None
+    v = None
+    if "splits" in daily.columns:
+        try:
+            v = daily["splits"].get(pd.Timestamp(day))
+        except (KeyError, TypeError):
+            v = None
+    if not v or v == 1.0:  # 除权日那一行收盘为空、被丢掉了：拆股记在 attrs 里（prices_yfinance.split_by_symbol）
+        v = dict(daily.attrs.get("splits") or {}).get(day, v)
+    if v is None:
+        return None
+    if v is None or not np.isfinite(v) or v <= 0 or v == 1.0:
+        return None
+    return float(v)
+
+
+def _fit_scale(e: Extremes, ref: float, ratio: float | None) -> Extremes | None:
+    """一段的高低点和这一段的参照价对不上口径时：是拆股（ratio）就逐个换算（÷ ratio 以后更接近参照价的才换）；
+    换算以后（或不知道拆股）还离参照价超过 MAX_CARRY_LOG：返回 None，不带这一段。"""
+    def fit(v: float) -> float:
+        if ratio and abs(math.log(v / ratio / ref)) < abs(math.log(v / ref)):
+            return v / ratio
+        return v
+
+    hi, lo = fit(e.hi), fit(e.lo)
+    if hi < lo:
+        hi, lo = lo, hi
+    if abs(math.log(hi / ref)) > MAX_CARRY_LOG or abs(math.log(lo / ref)) > MAX_CARRY_LOG:
+        return None
+    return Extremes(hi, e.hi_ts, lo, e.lo_ts, e.hi_kind, e.lo_kind)
+
+
+def carry_extremes(intraday: dict[str, pd.DataFrame], symbols: list[str], segments: list[Session], *,
+                   refs: dict[str, float] | None = None, splits: dict[str, float] | None = None) -> dict[str, Extremes]:
+    """几段（时间升序）合起来的最高 / 最低点：夜盘、盘前、盘中要带上同一个参照价的更早几段。
+    refs（这一段的参照价）给了时，每段先对一下口径（_fit_scale）：除权日（splits）前一晚的夜盘、前一天的盘后还是旧价格，
+    参照价已经是换算过的新价格（Yahoo 日线、Alpaca adjustment=split），直接带过来会把一拆三算成“全天跌 67%”（2026-11-07 审查发现）。"""
     out: dict[str, Extremes] = {}
     for seg in segments:
         for sym, e in day_extremes(intraday, symbols, seg).items():
+            ref = (refs or {}).get(sym)
+            if ref and ref > 0 and e.hi > 0 and e.lo > 0:
+                fitted = _fit_scale(e, ref, (splits or {}).get(sym))
+                if fitted is None:
+                    log.warning("%s：%s 段的高低点 %.4g / %.4g 和参照价 %.4g 差得太多（拆股或坏数据），不带进这一段",
+                                sym, getattr(seg, "kind", ""), e.hi, e.lo, ref)
+                    continue
+                e = fitted
             out[sym] = out[sym].then(e) if sym in out else e
     return out
 
@@ -164,19 +251,27 @@ def robust_std(x: np.ndarray) -> float | None:
 
 def five_min_returns(frame: pd.DataFrame) -> pd.Series:
     """会话内、不重叠的 5 分钟对数收益（不跨隔夜，也不跨午休：午休前后的价差不是 5 分钟的波动，
-    午休里前向填充的 0 收益也会把 σ 压低）。"""
+    午休里前向填充的 0 收益也会把 σ 压低）。
+    这 5 分钟里一根真实 K 线都没有的不算：前向填充出来的 0 收益在稀疏时段（盘前盘后）能占三到五成，
+    MAD 会因此低估好几倍、过半时又突然跳回标准差（2026-11-21 审查 rules-6）。"""
     n = frame.attrs.get("n_obs", 0)
     parts = [(0, n)]
     if "break" in frame.attrs:
         b0, b1 = frame.attrs["break"]
         parts = [(0, min(n, b0)), (b1, n)]
+    real = real_mask(frame)
+    close = frame["close"].to_numpy(dtype=float)
     out = []
     for lo, hi in parts:
         if hi - lo < 2:
             continue
-        c = frame["close"].iloc[lo:hi].iloc[::5].dropna()
-        c = c[c > 0]
-        out.append(np.log(c).diff().dropna())
+        pos = np.arange(lo, hi, 5)
+        if len(pos) < 2:
+            continue
+        a, b = close[pos[:-1]], close[pos[1:]]
+        traded = np.array([real[i + 1:j + 1].any() for i, j in zip(pos[:-1], pos[1:])])
+        ok = traded & np.isfinite(a) & np.isfinite(b) & (a > 0) & (b > 0)
+        out.append(pd.Series(np.log(b[ok] / a[ok]), index=frame.index[pos[1:]][ok]))
     return pd.concat(out) if out else pd.Series(dtype=float)
 
 

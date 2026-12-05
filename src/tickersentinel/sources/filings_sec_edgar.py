@@ -32,6 +32,7 @@ import asyncio
 import logging
 import re
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 
@@ -58,6 +59,8 @@ JSON_TIME_SLACK = timedelta(hours=12)  # 粗筛余量：JSON 时间相对真实�
 FILING_DATE_SLACK_BEFORE = timedelta(days=5)
 FILING_DATE_SLACK_AFTER = timedelta(days=10)
 MAX_FILINGS_PER_SYMBOL = 40  # 单次检索、单个标的最多核对多少份公告的受理时间
+CIK_MAP_TTL = 24 * 3600.0  # 秒。代码 → CIK 表多久重新下载一次（常驻运行中新上市、改代码的公司）
+CIK_MISS_RETRY = 3600.0  # 秒。有代码查不到 CIK 时，至少隔这么久才为它提前重新下载（约 1 MB）
 
 _ACCEPTANCE_RE = re.compile(r"<ACCEPTANCE-DATETIME>\s*(\d{14})")
 
@@ -239,6 +242,9 @@ class SecEdgarFilings(NewsSource):
         self._throttle = asyncio.Lock()
         self._last_request = 0.0
         self._cik: dict[str, int] | None = None
+        self._cik_at = 0.0  # 上一次尝试下载代码表的时刻（time.monotonic）
+        self._cik_lock = asyncio.Lock()  # 新闻、6-K、144 三路并发时只下载一次
+        self._clock = time.monotonic
         self._accepted: dict[str, datetime] = {}  # accession → 权威受理时间（UTC）
         self._json_shifts: dict[int, int] = {}  # cik → 最近一次对照出的 JSON 偏移次数
 
@@ -264,11 +270,32 @@ class SecEdgarFilings(NewsSource):
             raise SourceError(f"[sec_edgar] JSON 结构不符合预期：{str(data)[:200]!r}")
         return data
 
-    async def _cik_map(self) -> dict[str, int]:
-        if self._cik is None:
-            data = await self._get_json(TICKERS_URL)
-            self._cik = {row["ticker"].upper(): int(row["cik_str"]) for row in data.values()}
-        return self._cik
+    async def _cik_map(self, wanted: Iterable[str] = ()) -> dict[str, int]:
+        """代码 → CIK。表每 CIK_MAP_TTL 重新下载一次；wanted 里有美股代码查不到时（热更新加进来的新上市 / 改代码的公司）
+        最多每 CIK_MISS_RETRY 提前重下一次。重新下载失败时沿用旧表；从来没成功过才抛 SourceError。"""
+        async with self._cik_lock:
+            now = self._clock()
+            if self._cik is not None:
+                age = now - self._cik_at
+                missing = [s for s in wanted if is_us_symbol(s) and s.upper() not in self._cik]
+                if age < CIK_MAP_TTL and not (missing and age >= CIK_MISS_RETRY):
+                    return self._cik
+            self._cik_at = now
+            try:
+                data = await self._get_json(TICKERS_URL)
+                fresh = {str(row["ticker"]).upper(): int(row["cik_str"]) for row in data.values()}
+            except (SourceError, KeyError, TypeError, ValueError, AttributeError) as exc:
+                if self._cik is None:
+                    if isinstance(exc, SourceError):
+                        raise
+                    raise SourceError(f"[sec_edgar] 代码表格式不对：{type(exc).__name__}: {exc}") from exc
+                log.warning("SEC EDGAR 代码表重新下载失败，沿用旧表：%s", exc)
+                return self._cik
+            if not fresh and self._cik:
+                log.warning("SEC EDGAR 代码表是空的，沿用旧表")
+                return self._cik
+            self._cik = fresh
+            return self._cik
 
     async def _accepted_at(self, cik: int, filing: Filing) -> datetime | None:
         """联网读取权威受理时间。这份公告没有该页面/字段时返回 None；其他失败（限流、网络）抛 SourceError。"""
@@ -288,7 +315,7 @@ class SecEdgarFilings(NewsSource):
         return ts
 
     async def fetch(self, q: NewsQuery) -> list[NewsItem]:
-        cik_map = await self._cik_map()
+        cik_map = await self._cik_map(q.symbols)
         items: list[NewsItem] = []
         headers_ok = True  # www.sec.gov 的 index-headers 一旦失败（非 404），本次检索不再逐份去读
         for sym in q.symbols:

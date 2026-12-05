@@ -1,0 +1,203 @@
+{
+"isSuccess": true,
+"detailCode": "",
+"message": "",
+"result": {
+"priceInfos": [
+{
+"localDateTime": "20261106090200",
+"currentPrice": 1110000,
+"openPrice": 1089000,
+"highPrice": 1116000,
+"lowPrice": 1089000,
+"accumulatedTradingVolume": 304861
+},
+{
+"localDateTime": "20261106090300",
+"currentPrice": 1116000,
+"openPrice": 1109000,
+"highPrice": 1117000,
+"lowPrice": 1104000,
+"accumulatedTradingVolume": 42397
+},
+{
+"localDateTime": "20261106093300",
+"currentPrice": 1146000,
+"openPrice": 1141000,
+"highPrice": 1150000,
+"lowPrice": 1138000,
+"accumulatedTradingVolume": 125256
+},
+{
+"localDateTime": "20261106093400",
+"currentPrice": 1166000,
+"openPrice": 1147000,
+"highPrice": 1167000,
+"lowPrice": 1141000,
+"accumulatedTradingVolume": 94087
+},
+{
+"localDateTime": "20261106093500",
+"currentPrice": 1174000,
+"openPrice": 1165000,
+"highPrice": 1177000,
+"lowPrice": 1159000,
+"accumulatedTradingVolume": 55834
+},
+{
+"localDateTime": "20261106093600",
+"currentPrice": 1165000,
+"openPrice": 1174000,
+"highPrice": 1175000,
+"lowPrice": 1159000,
+"accumulatedTradingVolume": 36869
+},
+{
+"localDateTime": "20261106093700",
+"currentPrice": 1170000,
+"openPrice": 1165000,
+"highPrice": 1172000,
+"lowPrice": 1164500,
+"accumulatedTradingVolume": 26355
+},
+{
+"localDateTime": "20261106093800",
+"currentPrice": 1168000,
+"openPrice": 1170000,
+"highPrice": 1171000,
+"lowPrice": 1158000,
+"accumulatedTradingVolume": 31138
+},
+{
+"localDateTime": "20261106093900",
+"currentPrice": 1164000,
+"openPrice": 1168000,
+"highPrice": 1181000,
+"lowPrice": 1160000,
+"accumulatedTradingVolume": 52747
+},
+{
+"localDateTime": "20261106094000",
+"currentPrice": 1158000,
+"openPrice": 1164000,
+"highPrice": 1166000,
+"lowPrice": 1157000,
+"accumulatedTradingVolume": 39803
+},
+{
+"localDateTime": "20261106151500",
+"currentPrice": 1134000,
+"openPrice": 1127000,
+"highPrice": 1135000,
+"lowPrice": 1126000,
+"accumulatedTradingVolume": 41974
+},
+{
+"localDateTime": "20261106151600",
+"currentPrice": 1131000,
+"openPrice": 1134000,
+"highPrice": 1137000,
+"lowPrice": 1130000,
+"accumulatedTradingVolume": 29245
+},
+{
+"localDateTime": "20261106151700",
+"currentPrice": 1129000,
+"openPrice": 1131000,
+"highPrice": 1132000,
+"lowPrice": 1127000,
+"accumulatedTradingVolume": 35149
+},
+{
+"localDateTime": "20261106151800",
+"currentPrice": 1130000,
+"openPrice": 1128000,
+"highPrice": 1132000,
+"lowPrice": 1128000,
+"accumulatedTradingVolume": 35241
+},
+{
+"localDateTime": "20261106151900",
+"currentPrice": 1128000,
+"openPrice": 1130000,
+"highPrice": 1131000,
+"lowPrice": 1123000,
+"accumulatedTradingVolume": 41890
+},
+{
+"localDateTime": "20261106153000",
+"currentPrice": 1132000,
+"openPrice": 1132000,
+"highPrice": 1132000,
+"lowPrice": 1132000,
+"accumulatedTradingVolume": 598005
+},
+{
+"localDateTime": "20261106154000",
+"currentPrice": 1132000,
+"openPrice": 1132000,
+"highPrice": 1132000,
+"lowPrice": 1132000,
+"accumulatedTradingVolume": 57
+},
+{
+"localDateTime": "20261106154100",
+"currentPrice": 1132000,
+"openPrice": 1132000,
+"highPrice": 1132000,
+"lowPrice": 1132000,
+"accumulatedTradingVolume": 3
+},
+{
+"localDateTime": "20261106154200",
+"currentPrice": 1132000,
+"openPrice": 1132000,
+"highPrice": 1132000,
+"lowPrice": 1132000,
+"accumulatedTradingVolume": 1
+},
+{
+"localDateTime": "20261106160000",
+"currentPrice": 1143000,
+"openPrice": 1145000,
+"highPrice": 1145000,
+"lowPrice": 1142000,
+"accumulatedTradingVolume": 683
+},
+{
+"localDateTime": "20261106160100",
+"currentPrice": 1143000,
+"openPrice": 1142000,
+"highPrice": 1143000,
+"lowPrice": 1142000,
+"accumulatedTradingVolume": 443
+},
+{
+"localDateTime": "20261106160200",
+"currentPrice": 1139000,
+"openPrice": 1142000,
+"highPrice": 1142000,
+"lowPrice": 1139000,
+"accumulatedTradingVolume": 1093
+},
+{
+"localDateTime": "20261106195900",
+"currentPrice": 1176000,
+"openPrice": 1180000,
+"highPrice": 1181000,
+"lowPrice": 1175000,
+"accumulatedTradingVolume": 7953
+}
+],
+"hasVolume": true,
+"newlyListed": false,
+"decimalUnit": 0,
+"lastClosePrice": 1264000,
+"openTime": "20261106090000",
+"closeTime": "20261106200000",
+"marketStatus": "CLOSE",
+"localDateTimeNow": "20261107195700",
+"tradableStatus": "tradable",
+"stockExchangeType": "KRX"
+}
+}

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import time as _time
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
@@ -25,6 +26,7 @@ import pandas as pd
 
 from tickersentinel.config import Settings, is_pseudo, is_us_symbol
 from tickersentinel.detect.basket import add_baskets
+from tickersentinel.detect.splits import adjust_splits, split_events
 from tickersentinel.detect.baseline import prev_close_from_daily
 from tickersentinel.detect.clock import Segment
 from tickersentinel.jobs.monitor import MonitorGroup, asof_close, build_groups, fetch_bars
@@ -38,6 +40,7 @@ log = logging.getLogger(__name__)
 
 BEFORE = timedelta(hours=3)
 AFTER = timedelta(minutes=90)
+SPLIT_LOOKBACK = timedelta(days=2)  # 异动前这么久以内除权的也算进候选（除权日前一晚的夜盘、盘前卡在边界上）
 FETCH_TIMEOUT = 20.0  # 秒：取行情的总超时
 MAX_PEERS = 3
 MINUTE_DATA_DAYS = 29  # yfinance 的 1 分钟线只保留约 30 天
@@ -67,8 +70,8 @@ def _segment(group: MonitorGroup | None, ts: datetime) -> Segment | None:
 
 
 def _day_start(group: MonitorGroup, seg: Segment) -> datetime:
-    """美股盘中段：从当天盘前开始画（同一个昨收、全天累计带着盘前的高低点）。"""
-    if seg.kind == "regular" and group.prepost and hasattr(group.clock, "segments_on"):
+    """美股盘中段、首尔正规时段（有盘前段时）：从当天盘前开始画（同一个昨收、全天累计带着盘前的高低点）。"""
+    if seg.kind in ("regular", "exchange") and group.prepost and hasattr(group.clock, "segments_on"):
         try:
             pre = next((g for g in group.clock.segments_on(seg.day) if g.kind == "pre" and g.key == seg.key), None)
         except Exception:
@@ -112,7 +115,8 @@ def plan(settings: Settings, calendar, alert: Alert, now: datetime) -> dict[str,
     return {"group": group, "seg": seg, "start": start, "end": end, "bench": bench, "peers": peers, "codes": codes,
             "fetch": fetch, "baskets": baskets, "prepost": prepost,
             "night": bool(getattr(group, "night", False)) if group is not None else False,
-            "basket_tz": group.basket_tz if group is not None else ET}
+            "basket_tz": group.basket_tz if group is not None else ET,
+            "basket_roll": group.basket_roll if group is not None else None}
 
 
 def shift(ts: datetime | pd.Timestamp, tz) -> int:
@@ -277,10 +281,16 @@ async def build(settings: Settings, calendar, prices, alert: Alert, now: datetim
                          else f"取行情失败：{(str(exc) or type(exc).__name__)[:160]}")
         return out
 
+    if stored is None and daily:  # 现取的历史分钟线不按拆股换算（库里的换算过）：先换成和日线、参照价一样的新价格
+        try:
+            intraday = adjust_splits(intraday, daily)
+        except Exception as exc:  # noqa: BLE001 - 换算失败就按原样画
+            log.info("走势图：按拆股换算分钟线失败：%s", exc)
     if p["baskets"]:
         try:
             intraday, daily = add_baskets(p["baskets"], intraday=intraday, daily=daily,
-                                          anchor=seg.day if seg is not None else None, tz=p["basket_tz"])
+                                          anchor=seg.day if seg is not None else None, tz=p["basket_tz"],
+                                          roll=p["basket_roll"])
         except Exception as exc:
             log.info("走势图：篮子计算失败：%s", exc)
 
@@ -296,6 +306,28 @@ async def build(settings: Settings, calendar, prices, alert: Alert, now: datetim
             continue
         role = "symbol" if code == alert.symbol else "benchmark" if code == p["bench"] else "peer"
         ref = alert.prev_close if role == "symbol" and alert.prev_close else _ref_for(code, seg, intraday, daily, extra)
+        if role == "symbol" and alert.prev_close:
+            # 入库时记的是当时的价格：之后拆过股，分钟线（库里换算过的、现取后按日线换算过的）多半是新价格，参照价要跟着换算；
+            # 但除权日前后的时刻卡在边界上——所以按画出来的 K 线挑：
+            # “原价”和“÷ 比例”哪个离窗口开头的几根近就用哪个（第二轮审查发现）。拆股比例：库里的拆股记录，没有库时用日线的 splits 列
+            f = 1.0
+            if store is not None:
+                try:
+                    f = await asyncio.to_thread(store.split_factor, code, alert.ts - SPLIT_LOOKBACK)
+                except Exception as exc:  # pragma: no cover - 读不到拆股记录就按原价
+                    log.info("走势图：读拆股记录失败：%s", exc)
+            if f == 1.0:
+                after = (alert.ts - SPLIT_LOOKBACK).date()
+                for d, r in split_events(daily.get(code)):
+                    if d > after:
+                        f *= r
+            if f != 1.0:
+                # 优先和这一段按日线算的参照价（新价格口径）比：拿画出来的头几根比，大涨大跌的那一段（-12% 起步、5:4 拆股）
+                # 会判反（审查 S-1）；日线取不到时才看头几根
+                anchor = _ref_for(code, seg, intraday, daily, extra)
+                first = anchor if anchor else float(closes.iloc[: min(10, len(closes))].median())
+                if abs(math.log(first / (ref / f))) < abs(math.log(first / ref)):
+                    ref = ref / f
         if not ref or ref <= 0:
             ref = float(closes.iloc[0])
             notes.append(u.display(code))

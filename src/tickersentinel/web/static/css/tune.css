@@ -1,0 +1,63 @@
+/* 灵敏度页（/tune）。颜色只用 app.css 的变量（浅色 / 深色、红涨绿跌都跟着变）。 */
+
+.page-tune .card + .card, .page-tune .card + section, .page-tune section + section { margin-top: 16px; }
+.tn-alert { background: var(--amber-soft); color: var(--text); border: 1px solid var(--border); border-radius: var(--radius-sm);
+  padding: 8px 12px; margin-bottom: 12px; font-size: 13px; }
+
+/* 总表 */
+.tn-table td { vertical-align: middle; }
+.tn-table tr.on td { background: var(--accent-soft); }
+.tn-table tr.tn-member td:first-child { padding-left: 28px; }
+.tn-table .tn-name { max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tn-win { display: inline-block; margin-right: 8px; }
+.tn-win:last-child { margin-right: 0; }
+.tn-src { max-width: 220px; }
+.tn-mult .num { color: var(--text); }
+.tn-skel { display: inline-block; width: 40px; height: 14px; vertical-align: middle; }
+
+/* 调整面板 */
+.tn-detail { border-color: var(--accent); }
+.tn-now { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.tn-now > div { background: var(--panel-2); border-radius: var(--radius-sm); padding: 8px 10px; }
+.tn-now .num { font-size: 15px; color: var(--text); margin: 2px 0; }
+.tn-form { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); gap: 12px; align-items: start; }
+.tn-form .row { grid-column: 1 / -1; }
+.tn-form input[type="text"] { width: 100%; font-family: var(--mono); }
+.tn-hint { font-size: 12px; color: var(--muted); }
+.tn-plan { background: var(--panel-2); border-radius: var(--radius-sm); padding: 10px 12px; min-height: 40px; }
+.tn-plan .tn-err { color: var(--red); }
+.tn-actions { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 16px; align-items: start; }
+.tn-step { display: flex; flex-direction: column; gap: 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 12px; }
+#tn-days { width: 56px; font: 13px var(--font); color: var(--text); background: var(--panel); border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm); padding: 4px 6px; }
+.tn-progress { display: flex; align-items: center; gap: 10px; }
+.tn-bar { flex: 1; height: 6px; background: var(--panel-3); border-radius: 999px; overflow: hidden; }
+.tn-bar i { display: block; height: 100%; width: 0; background: var(--accent); transition: width .3s; }
+.tn-result { font-size: 13px; }
+.tn-result .ok { color: var(--green); font-weight: 600; }
+.tn-result .err { color: var(--red); }
+.tn-result ul { margin: 4px 0 0; }
+
+/* 回放对比的结果 */
+.tn-replay { display: flex; flex-direction: column; gap: 12px; }
+.tn-sum { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }
+.tn-big { font-size: 26px; font-weight: 650; color: var(--text); line-height: 1.2; }
+.tn-arrow { font-size: 20px; color: var(--muted); }
+.tn-sum-note { flex-basis: 100%; }
+.tn-h3 { font-size: 13px; margin: 4px 0 6px; }
+table.data.tn-mini td, table.data.tn-mini th { padding: 4px 10px; }
+.tn-less { color: var(--accent); font-weight: 600; }
+.tn-more { color: var(--amber); font-weight: 600; }
+.tn-list { list-style: none; padding: 0; margin: 0; font-size: 12.5px; max-height: 260px; overflow: auto; }
+.tn-list li { padding: 3px 0; border-bottom: 1px solid var(--border); }
+.tn-list.tn-less, .tn-list.tn-more { font-weight: 400; color: var(--text-2); }
+
+.tn-replay-stale > .tn-replay { opacity: 0.45; }
+.tn-stale-note { margin-bottom: 8px; }
+
+/* 撤销 */
+.tn-undo { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+
+@media (max-width: 960px) {
+  .tn-now, .tn-form, .tn-actions { grid-template-columns: minmax(0, 1fr); }
+}

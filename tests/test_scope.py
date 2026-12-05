@@ -2,7 +2,6 @@
 
 import json
 import shutil
-from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -54,7 +53,7 @@ def synthetic_daily(seed: int = 3) -> dict[str, pd.DataFrame]:
     intraday = m + f + rng.normal(0, 0.008, N)
     close_r = gap + intraday
     out["NEWCO"] = frame(close_r, gap=gap)
-    for i, s in enumerate(["PEER1", "PEER2", "PEER3"]):
+    for s in ["PEER1", "PEER2", "PEER3"]:
         out[s] = frame(m + f + rng.normal(0, 0.008, N))
     out["NOISE"] = frame(m + rng.normal(0, 0.012, N))
     out["BIGCUST"] = frame(m + 0.1 * f + rng.normal(0, 0.015, N))  # 大客户：日常不同涨同跌
@@ -597,3 +596,325 @@ async def test_settings_only_change_asks_for_a_restart_instead_of_reloading(cfg_
     assert app.monitor.groups is groups  # 监控范围没变：不重载
     assert "要重启" in app.notifier.sent[-1][1].body
     await app.aclose()
+
+
+async def test_linkage_health_leaves_a_holding_out_of_its_own_basket(settings):
+    """持仓本身也写在自己主题的 peers 里：对篮子的 R² 按不含它的篮子算，它也不算自己的“同业联动”（审查 config-3）。"""
+    from tickersentinel.config import Instrument
+    from tickersentinel.scope import health
+    from tickersentinel.scope.discover import basket_series, log_returns, r_squared
+
+    u = settings.universe
+    u.watchlist = [Instrument(symbol="NEWCO", name="NewCo", themes=["memory"])]
+    th = u.themes["memory"]
+    th.peers, th.benchmark, th.overnight = {"NEWCO": "", "PEER1": "", "PEER2": ""}, "basket", {}
+    daily = synthetic_daily()
+    rows = await health.check_themes(settings, FakePrices(daily), similar=False)
+    r = log_returns(daily)
+    assert rows[0].bench_r2["NEWCO"][1] == pytest.approx(r_squared(r["NEWCO"], basket_series(r, ["PEER1", "PEER2"]))[0])
+    assert "NEWCO" not in rows[0].peers and set(rows[0].peers) == {"PEER1", "PEER2"}
+
+
+# ───────── 写入统一入口 ScopeEditor.commit：重算 → 和预览比对 → 核对指纹 → 加锁写入（审查 scope-1 / 3 / 4 / 5 / 7 / 8、config-4 / 7） ─────────
+
+
+async def test_scope_chat_tune_drops_the_window_written_as_zero(cfg_copy):
+    """scope-1：飞书 /scope tune 的“60:0 去掉一档”确认后照预览写入（原来确认时又把 60 分钟那档从现在的阈值里合并回来）。"""
+    from tickersentinel.scope.chat import ScopeChat
+    from tickersentinel.storage import Storage
+
+    s, _ = cfg_copy
+    chat = ScopeChat(s, Storage(":memory:"), FakePrices({}), None, replay_days=0)
+    reply = await chat.handle("c", "/scope tune SNDK 全天 6 10 15 急涨 60:0")
+    assert "60分钟 3% → 5分钟 1.5%、15分钟 2.5%、30分钟 3%" in reply and "回复「确认」写入" in reply
+    reply = await chat.handle("c", "确认")
+    assert reply.startswith("✅ 已写入：调整 SNDK 的警报标准")
+    now = ScopeEditor(s).reload()
+    assert now.rules_for("SNDK").windows_minutes == [5, 15, 30] and now.rules_for("SNDK").day_pct == [6, 10, 15]
+    await chat.handle("c", "/scope tune MU 急涨 60:0")  # 只去掉一档：原来回“阈值已经是这样了”
+    assert (await chat.handle("c", "确认")).startswith("✅ 已写入")
+    assert ScopeEditor(s).reload().rules_for("MU").windows_minutes == [5, 15, 30]
+
+
+async def test_scope_chat_confirm_refuses_when_files_changed_after_the_preview(cfg_copy):
+    """scope-7：预览之后配置文件被别处改过，确认时不照旧方案写（不覆盖别处的改动），待确认也清掉。"""
+    from tickersentinel.scope.chat import ScopeChat
+    from tickersentinel.storage import Storage
+
+    s, tmp = cfg_copy
+    chat = ScopeChat(s, Storage(":memory:"), FakePrices({}), None, replay_days=0)
+    await chat.handle("c", "/scope tune SNDK 全天 6 10 15")
+    assets = tmp / "config" / "assets.yaml"
+    edited = assets.read_text(encoding="utf-8") + "\n# 别处刚改过\n"
+    assets.write_text(edited, encoding="utf-8")
+    reply = await chat.handle("c", "确认")
+    assert "又被改过" in reply and assets.read_text(encoding="utf-8") == edited
+    assert not chat.wants("c", "确认") and ScopeEditor(s).history() == []
+    # 撤销同理：要撤销的那一次已经不是最近一次了
+    first = ScopeEditor(s).apply(ScopeEditor(s).plan_remove("SNDK"))
+    await chat.handle("c", "/scope undo")
+    ScopeEditor(first).apply(ScopeEditor(first).plan_remove("MU"))
+    assert "不是最近一次" in await chat.handle("c", "确认")
+    assert "MU" not in ScopeEditor(s).reload().universe.symbols  # 没被撤销
+
+
+def test_cli_style_apply_refuses_a_plan_older_than_the_file(cfg_copy):
+    """scope-7：命令行出方案 → 回放 / 等确认期间文件被改过 → apply 拒绝（原来用出方案时的整份内容静默覆盖）。"""
+    from tickersentinel.scope.edit import ScopeConflict
+
+    s, tmp = cfg_copy
+    editor = ScopeEditor(s)
+    change = editor.plan_remove("SNDK")
+    assets = tmp / "config" / "assets.yaml"
+    edited = assets.read_text(encoding="utf-8").replace('ko: ["마이크론"]', 'ko: ["마이크론", "美光"]')
+    assert edited != assets.read_text(encoding="utf-8")
+    assets.write_text(edited, encoding="utf-8")
+    with pytest.raises(ScopeConflict, match="又被改过"):
+        editor.apply(change)
+    assert assets.read_text(encoding="utf-8") == edited and editor.history() == []
+
+
+async def test_preview_mode_never_confirms_a_pending_change_from_feishu(cfg_copy):
+    """scope-5：tsen web --preview 的库是正式库的副本，能看到飞书留下的待确认改动；预览模式里回“确认”不能写配置。"""
+    from tickersentinel.scope.chat import ScopeChat
+    from tickersentinel.scope.edit import READONLY_MESSAGE
+    from tickersentinel.storage import Storage
+
+    s, tmp = cfg_copy
+    st = Storage(":memory:")
+    await ScopeChat(s, st, FakePrices({}), None, replay_days=0).handle("oc_x", "/scope tune SNDK 全天 6 10 15")
+    assets = tmp / "config" / "assets.yaml"
+    before = assets.read_text(encoding="utf-8")
+    preview = ScopeChat(s, st, FakePrices({}), None, readonly=True, replay_days=0)
+    assert not preview.wants("oc_x", "确认")
+    assert await preview.handle("oc_x", "确认") == READONLY_MESSAGE
+    assert assets.read_text(encoding="utf-8") == before
+    editor = ScopeEditor(s, readonly=True)  # 写入口统一拒绝
+    with pytest.raises(ScopeEditError, match="预览模式"):
+        editor.apply(editor.plan_remove("SNDK"))
+    with pytest.raises(ScopeEditError, match="预览模式"):
+        await editor.commit({"kind": "remove", "symbol": "SNDK"})
+    with pytest.raises(ScopeEditError, match="预览模式"):
+        editor.undo()
+    assert assets.read_text(encoding="utf-8") == before
+
+
+async def test_adding_a_watch_only_asset_as_holding_converts_the_entry(cfg_copy):
+    """scope-8：assets.yaml 里只盯盘的资产再 /scope add 成持仓：改那一项（去掉 holding: false），不追加第二项。"""
+    from tickersentinel.scope.discover import Proposal
+
+    s, tmp = cfg_copy
+    assets = tmp / "config" / "assets.yaml"
+    assets.write_text(assets.read_text(encoding="utf-8").replace("    name: SK海力士 ADR\n",
+                                                                  "    name: SK海力士 ADR\n    holding: false\n"),
+                      encoding="utf-8")
+    s = ScopeEditor(s).reload()
+    assert "SKHY" not in s.universe.symbols
+    rules = s.rules_for("SKHY")
+    p = Proposal(symbol="SKHY", name="SK hynix", asset_class="us_equity", theme_key="memory", theme_name="存储芯片",
+                 new_theme=False, rapid=dict(rules.min_move_pct), day_pct=[6.0, 10.0, 15.0])
+    done = await ScopeEditor(s).commit({"kind": "add", "proposal": p.to_dict()})
+    new = done.settings
+    assert [i.symbol for i in new.universe.watchlist].count("SKHY") == 1
+    skhy = new.universe.find("SKHY")
+    assert skhy.holding and skhy.underlying == "000660.KS" and skhy.adr_ratio == 10  # 原有字段都在
+    assert new.rules_for("SKHY").day_pct == [6, 10, 15] and "SKHY" in new.universe.symbols
+    text = assets.read_text(encoding="utf-8")
+    assert text.count("symbol: SKHY") == 1 and "    holding: false" not in text and "# 首尔主上市" in text
+    assert text.index("alert: {day_pct: [6, 10, 15]}") < text.index("# ── 以后持有黄金")  # 新键不排到后面的注释块之后
+
+
+def test_duplicate_symbols_in_assets_yaml_are_an_error(tmp_path):
+    """config-4：同一代码写两项（第二项的设置静默无效、检测跑两遍）→ 读配置时报错。"""
+    (tmp_path / "settings.yaml").write_text("universe: {benchmark: SPY}\n", encoding="utf-8")
+    (tmp_path / "assets.yaml").write_text("assets:\n  - {symbol: LITE, name: Lumentum}\n  - {symbol: AAPL, name: 苹果}\n"
+                                          "  - {symbol: lite, name: Lumentum, alert: {day_pct: [3]}}\n", encoding="utf-8")
+    with pytest.raises(ValueError, match=r"写了两遍（第 1 项和第 3 项）"):
+        load_settings(tmp_path / "settings.yaml", load_env=False)
+
+
+async def test_restoring_an_undersampled_overnight_candidate_still_writes(cfg_copy):
+    """scope-3：“加上”一只样本不足（没有分数）的夜间候选后，新主题文件照样能生成、写入（原来 theme_yaml 格式化 None 崩溃）。"""
+    from tickersentinel.scope.discover import Pick, Proposal
+    from tickersentinel.scope.edit import theme_yaml
+
+    s, tmp = cfg_copy
+    p = Proposal(symbol="NEWCO", name="NewCo", asset_class="us_equity", theme_key="widgets", theme_name="小部件",
+                 new_theme=True, overnight=[Pick("300308.SZ", "中际旭创", 0.4, 200)],
+                 overnight_alert={"day_pct": [6.0, 10.0, 15.0]},
+                 rejected=[Pick("3436.T", "SUMCO", None, 40, note="样本不足（40 天）", chosen=False)])
+    back = Proposal.from_dict(json.loads(json.dumps(p.to_dict())))
+    assert back.restore("3436.T")
+    text = theme_yaml(back, "2026-11-27")
+    assert '"3436.T": {name: "SUMCO", alert:' in text and "样本不足，40 天" in text
+    new = (await ScopeEditor(s).commit({"kind": "add", "proposal": back.to_dict()})).settings
+    assert "3436.T" in new.universe.themes["widgets"].overnight
+
+
+def test_remove_takes_the_whole_entry_across_blank_lines_and_comments():
+    """scope-4：项内有空行、或和“- ”同列的注释时，被删资产的后半截不能挂到上一项上。"""
+    from tickersentinel.scope.edit import _check_removed, remove_asset_text
+
+    text = ("assets:\n  - symbol: SNDK\n    name: SanDisk\n  - symbol: LITE\n    name: Lumentum\n\n"
+            "    alert: {day_pct: [6, 10, 15]}\n  # 项内注释\n    theme: optics\n\n  # 下一项的注释\n  - symbol: MU\n    name: 美光\n")
+    out = remove_asset_text(text, "LITE")
+    assert "alert" not in out and "theme" not in out and "Lumentum" not in out
+    assert "# 下一项的注释\n  - symbol: MU" in out and "name: SanDisk" in out
+    _check_removed(text, out, "LITE")
+    with pytest.raises(ScopeEditError, match="手工删掉"):  # 结构核对：别的项变了就拒绝
+        _check_removed(text, out.replace("name: SanDisk", "name: SanDisk\n    alert: {day_pct: [6]}"), "LITE")
+
+
+def test_cli_tune_numbers_are_parsed_strictly():
+    """config-7：命令行的 --day / --rapid 写错格式就报错（原来悄悄丢掉、退回按日波动建议，加 --yes 就照建议写入）。"""
+    from tickersentinel.scope.tune import parse_day_arg, parse_rapid_arg
+
+    assert parse_day_arg("5,8,12") == [5, 8, 12] == parse_day_arg("12 5 8")
+    assert parse_rapid_arg("5:1.5,60:0") == {5: 1.5, 60: 0.0}
+    for bad in ("5,8,l2", "-5,8", "60:3", "", "5,5"):
+        with pytest.raises(ValueError):
+            parse_day_arg(bad)
+    for bad in ("3", "60:3,5", "0:2", "60:x", "5:1,5:2"):
+        with pytest.raises(ValueError):
+            parse_rapid_arg(bad)
+
+
+async def test_cli_tune_with_a_malformed_number_exits_without_writing(cfg_copy, monkeypatch):
+    import argparse
+
+    from tickersentinel import cli, sources
+
+    s, tmp = cfg_copy
+    before = (tmp / "config" / "assets.yaml").read_text(encoding="utf-8")
+    monkeypatch.setattr(sources, "build_price_source", lambda *a, **k: pytest.fail("格式错了不该去取行情"))
+    for day, rapid in ((None, "3"), ("5,8,l2", None), ("60:3", None)):
+        args = argparse.Namespace(action="tune", symbol="MU", day=day, rapid=rapid, yes=True, replay_days=0, force=False)
+        with pytest.raises(SystemExit, match="tsen scope tune"):
+            await cli.cmd_scope(s, args)
+    assert (tmp / "config" / "assets.yaml").read_text(encoding="utf-8") == before
+
+
+async def test_stale_chat_tune_does_not_revert_a_threshold_written_elsewhere(cfg_copy):
+    """出方案时内存里的配置是旧的（单独运行的 tsen web、tsen run 热更新前那一分钟）：别处刚写了 MU 全天 6/10/15，
+    飞书 /scope tune MU 急涨 60:2 确认时不能把全天悄悄改回 5/8/12（第五轮复查 scope-1：确认存的是完整目标值）。"""
+    from tickersentinel.scope.chat import ScopeChat
+    from tickersentinel.scope.tune import propose_tune, tune_expected, tune_intent
+    from tickersentinel.storage import Storage
+
+    s, _ = cfg_copy
+    chat = ScopeChat(s, Storage(":memory:"), FakePrices({}), None, replay_days=0)
+    other = ScopeEditor(s).reload()
+    plan = await propose_tune(other, "MU", None, day=[6, 10, 15], replay_days=0)
+    await ScopeEditor(other).commit(tune_intent(plan), tune_expected(plan))
+    await chat.handle("c", "/scope tune MU 急涨 60:2")
+    reply = await chat.handle("c", "确认")
+    assert "原来的标准变了" in reply
+    assert ScopeEditor(s).reload().rules_for("MU").day_pct == [6, 10, 15]
+
+
+async def test_inherited_threshold_changed_after_preview_is_not_pinned(cfg_copy):
+    """预览只改全天；之后 assets.yaml 的资产类别默认（急涨 5 分钟）改了：确认时不能把继承来的旧值写死进配置（第五轮复查 integration-1）。"""
+    from tickersentinel.scope.edit import ScopeConflict
+    from tickersentinel.scope.tune import propose_tune, tune_expected, tune_intent
+
+    s, tmp = cfg_copy
+    plan = await propose_tune(s, "005930.KS", None, day=[6, 9, 13], replay_days=0)  # 写进主题文件，急涨继承资产类别默认
+    assert plan.change is not None and all(not str(p).endswith("assets.yaml") for p in (plan.change.base or {}))
+    a = tmp / "config" / "assets.yaml"
+    text = a.read_text(encoding="utf-8")
+    changed = text.replace("  foreign_equity:\n    rapid_pct: {5: 1.5,", "  foreign_equity:\n    rapid_pct: {5: 2.2,", 1)
+    assert changed != text
+    a.write_text(changed, encoding="utf-8")
+    before = {p: p.read_text(encoding="utf-8") for p in (tmp / "config").rglob("*.yaml")}
+    with pytest.raises(ScopeConflict):
+        await ScopeEditor(s).commit(tune_intent(plan), tune_expected(plan))
+    assert {p: p.read_text(encoding="utf-8") for p in (tmp / "config").rglob("*.yaml")} == before
+
+
+def test_numbers_stuck_to_chinese_words_are_still_read():
+    """scope-2：中文输入不打空格时（“全天5 8 12”），紧贴汉字的数字也要认（原来 \\w 含汉字，第一档被静默丢掉）。"""
+    from tickersentinel.scope.tune import parse_numbers
+
+    assert parse_numbers("全天5 8 12") == ([5.0, 8.0, 12.0], None)
+    assert parse_numbers("全天6、10、15") == ([6.0, 10.0, 15.0], None)
+    assert parse_numbers("全天6 10 15急涨60:3") == ([6.0, 10.0, 15.0], {60: 3.0})
+    assert parse_numbers("全天 5 8 12x") == ([5.0, 8.0], None)  # 和字母连在一起的仍不算
+
+
+def test_newlines_in_names_and_reasons_stay_inside_comments():
+    """scope-6：催化剂的理由（候选文件 / 大模型的 why）、主题名带换行时，不能在新主题文件里另起顶层键或让文件读不通。"""
+    import yaml
+
+    from tickersentinel.scope.discover import Pick, Proposal
+    from tickersentinel.scope.edit import theme_yaml
+
+    p = Proposal(symbol="NEWCO", name="NewCo", asset_class="us_equity", theme_key="widgets", theme_name="小部件\nbenchmark: QQQ",
+                 new_theme=True, benchmark="basket",
+                 peers=[Pick("PEER1", "同业一", 0.7, 120), Pick("PEER2", "同业二", 0.6, 120)],
+                 catalysts=[Pick("MSFT", "微软", None, 0, note="大客户\nbenchmark: SPY\npeers: {}"),
+                            Pick("AMZN", "亚马逊", None, 0, note="大客户：\n- 占营收 20%\r\n")])
+    data = yaml.safe_load(theme_yaml(p, "2026-11-28"))
+    assert data["benchmark"] == "basket" and set(data["peers"]) == {"PEER1", "PEER2"}
+    assert set(data["catalysts"]) == {"MSFT", "AMZN"} and data["name"] == "小部件\nbenchmark: QQQ"
+
+
+async def test_new_theme_overnight_thresholds_follow_each_group_own_volatility(settings, yahoo):
+    """scope-9：同一交易所两只合成篮子 → 篮子阈值按篮子的日波动；单独成组的那只按它自己的日波动（原来按所有信号的平均 σ 混算）。"""
+    import yaml
+
+    from tickersentinel.detect.basket import basket_daily
+    from tickersentinel.scope.discover import Pick, class_rules, daily_sigma
+    from tickersentinel.scope.edit import theme_yaml
+
+    daily = synthetic_daily()
+    rng = np.random.default_rng(11)
+    base = daily["FOREIGN.KS"]
+    r_ks = np.log(base["close"]).diff().fillna(0).to_numpy()
+
+    def frame(r):
+        close = 100 * np.exp(np.cumsum(r))
+        return pd.DataFrame({"open": close, "close": close, "adj_close": close}, index=base.index)
+
+    daily["FOREIGN2.KS"] = frame(r_ks + rng.normal(0, 0.004, len(r_ks)))
+    daily["WILD.T"] = frame(3.0 * r_ks + rng.normal(0, 0.01, len(r_ks)))  # 同样领先、波动大得多
+    yahoo.update({"FOREIGN2.KS": "Foreign Two", "WILD.T": "Wild"})
+    payload = {**LLM_JSON, "overseas": [{"symbol": "FOREIGN.KS", "name": "海外同行", "why": "x"},
+                                        {"symbol": "FOREIGN2.KS", "name": "海外同行二", "why": "x"},
+                                        {"symbol": "WILD.T", "name": "东京同行", "why": "x"}]}
+    prop = await propose(settings, "NEWCO", FakePrices(daily), llm=fake_llm(settings, payload))
+    assert {p.symbol for p in prop.chosen("overnight")} == {"FOREIGN.KS", "FOREIGN2.KS", "WILD.T"}
+    d_rapid, d_day, ref = class_rules(settings, "foreign_equity")
+    r = discover.log_returns(daily)
+    wild = next(p for p in prop.overnight if p.symbol == "WILD.T")
+    assert wild.alert["day_pct"] == suggest_day(daily_sigma(r["WILD.T"]), d_day, ref)
+    b = basket_daily(daily, ["FOREIGN.KS", "FOREIGN2.KS"])
+    sg = daily_sigma(discover.log_returns({"b": b})["b"])
+    assert (prop.overnight_alert or {}).get("day_pct", d_day) == suggest_day(sg, d_day, ref)
+    data = yaml.safe_load(theme_yaml(prop, "2026-11-28"))
+    assert data["overnight"]["WILD.T"]["alert"]["day_pct"] == wild.alert["day_pct"]
+    assert data["overnight"]["WILD.T"]["alert"]["day_pct"] != (prop.overnight_alert or {}).get("day_pct", d_day)
+    assert "WILD.T 按自己的日波动换算" in render_proposal(prop, settings)
+    # 存进 kv 等确认、再取出来：单只的阈值照样在
+    back = Proposal.from_dict(json.loads(json.dumps(prop.to_dict())))
+    assert theme_yaml(back, "2026-11-28") == theme_yaml(prop, "2026-11-28")
+    # 单只的波动和默认差不多（alert == {}）：不写阈值，也不借用篮子的
+    q = Proposal(symbol="NEWCO", name="NewCo", asset_class="us_equity", theme_key="widgets", theme_name="小部件", new_theme=True,
+                 overnight=[Pick("300308.SZ", "中际旭创", 0.4, 200), Pick("300502.SZ", "新易盛", 0.38, 200),
+                            Pick("2330.TW", "台积电", 0.35, 200, alert={})],
+                 overnight_alert={"day_pct": [6.0, 10.0, 15.0]})
+    assert '"2330.TW": "台积电"   #' in theme_yaml(q, "2026-11-28")
+
+
+async def test_candidates_on_unsupported_exchanges_are_dropped_with_a_note(settings, yahoo):
+    """scope-10：欧洲等不支持的交易所的代码（ASML.AS、SAP.DE）不能当美股同业 / 相关公司，也不能悄悄消失：去掉并写进说明。"""
+    from tickersentinel.scope.discover import scope_system
+
+    yahoo.update({"ASML.AS": "ASML Holding", "SAP.DE": "SAP SE"})
+    payload = {**LLM_JSON, "overseas": [*LLM_JSON["overseas"], {"symbol": "ASML.AS", "name": "阿斯麦", "why": "x"}],
+               "catalysts": [*LLM_JSON["catalysts"], {"symbol": "SAP.DE", "name": "SAP", "why": "x"}],
+               "us_peers": [*LLM_JSON["us_peers"], {"symbol": "ASML.AS", "name": "阿斯麦", "why": "x"}]}
+    prop = await propose(settings, "NEWCO", FakePrices(synthetic_daily()), llm=fake_llm(settings, payload))
+    every = {p.symbol for p in prop.peers + prop.overnight + prop.catalysts + prop.rejected}
+    assert "ASML.AS" not in every and "SAP.DE" not in every
+    assert any("ASML.AS" in n and "SAP.DE" in n for n in prop.notes)
+    assert ".AS" not in scope_system()

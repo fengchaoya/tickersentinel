@@ -361,6 +361,16 @@ def _money(v: Any) -> str:
     return f"{x:,.0f} 美元"
 
 
+def _krw(v: Any) -> str:
+    """韩元金额：1,937 亿韩元、1.9 万亿韩元（和 DART 公告标题同一套写法）。"""
+    from tickersentinel.sources.dart import format_krw
+
+    try:
+        return format_krw(float(v))
+    except (TypeError, ValueError):
+        return str(v)
+
+
 def _num(v: Any, digits: int = 2) -> str:
     try:
         x = float(v)
@@ -452,13 +462,19 @@ def detail_rows(c: CalEvent, settings) -> list[tuple[str, str]]:
             amt = _shares(d["shares"])
             if d.get("market_value_usd") is not None:
                 amt += f"，约 {_money(d['market_value_usd'])}"
-            rows.append(("拟出售", amt))
+            elif d.get("market_value_krw") is not None:  # DART 交易计划：韩元
+                amt += f"，约 {_krw(d['market_value_krw'])}"
+            rows.append(("拟减持（转让 / 赠与）" if d.get("market_sale") is False else "拟出售", amt))
         if d.get("pct_outstanding") is not None:
             try:
                 rows.append(("占流通股", f"{float(d['pct_outstanding']):.3f}%"))
             except (TypeError, ValueError):
                 pass
-        for k, name in (("approx_sale_date", "预计出售日"), ("notice_date", "通知日期"), ("filed", "提交日期"),
+        if d.get("withdrawn"):
+            rows.append(("状态说明", "这份计划已撤回"))
+        for k, name in (("approx_sale_date", "计划开始日" if d.get("market_sale") is False else "预计出售日"),
+                        ("plan_end", "计划截止日"), ("method", "方式"),
+                        ("notice_date", "通知日期"), ("first_filed", "最初提交日期"), ("filed", "提交日期"),
                         ("broker", "经纪商"), ("form", "表格")):
             if d.get(k):
                 rows.append((name, str(d[k])))

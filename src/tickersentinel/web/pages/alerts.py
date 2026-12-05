@@ -238,12 +238,12 @@ async def _read_label_body(request: Request) -> dict[str, Any]:
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError:
-        raise HTTPException(400, "请求内容不是 UTF-8")
+        raise HTTPException(400, "请求内容不是 UTF-8") from None
     if ctype == "application/json":
         try:
             data = json.loads(text)
         except ValueError:
-            raise HTTPException(400, "请求内容不是有效的 JSON")
+            raise HTTPException(400, "请求内容不是有效的 JSON") from None
         if not isinstance(data, dict):
             raise HTTPException(400, "请求内容应当是 JSON 对象")
     else:

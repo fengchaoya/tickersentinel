@@ -8,6 +8,7 @@ from zoneinfo import ZoneInfo
 
 import exchange_calendars as xcals
 import pandas as pd
+from exchange_calendars.errors import DateOutOfBounds
 
 from tickersentinel.timeutil import ET, UTC
 
@@ -42,18 +43,69 @@ class Session:
         return self.open <= ts < self.close
 
 
+EXPIRY_WARN_DAYS = 60  # 交易日历离到期不到这么多天时，启动消息和 tsen check 提醒升级 exchange_calendars
+
+
+class CalendarExpired(Exception):
+    """日期超出了 exchange_calendars 收录的范围。多数交易所的日历只排到“构造当天 + 1 年”（MarketCalendar 会自动重建），
+    有的交易所节假日只录到某一年（XSHG 4.13.2 只到 2026-12-31），要升级 exchange_calendars 才能往后排。"""
+
+    def __init__(self, exchange: str, day: date, first: date, last: date):
+        self.exchange, self.day, self.first, self.last = exchange, day, first, last
+        super().__init__(f"{exchange} 交易日历只收录到 {first}～{last}，查不了 {day}："
+                         f"请升级 exchange_calendars（uv pip install -U exchange-calendars）后重启")
+
+
 class MarketCalendar:
     def __init__(self, exchange: str = "XNYS"):
         self.exchange = exchange
         self._cal = xcals.get_calendar(exchange)
         self.tz = ZoneInfo(str(self._cal.tz))
 
+    @property
+    def first_day(self) -> date:
+        return self._cal.first_session.date()
+
+    @property
+    def last_day(self) -> date:
+        """日历收录的最后一个交易日。"""
+        return self._cal.last_session.date()
+
+    def max_day(self) -> date | None:
+        """这个交易所的日历最远能排到哪天（节假日只录到某一年的交易所）；能随时间往后延的（多数交易所）为 None。"""
+        bound = type(self._cal).bound_max()
+        return None if bound is None else pd.Timestamp(bound).date()
+
+    def _extend(self, day: date) -> bool:
+        """day 晚于日历的最后一天时，按 exchange_calendars 允许的最远范围重建（常驻进程跑过一年后用得上）。"""
+        if day <= self.last_day:
+            return False
+        end = pd.Timestamp(day) + pd.Timedelta(days=365)
+        if (cap := self.max_day()) is not None:
+            end = min(end, pd.Timestamp(cap))
+        if end.date() <= self.last_day:
+            return False
+        try:
+            self._cal = xcals.get_calendar(self.exchange, start=self._cal.first_session, end=end)
+        except ValueError:
+            return False
+        return day <= self.last_day
+
+    def _call(self, day: date, fn):
+        """调 exchange_calendars；日期越界时先试着把日历往后延，仍然越界就抛 CalendarExpired（带升级提示）。"""
+        try:
+            return fn()
+        except DateOutOfBounds:
+            if self._extend(day):
+                return fn()
+            raise CalendarExpired(self.exchange, day, self.first_day, self.last_day) from None
+
     def is_session(self, day: date) -> bool:
-        return bool(self._cal.is_session(pd.Timestamp(day)))
+        return bool(self._call(day, lambda: self._cal.is_session(pd.Timestamp(day))))
 
     def session(self, day: date) -> Session | None:
         ts = pd.Timestamp(day)
-        if not self._cal.is_session(ts):
+        if not self.is_session(day):
             return None
         bs, be = self._cal.session_break_start(ts), self._cal.session_break_end(ts)
         return Session(
@@ -86,25 +138,25 @@ class MarketCalendar:
     def previous_session(self, day: date) -> Session:
         """严格早于 day 的最近一个交易日。"""
         ts = pd.Timestamp(day)
-        if self._cal.is_session(ts):
-            prev = self._cal.previous_session(ts)
+        if self.is_session(day):
+            prev = self._call(day, lambda: self._cal.previous_session(ts))
         else:
-            prev = self._cal.date_to_session(ts, direction="previous")
+            prev = self._call(day, lambda: self._cal.date_to_session(ts, direction="previous"))
         return self.session(prev.date())  # type: ignore[return-value]
 
     def next_session(self, day: date) -> Session:
         """不早于 day 的最近一个交易日。"""
-        ts = self._cal.date_to_session(pd.Timestamp(day), direction="next")
+        ts = self._call(day, lambda: self._cal.date_to_session(pd.Timestamp(day), direction="next"))
         return self.session(ts.date())  # type: ignore[return-value]
 
     def sessions_before(self, day: date, n: int) -> list[Session]:
         """严格早于 day 的 n 个交易日（按时间升序）。"""
         last = self.previous_session(day)
-        days = self._cal.sessions_window(pd.Timestamp(last.day), -n)
+        days = self._call(last.day, lambda: self._cal.sessions_window(pd.Timestamp(last.day), -n))
         return [self.session(d.date()) for d in days]  # type: ignore[misc]
 
     def sessions_between(self, start: date, end: date) -> list[Session]:
-        days = self._cal.sessions_in_range(pd.Timestamp(start), pd.Timestamp(end))
+        days = self._call(end, lambda: self._cal.sessions_in_range(pd.Timestamp(start), pd.Timestamp(end)))
         return [self.session(d.date()) for d in days]  # type: ignore[misc]
 
     def last_completed_sessions(self, now: datetime, n: int) -> list[Session]:

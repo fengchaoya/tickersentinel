@@ -23,6 +23,7 @@ dist/
 *.sqlite3-wal
 *.sqlite3-shm
 *.sqlite3-journal
+*.run.lock
 *.log
 
 # 自己的私有配置（放 config.local/，用环境变量 TICKERSENTINEL_SETTINGS 指过去）
@@ -42,3 +43,6 @@ CLAUDE.local.md
 htmlcov/
 .idea/
 .vscode/
+
+# 工作进度笔记（不提交）
+.work/

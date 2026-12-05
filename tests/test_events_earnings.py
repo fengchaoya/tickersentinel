@@ -16,7 +16,7 @@ import tickersentinel.sources.events_earnings as ee
 from tickersentinel.sources.base import SourceError
 from tickersentinel.sources.events_earnings import (
     JPX_PAGE_URL, JPXEarningsCalendar, JPXScheduleRow, YahooEarningsRow, YFinanceEarnings, build_yahoo_events,
-    calendar_to_events, excel_serial_to_date, find_xlsx_links, jpx_code, jpx_row_to_event, merge_jpx_files,
+    calendar_from_quote_summary, calendar_to_events, excel_serial_to_date, find_xlsx_links, jpx_code, jpx_row_to_event, merge_jpx_files,
     parse_jpx_schedule, parse_yahoo_schedule, read_xlsx, us_time_hint, yahoo_real_time, yahoo_row_to_event,
 )
 
@@ -66,12 +66,16 @@ def test_parse_yahoo_schedule_errors():
 
 
 def test_yahoo_real_time_only_for_reported_non_midnight():
-    def row(start, timing="TAS", offset=-4):
-        return YahooEarningsRow("MU", start, timing=timing, utc_offset=timedelta(hours=offset))
+    def row(start, timing="TAS", offset=-4, event_type="ERA"):
+        return YahooEarningsRow("MU", start, timing=timing, event_type=event_type, utc_offset=timedelta(hours=offset))
 
     assert yahoo_real_time(row(utc(2026, 9, 30, 20, 1)), NOW) == utc(2026, 9, 30, 20, 1)  # 已发布、精确到分
     assert yahoo_real_time(row(utc(2026, 12, 23, 20, 0), "AMC"), NOW) is None  # 未来的占位时间
     assert yahoo_real_time(row(utc(2026, 11, 3, 19, 0)), NOW) is None  # 未来的 TAS 也是占位（19:00Z）
+    # 占位时刻已过、但 Yahoo 还没翻成 ERA（也没有实际 EPS）：仍是占位，不当成 14:00 盘中发布
+    assert yahoo_real_time(row(utc(2026, 10, 20, 15, 0), event_type="EAD"), NOW) is None
+    done = YahooEarningsRow("MU", utc(2026, 10, 20, 15, 0), timing="TAS", eps_actual=1.2, utc_offset=timedelta(hours=-4))
+    assert yahoo_real_time(done, NOW) == utc(2026, 10, 20, 15, 0)  # 有实际 EPS 也算已发布
     assert yahoo_real_time(row(utc(2026, 7, 29, 0, 0), offset=9), NOW) is None  # UTC 零点
     assert yahoo_real_time(row(utc(2026, 7, 29, 4, 0)), NOW) is None  # 美东零点
     assert yahoo_real_time(row(utc(2026, 7, 28, 15, 0), offset=9), NOW) is None  # 上市地（首尔）零点
@@ -133,6 +137,49 @@ def test_calendar_fallback_events():
     assert ev.confirmed is False and ev.time_hint == "" and ev.key == "earnings:MU:2026Q4"
     assert ev.details == {"revenue_avg": 6.1e10, "day_range": ["2026-12-17", "2026-12-24"]}  # NaN 丢弃
     assert calendar_to_events("SOXX", {}, NAMES) == []
+
+
+def test_calendar_dates_use_listing_timezone_not_host(monkeypatch):
+    """Ticker.calendar 按本机时区截日期（上海时区下 MU 的 AMC 占位 12-17 20:00Z 变成 12-18）；自己取 calendarEvents、按上市地截。"""
+    import time as _time
+
+    def payload(*stamps):
+        earnings = {"earningsDate": list(stamps), "earningsAverage": 38.2, "revenueAverage": {"raw": 6.1e10, "fmt": "61B"}}
+        return {"quoteSummary": {"result": [{"calendarEvents": {"earnings": earnings}}]}}
+
+    monkeypatch.setenv("TZ", "Asia/Shanghai")
+    if hasattr(_time, "tzset"):
+        _time.tzset()
+    try:
+        mu = calendar_from_quote_summary("MU", payload(int(utc(2026, 12, 17, 20, 0).timestamp())))
+        assert mu["Earnings Date"] == [date(2026, 12, 17)] and mu["Earnings Average"] == 38.2
+        assert mu["Revenue Average"] == 6.1e10 and calendar_to_events("MU", mu, NAMES)[0].day == date(2026, 12, 17)
+        # 首尔 TNS 占位 06:00Z = 15:00 KST；洛杉矶时区下 Ticker.calendar 会截成前一天
+        monkeypatch.setenv("TZ", "America/Los_Angeles")
+        if hasattr(_time, "tzset"):
+            _time.tzset()
+        hynix = calendar_from_quote_summary("000660.KS", payload({"raw": int(utc(2026, 10, 27, 6, 0).timestamp())}))
+        assert hynix["Earnings Date"] == [date(2026, 10, 27)]
+    finally:
+        monkeypatch.undo()
+        if hasattr(_time, "tzset"):
+            _time.tzset()
+    assert calendar_from_quote_summary("MU", None) == {}
+    assert calendar_from_quote_summary("MU", {"quoteSummary": {"result": []}}) == {}
+
+    class FakeQuote:
+        def _fetch(self, modules):
+            assert modules == ["calendarEvents"]
+            return payload(int(utc(2026, 12, 17, 20, 0).timestamp()))
+
+    class FakeTicker:
+        def __init__(self, symbol):
+            self._quote = FakeQuote()
+
+    import yfinance
+
+    monkeypatch.setattr(yfinance, "Ticker", FakeTicker)
+    assert ee.fetch_yahoo_calendar("MU")["Earnings Date"] == [date(2026, 12, 17)]
 
 
 def test_reported_row_wins_over_scheduled_row_with_same_key():

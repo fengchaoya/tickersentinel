@@ -27,7 +27,8 @@ log = logging.getLogger(__name__)
 
 LAST_DIGEST_KEY = "events:last_digest"
 _WEEKDAYS = "一二三四五六日"
-CHANGE_NAMES = {"new": "新增", "rescheduled": "改期", "retimed": "时间变更", "confirmed": "已确认"}
+CHANGE_NAMES = {"new": "新增", "rescheduled": "改期", "retimed": "时间变更", "confirmed": "已确认", "withdrawn": "已撤回",
+                "removed": "已从官方日程移除"}
 
 
 def local_day(e: Event, tz: ZoneInfo) -> date:

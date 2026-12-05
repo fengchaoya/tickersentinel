@@ -27,6 +27,15 @@ def create_app(ctx: WebContext) -> FastAPI:
     async def ping() -> dict[str, Any]:
         return {"app": APP_ID, "mode": ctx.mode}
 
+    @app.get("/api/token")
+    async def token(request: Request):
+        """现在的写请求 token：tsen run / tsen web 重启后，开着的旧页面拿它换掉 meta 里的旧值（app.js）。
+        和页面 HTML 里的 meta 同样只有同源页面读得到；浏览器标了跨站（Sec-Fetch-Site）的直接拒绝。"""
+        site = request.headers.get("sec-fetch-site")
+        if site and site not in ("same-origin", "none"):
+            return JSONResponse({"detail": "只给本页面用"}, status_code=403)
+        return JSONResponse({"token": ctx.token}, headers={"Cache-Control": "no-store"})
+
     @app.get("/api/status")
     async def status() -> dict[str, Any]:
         rt = ctx.runtime()
@@ -38,13 +47,16 @@ def create_app(ctx: WebContext) -> FastAPI:
     async def status_dot(request: Request):
         return render(request, "partials/status_dot.html", rt=ctx.runtime())
 
-    from tickersentinel.web.pages import alerts, calendar, chat, macro, overview
+    from tickersentinel.web.pages import alerts, briefs, calendar, chat, fed, macro, overview, tune
 
     app.include_router(overview.router)
     app.include_router(alerts.router)
+    app.include_router(briefs.router)
     app.include_router(calendar.router)
     app.include_router(macro.router)
+    app.include_router(fed.router)
     app.include_router(chat.router)
+    app.include_router(tune.router)
 
     @app.exception_handler(StarletteHTTPException)
     async def http_error(request: Request, exc: StarletteHTTPException):

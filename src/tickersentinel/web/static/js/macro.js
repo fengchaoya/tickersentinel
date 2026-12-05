@@ -1,17 +1,20 @@
 /* 宏观页的脚本（决策 21）：
-   - 趋势小图：/api/macro/series，每个变量一张 Lightweight Charts 小图，纵轴是实际值（原油 104、VIX 19.4、收益率 4.93%），
-     窗口起点画一条虚线；较起点的变化（bp 或 %）写在标题和十字线读数里。
-     所有小图用同一组时间格（各变量的点取并集 + 按步长补齐的空白格），所以横轴严格对齐、按时间等比例；十字线联动。
-     没有交易的时段（夜里、周末）断开不连线：图表库会把空白格两头直接连起来，所以把空档前最后一个点设成透明色
-     （线段的颜色取自它起点那个点）。收益率夜里用国债期货折算的部分（fill）画虚线。
-     只在交易时段有数据的变量（compress：VIX、KOSPI）不用共用的时间格，只喂自己的点：图表库的横轴按点的顺序排，
-     前一段收盘直接接下一段开盘。这种图的横轴和其他图不对齐，所以每张图记下自己的横轴（o.axis：共用时间格或自己的点），
-     十字线同步、拖选都按时间换算到各自的横轴上。
+   - 画图用 ECharts 6（2026-11-08 用户要求，参照 ECharts 范例 intraday-breaks-1 / -2；收益率曲线、议息小图仍是 Lightweight Charts）：
+     横轴是时间轴，没交易的夜里、周末、午休压成一条窄缝（xAxis.breaks，断轴），缝后标日期；十字线、提示框；拖选一段画成 markArea。
+   - 趋势小图：/api/macro/series，每个变量一张小图，纵轴是实际值（原油 104、VIX 19.4、收益率 4.93%），线按较起点涨跌上色、
+     线下同色渐变填充，窗口起点画一条虚线；较起点的变化（bp 或 %）写在标题和十字线读数里。每张图按自己的点断轴
+     （VIX、KOSPI 只在交易时段有数据，夜里自然压掉），所以各图横轴不再严格对齐，十字线按时间联动（echarts.connect）。
+     收益率夜里用国债期货折算的部分（fill）画虚线。
    - “谁动了”：/api/macro/movers，横条长度 ∝ |z|；在任一张图上按住鼠标拖一段，只算那一段。持仓标“持仓”。
-   - 对比视图（2026-10-31 用户要求：原来的“叠在一起”把同单位的全叠上去太挤）：自己点选几个变量（最多 8 个）放进一张图，
-     按较窗口起点的变化画——“% / bp”：价格类右轴 %、收益率左轴 bp（虚线）；“几倍日波动”：变化 ÷ 平常的日波动（sigma_day），
-     一根纵轴。选了哪些记在浏览器里和网址的 ?cmp= 里；颜色跟着变量走（拿掉别的变量不会改它的颜色）；
-     第一次打开（没选过）放“谁动了”的前 3 名。所有线用共用时间格。
+   - 对比视图，两种方式（S.cmode）：
+     · 双轴（dual，默认；2026-11-07 用户要求，借鉴作者的 FinCharts）：左右各一个变量，各用各的纵轴、画实际值（VIX 看点数、
+       美债看 %），纵轴文字和线同色（左蓝右橙）；每根轴可以反转（VIX 对标普这种反向关系反转后同向）。点标签先填左轴、再填右轴，
+       两边都有时换掉右轴。图下是两者 5 分钟变化的同期相关、领先滞后（/api/macro/pair，拖选一段只算那一段）。
+       选了什么记在浏览器里和网址的 ?dual=左,右&inv=l|r|lr 里；第一次打开放“谁动了”的前 2 名。
+     · 多变量（multi；2026-10-31 用户要求）：自己点选几个变量（最多 8 个）放进一张图，按较窗口起点的变化画——
+       “% / bp”：价格类右轴 %、收益率左轴 bp（虚线）；“几倍日波动”：变化 ÷ 平常的日波动（sigma_day），一根纵轴。
+       选了哪些记在浏览器里和网址的 ?cmp= 里；颜色跟着变量走（拿掉别的变量不会改它的颜色）；第一次打开（没选过）放“谁动了”的前 3 名。
+     所有线用共用时间格。
    - 收益率曲线：/api/macro/curve?days=180（日线）。
    接口返回的图表时间已经加上本地时区偏移（按 UTC 显示即本地墙上时间）。
    只用 textContent / DOM 接口写文字（名称、代码都可能来自配置）。 */
@@ -44,13 +47,21 @@
     slots: [],        // 所有小图共用的时间格（升序，本地墙上时间的“UTC 秒”）
     sel: null,        // 拖选的时间段 {from, to}（时间格）
     layout: "grid",
-    charts: [],       // 小图 {chart, series, box, item, values, times, marks, hover}
+    charts: [],       // 小图 {chart, series, box, item, values, times, hover}
     overlay: [],      // 对比图 {chart, box, lines, axis}
     cmp: [],          // 对比图里的变量（key，按加入的顺序）
     cmpSlot: {},      // key → 颜色序号（0–7）：颜色跟着变量走
     cmpTouched: false,  // 读者自己选过（或网址 / 浏览器里有记录）：不再自动放“谁动了”的前几名
     norm: "raw",      // 对比图的纵轴：raw = % / bp，sigma = 几倍日波动
+    cmode: "dual",    // 对比方式：dual = 双轴（实际值），multi = 多变量（较起点）
+    dual: { left: null, right: null },   // 双轴：左右各一个变量的 key
+    inv: { left: false, right: false },  // 双轴：反转纵轴
+    dualTouched: false,  // 双轴读者自己选过：不再自动放“谁动了”的前 2 名
+    pair: null,       // /api/macro/pair 的结果（双轴下面的相关、领先滞后）
+    pairQuery: null,
+    pairSeq: 0,
     curveCharts: [],
+    seriesSeq: 0,
     active: null,     // 鼠标所在的小图（十字线从它同步到其他图）
     moversSeq: 0
   };
@@ -170,14 +181,6 @@
     return lo;
   }
 
-  function nearest(times, t) {
-    if (!times.length) return null;
-    var i = lowerBound(times, t);
-    if (i <= 0) return times[0];
-    if (i >= times.length) return times[times.length - 1];
-    return (t - times[i - 1] <= times[i] - t) ? times[i - 1] : times[i];
-  }
-
   /** t 时刻的点（或之前最近一个点）的时间；t 之前没有点、或最近的点隔了一个空档（那时没在交易）时 undefined。 */
   function pointAt(o, t) {
     if (o.values.hasOwnProperty(t)) return t;
@@ -242,20 +245,187 @@
     return Math.max(3 * step, 20 * 60);
   }
 
-  /** slots = 共用时间格（空档留空、断线）；joined（拼接的图）传它自己的点，不留空、直接接上。 */
-  function seriesData(values, slots, joined) {
-    if (joined) {
-      return slots.filter(function (t) { return values.hasOwnProperty(t); })
-                  .map(function (t) { return { time: t, value: values[t] }; });
+  // ───── ECharts 公共（趋势小图、对比图） ─────
+
+  var EC = window.echarts;
+  var BREAK_MAX_TOTAL = 12;  // 所有断轴的缝合起来最多占横轴的百分之几（一个月的窗口有二三十道缝）
+
+  function ms(t) { return t * 1000; }
+
+  /** 颜色加透明度：#rgb / #rrggbb / rgb(…) → rgba(…)；认不出的原样返回。 */
+  function alpha(color, a) {
+    var s = String(color || "").trim(), m;
+    if ((m = /^#([0-9a-f]{3})$/i.exec(s))) s = "#" + m[1].split("").map(function (h) { return h + h; }).join("");
+    if ((m = /^#([0-9a-f]{6})$/i.exec(s))) {
+      var n = parseInt(m[1], 16);
+      return "rgba(" + ((n >> 16) & 255) + "," + ((n >> 8) & 255) + "," + (n & 255) + "," + a + ")";
     }
-    var gap = gapSeconds(), out = [], last = null;
+    if ((m = /^rgba?\(([^)]+)\)$/i.exec(s))) return "rgba(" + m[1].split(",").slice(0, 3).join(",") + "," + a + ")";
+    return s;
+  }
+
+  function esc(s) {
+    return String(s).replace(/[&<>"']/g, function (ch) {
+      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch];
+    });
+  }
+
+  /** 断轴：相邻两个点隔得比 gapSeconds() 还久（都没交易：夜里、周末、午休）就压成一条窄缝（ECharts 6 的 xAxis.breaks）。
+      缝的宽度按道数分：合起来不超过横轴的 BREAK_MAX_TOTAL%，一道最宽 0.8%。 */
+  function breaksOf(times) {
+    var gap = gapSeconds(), out = [];
+    for (var i = 1; i < times.length; i++) {
+      if (times[i] - times[i - 1] > gap) out.push({ start: ms(times[i - 1]), end: ms(times[i]) });
+    }
+    var w = Math.min(0.8, BREAK_MAX_TOTAL / Math.max(1, out.length));
+    out.forEach(function (b) { b.gap = w.toFixed(2) + "%"; });
+    return out;
+  }
+
+  /** 日期标签：1 号写“11月”，其余“6日”（和原来的图一致）。v = 毫秒（本地墙上时间按 UTC 记）。 */
+  function dayLabel(v) {
+    var d = new Date(v);
+    return d.getUTCDate() === 1 ? (d.getUTCMonth() + 1) + "月" : d.getUTCDate() + "日";
+  }
+
+  function hhmm(v) { var d = new Date(v); return pad(d.getUTCHours()) + ":" + pad(d.getUTCMinutes()); }
+
+  /** 横轴标签放在哪：自己挑（ECharts 在断轴的横轴上自动挑的刻度太稀，小图上常常只剩一个）。
+      窗口超过 36 小时：每天第一个点标日期；短窗口：每天第一个点标日期，其余每隔 step 小时的第一个点标时刻。
+      返回 {values: [毫秒], days: {毫秒: 1}}（days = 标日期的那些）。 */
+  function labelTicks(times, small) {
+    var out = [], days = {}, prevDay = null, prevBucket = null;
+    if (!times.length) return { values: out, days: days };
+    var long = times[times.length - 1] - times[0] > 36 * 3600;
+    var step = (small ? 4 : 3) * 3600;
+    times.forEach(function (t, i) {
+      var day = Math.floor(t / 86400), bucket = Math.floor(t / step);
+      if (prevDay !== null && day !== prevDay) { out.push(ms(t)); days[ms(t)] = 1; }
+      else if (!long && i > 0 && bucket !== prevBucket) out.push(ms(t));
+      prevDay = day;
+      prevBucket = bucket;
+    });
+    return { values: out, days: days };
+  }
+
+  function baseOption() {
+    return { useUTC: true, animation: false, backgroundColor: "transparent",
+             textStyle: { fontFamily: getComputedStyle(document.body).fontFamily } };
+  }
+
+  function timeAxis(c, times, small) {
+    var ticks = labelTicks(times, small);
+    return {
+      type: "time", min: ms(times[0]), max: ms(times[times.length - 1]),
+      breaks: breaksOf(times),
+      breakArea: { expandOnClick: false, zigzagAmplitude: 0, zigzagZ: 200,
+                   itemStyle: { color: alpha(c.muted, 0.08), borderColor: "none", opacity: 1 } },
+      axisLine: { lineStyle: { color: c.border } }, axisTick: { show: false }, splitLine: { show: false },
+      axisLabel: { color: c.muted, fontSize: small ? 10 : 11, hideOverlap: true, customValues: ticks.values,
+                   formatter: function (v) { return ticks.days[v] ? dayLabel(v) : hhmm(v); } },
+      axisPointer: { label: { show: !small, backgroundColor: c.muted,
+                              formatter: function (p) { return wall(Math.round(p.value / 1000), true); } } }
+    };
+  }
+
+  /** 纵轴。o = {position, color, inverse, fmt, min, max, small, split, show} */
+  function valueAxis(c, o) {
+    return {
+      type: "value", position: o.position || "right", inverse: !!o.inverse, scale: true, show: o.show !== false,
+      min: o.min, max: o.max,
+      axisLine: { show: false }, axisTick: { show: false },
+      splitLine: { show: o.split !== false, lineStyle: { color: c.border } },
+      axisLabel: { color: o.color || c.muted, fontSize: o.small ? 10 : 11, formatter: o.fmt,
+                   showMinLabel: false, showMaxLabel: false },
+      axisPointer: { label: { backgroundColor: o.color || c.muted, formatter: function (p) { return o.fmt(p.value); } } }
+    };
+  }
+
+  /** 纵轴范围：数据的最低 / 最高，再把 extra（窗口起点、0）包进来，上下各留 8%。 */
+  function bounds(vals, extra) {
+    var lo = Infinity, hi = -Infinity;
+    vals.concat(extra || []).forEach(function (v) {
+      if (v !== null && v !== undefined && isFinite(v)) { lo = Math.min(lo, v); hi = Math.max(hi, v); }
+    });
+    if (!isFinite(lo)) return {};
+    var pad8 = (hi - lo) * 0.08 || Math.abs(hi) * 0.002 || 1;
+    return { min: lo - pad8, max: hi + pad8 };
+  }
+
+  /** 一条线的点 [[毫秒, 值]]。slots = 这张图的时间格（升序）：这条线没点、别的线有点的格子算“留空”，
+      两点之间有留空的格子且隔得比 gapSeconds() 久就插一个 null 断开（它没交易、别的在交易）；
+      大家都没交易的段交给断轴，线直接接上。 */
+  function lineData(values, slots) {
+    var gap = gapSeconds(), out = [], last = null, hole = false;
     slots.forEach(function (t) {
-      if (!values.hasOwnProperty(t)) { out.push({ time: t }); return; }  // 没有点的格子留空
-      if (last !== null && t - last.time > gap) last.color = CLEAR;      // 空档：从上一个点出发的那段不画
-      last = { time: t, value: values[t] };
-      out.push(last);
+      if (!values.hasOwnProperty(t)) { hole = true; return; }
+      if (last !== null && hole && t - last > gap) out.push([ms(last + 1), null]);
+      out.push([ms(t), values[t]]);
+      last = t;
+      hole = false;
     });
     return out;
+  }
+
+  /** 拖选的时段画在这条空的线上（markArea，跟着缩放走）。 */
+  function selSeries(c) {
+    return { id: "sel", type: "line", data: [], silent: true, symbol: "none", tooltip: { show: false },
+             markArea: { silent: true, itemStyle: { color: alpha(c.accent, 0.12) }, data: [] } };
+  }
+
+  function ecMake(o) {
+    o.chart = EC.init(o.box, null, { renderer: "canvas" });
+    if (window.ResizeObserver) {
+      o.ro = new ResizeObserver(function () { try { o.chart.resize(); } catch (e) { /* 已经销毁 */ } });
+      o.ro.observe(o.box);
+    }
+    return o.chart;
+  }
+
+  /** t 时刻这条线的值（t 那一格，或之前最近的一格；隔了一个空档就算没交易）。 */
+  function valueAt(values, times, t) {
+    if (values.hasOwnProperty(t)) return values[t];
+    var i = lowerBound(times, t) - 1;
+    if (i < 0 || t - times[i] > gapSeconds()) return null;
+    return values[times[i]];
+  }
+
+  /** 对比图的提示框：时间 + 每条线的读数（readout(l, t) 给文字）。 */
+  function cmpTooltip(c, o, readout) {
+    return {
+      trigger: "axis", confine: true, backgroundColor: c.panel, borderColor: c.border,
+      textStyle: { color: c.text, fontSize: 12 }, axisPointer: { type: "cross", crossStyle: { color: c.muted } },
+      formatter: function (params) {
+        var p = Array.isArray(params) ? params[0] : params;
+        if (!p) return "";
+        var t = Math.round(p.axisValue / 1000);
+        var rows = o.lines.filter(function (l) { return l.val !== null; }).map(function (l) {
+          return '<div><span style="display:inline-block;width:10px;height:2px;margin-right:6px;vertical-align:middle;background:' +
+                 l.color + '"></span>' + esc(l.label) + "　<b>" + esc(readout(l, t)) + "</b></div>";
+        });
+        return '<div style="color:' + c.muted + ';margin-bottom:2px">' + esc(wall(t, true)) + "</div>" + rows.join("");
+      }
+    };
+  }
+
+  /** 对比图底下的缩放滑块（看局部）；图上拖一段仍是“只算这一段”。 */
+  function zoomSlider(c, mode) {
+    return [{ type: "slider", xAxisIndex: 0, filterMode: mode || "none", height: 16, bottom: 6, showDetail: false,
+              borderColor: c.border, backgroundColor: "transparent", fillerColor: alpha(c.accent, 0.12),
+              handleStyle: { color: c.panel, borderColor: c.muted }, moveHandleStyle: { color: alpha(c.muted, 0.3) },
+              dataBackground: { lineStyle: { color: c.muted, opacity: 0.5 }, areaStyle: { color: alpha(c.muted, 0.08) } },
+              selectedDataBackground: { lineStyle: { color: c.accent }, areaStyle: { color: alpha(c.accent, 0.12) } },
+              textStyle: { color: c.muted } }];
+  }
+
+  /** 对比图的时间格：只取图上这几个变量的点（并集）。共用时间格里有比特币这种周末也交易的，一个月的窗口画两只股票时
+      每个周末都留一大段空白（2026-11-07 用户反馈）；只取自己的点，都没交易的周末、夜里在横轴上直接省掉（图表库按点的顺序排）。 */
+  function cmpSlots(items) {
+    var set = {};
+    items.forEach(function (it) {
+      (it.points || []).concat(it.fill || []).forEach(function (p) { set[p[0]] = 1; });
+    });
+    return Object.keys(set).map(Number).sort(function (a, b) { return a - b; });
   }
 
   /** 变量的点 {t: v}、升序时间；fill（期货折算）的点也并进来，implied 记下哪些时间是折算的。 */
@@ -268,25 +438,15 @@
     return { values: values, times: times, implied: implied };
   }
 
-  /** 窗口里的异动画成箭头；only = 只画这个代码的（持仓的小图只标自己的异动）。 */
-  function alertMarkers(times, c, withText, only, skip) {
-    var out = [];
-    ((S.series && S.series.alerts) || []).forEach(function (a) {
-      if (only && a.symbol !== only) return;
-      if (skip && skip[a.id]) return;
-      var t = nearest(times, a.t);  // 标记要落在已有的数据点上
-      if (t === null || Math.abs(t - a.t) > gapSeconds()) return;  // 那时这个变量没在交易：不把箭头挪到几小时外
-      var up = a.direction > 0;
-      out.push({ time: t, position: up ? "belowBar" : "aboveBar", color: up ? c.up : c.down,
-                 shape: up ? "arrowUp" : "arrowDown", size: withText ? 1 : 0.8, id: "alert-" + a.id,
-                 text: withText ? (a.name || a.symbol) : "", alertId: a.id });
-    });
-    out.sort(function (x, y) { return x.time - y.time; });
-    return out;
-  }
-
+  /** 释放图表：ECharts 的实例是 dispose()，Lightweight Charts（收益率曲线）是 remove()——只调 dispose 时曲线图从不释放。 */
   function destroy(list) {
-    list.forEach(function (o) { try { o.chart.remove(); } catch (e) { /* 已经移除 */ } });
+    list.forEach(function (o) {
+      try { if (o.ro) o.ro.disconnect(); } catch (e) { /* 已经断开 */ }
+      try {
+        if (typeof o.chart.dispose === "function") o.chart.dispose();
+        else if (typeof o.chart.remove === "function") o.chart.remove();
+      } catch (e) { /* 已经销毁 */ }
+    });
     list.length = 0;
   }
 
@@ -319,17 +479,7 @@
       gridBox.appendChild(sec);
       g.items.forEach(function (it) { grid.appendChild(card(it, c)); });
     });
-    refit(S.charts);
-  }
-
-  /** autoSize 要等卡片插进页面、量过尺寸才准：下一帧再对齐一次横轴、画选区。 */
-  function refit(list) {
-    list.forEach(function (o) { o.chart.timeScale().fitContent(); });
     paintBands();
-    setTimeout(function () {
-      list.forEach(function (o) { try { o.chart.timeScale().fitContent(); } catch (e) { /* 已经移除 */ } });
-      paintBands();
-    }, 80);
   }
 
   function card(it, c) {
@@ -345,12 +495,6 @@
         ? "窗口不全在美股盘中：换成盘前盘后也交易的 " + it.symbol + "（美东 04:00–20:00），数值是 ETF 的价格"
         : "窗口不全在美股盘中：股指换成 24 小时交易的期货";
       head.appendChild(tag);
-    }
-    if (it.compress) {
-      var st = el("span", "tag", "交易时段");
-      st.title = "这个变量只在交易时段有数据（工作日每天约 " + (it.hours_per_day || "?") + " 小时）：省掉夜里、周末的空档，" +
-                 "前一段收盘直接接下一段开盘，所以横轴和其他图不对齐";
-      head.appendChild(st);
     }
     var vals = el("span", "tr-vals");
     var cur = el("span", "tr-val", fmtValue(it.value, it.kind));
@@ -368,7 +512,7 @@
     cb.type = "button";
     cb.setAttribute("data-cmp-key", it.key);
     cmpButtonState(cb, it.key);
-    cb.addEventListener("click", function () { toggleCmp(it.key); });
+    cb.addEventListener("click", function () { pickCmp(it.key); });
     sub.appendChild(cb);
     var hover = el("span", "tr-hover", "");
     sub.appendChild(hover);
@@ -380,46 +524,46 @@
     }
     var chartBox = el("div", "tr-chart");
     box.appendChild(chartBox);
-    if (!LW) { message(chartBox, "图表库没有加载", "刷新页面再试", true); return box; }
+    if (!EC) { message(chartBox, "图表库没有加载", "刷新页面再试", true); return box; }
 
     var pv = pointsOf(it), real = {};
     it.points.forEach(function (p) { real[p[0]] = p[1]; });
-    var joined = !!it.compress;
-    var o = { box: chartBox, item: it, values: pv.values, times: pv.times, implied: pv.implied, hover: hover, marks: [],
-              joined: joined, axis: joined ? pv.times : S.slots };
-    var lineColor = c[ud(it.change, it.unit) === "flat" ? "muted" : ud(it.change, it.unit)] || c.accent;
+    var o = { box: chartBox, item: it, values: pv.values, times: pv.times, implied: pv.implied, hover: hover, axis: pv.times };
+    var dir = ud(it.change, it.unit), lineColor = c[dir === "flat" ? "muted" : dir] || c.accent;
     var all = pv.times.map(function (t) { return pv.values[t]; });
-    if (it.base !== null && it.base !== undefined) all.push(it.base);
-    var digits = axisDigits(all, it.kind);
-    var opts = chartOptions(c, it.unit, true);
-    // 纵轴不带 $（窄），收益率带 %
-    opts.localization = { priceFormatter: function (v) { return fmtValue(v, it.kind === "price" ? "level" : it.kind, digits); } };
-    o.chart = LW.createChart(chartBox, opts);
-    var fmt = { type: "price", precision: digits, minMove: Math.pow(10, -digits) };
-    o.series = o.chart.addSeries(LW.LineSeries, {
-      color: lineColor, lineWidth: 2, priceFormat: fmt,
-      priceLineVisible: false, lastValueVisible: false, crosshairMarkerRadius: 3, autoscaleInfoProvider: including(it.base)
-    });
-    // 拼接的图：折算的点（一般不会有）也并进同一条线
-    o.series.setData(joined ? seriesData(pv.values, pv.times, true) : seriesData(real, S.slots));
-    if (!joined && it.fill && it.fill.length) {
+    var digits = axisDigits(all.concat(it.base !== null && it.base !== undefined ? [it.base] : []), it.kind);
+    var axisKind = it.kind === "price" ? "level" : it.kind;  // 纵轴不带 $（窄），收益率带 %
+    var fmt = function (v) { return fmtValue(v, axisKind, digits); };
+    var b = bounds(all, [it.base]);
+    var series = [{
+      type: "line", data: lineData(real, pv.times), showSymbol: false, symbol: "circle", symbolSize: 5,
+      lineStyle: { width: 1.6, color: lineColor }, itemStyle: { color: lineColor }, emphasis: { disabled: true },
+      areaStyle: { origin: "start", color: new EC.graphic.LinearGradient(0, 0, 0, 1, [
+        { offset: 0, color: alpha(lineColor, 0.28) }, { offset: 1, color: alpha(lineColor, 0.02) }]) },
+      markLine: it.base !== null && it.base !== undefined ? {  // 窗口起点
+        silent: true, symbol: ["none", "none"], label: { show: false },
+        lineStyle: { type: "dashed", color: c.muted, width: 1 }, data: [{ yAxis: it.base }] } : undefined
+    }];
+    if (it.fill && it.fill.length) {  // 收益率没有数据的时段按期货折算：同色虚线
       var fv = {};
       it.fill.forEach(function (p) { fv[p[0]] = p[1]; });
-      var fs = o.chart.addSeries(LW.LineSeries, {
-        color: lineColor, lineWidth: 1, lineStyle: LW.LineStyle.Dashed, priceLineVisible: false, lastValueVisible: false,
-        crosshairMarkerVisible: false, priceFormat: fmt, autoscaleInfoProvider: including(it.base)
-      });
-      fs.setData(seriesData(fv, S.slots));
+      series.push({ type: "line", data: lineData(fv, pv.times), showSymbol: false, silent: true, emphasis: { disabled: true },
+                    lineStyle: { width: 1, type: "dashed", color: lineColor }, itemStyle: { color: lineColor } });
       var note = el("div", "tr-proxy", "虚线：收益率没有数据的时段，按 " + it.proxy + " 期货折算" +
                     (it.beta_bp !== null && it.beta_bp !== undefined ? "（期货涨 1% ≈ " + fmtChange(it.beta_bp, "bp", 1) + "）" : ""));
       box.appendChild(note);
     }
-    if (it.base !== null && it.base !== undefined) {
-      o.series.createPriceLine({ price: it.base, color: c.muted, lineWidth: 1, lineStyle: LW.LineStyle.Dashed,
-                                 axisLabelVisible: false, title: "" });  // 窗口起点
-    }
-    o.marks = alertMarkers(pv.times, c, false, it.holding ? it.symbol : null);
-    if (o.marks.length && LW.createSeriesMarkers) LW.createSeriesMarkers(o.series, o.marks);
+    series.push(selSeries(c));
+    ecMake(o);
+    var opt = baseOption();
+    opt.grid = { left: 4, right: 4, top: 8, bottom: 2, containLabel: true };
+    opt.tooltip = { trigger: "axis", showContent: false, axisPointer: { type: "line", lineStyle: { color: c.muted, width: 1 } } };
+    opt.xAxis = timeAxis(c, pv.times, true);
+    opt.yAxis = valueAxis(c, { position: "right", fmt: fmt, min: b.min, max: b.max, small: true });
+    opt.series = series;
+    o.chart.setOption(opt);
+    // 宏观页的图（趋势小图、对比图）都不画异动箭头（2026-11-07 用户要求：箭头盖住走势，图上哪里异动一目了然）；
+    // 异动列在右侧“窗口里的异动”里
     wireCrosshair(o);
     wireSelect(o);
     S.charts.push(o);
@@ -431,56 +575,61 @@
     if (!o.hover) return;
     if (t === null || t === undefined) { o.hover.textContent = ""; return; }
     var at = pointAt(o, t);
-    if (at === undefined) { o.hover.textContent = wall(t) + " 没有交易"; return; }
+    // 窗口跨过一天（24 小时、5 天、1 个月）时带上月-日：只写时分的话每天都是同样的“10:35”，看不出是哪一天
+    var d = S.series, withDate = !!d && !sameDay(d.start_local, d.end_local);
+    if (at === undefined) { o.hover.textContent = wall(t, withDate) + " 没有交易"; return; }
     var v = o.values[at];
-    o.hover.textContent = wall(at) + " " + fmtValue(v, o.item.kind) + " " + fmtChange(changeOf(o.item, v), o.item.unit) +
+    o.hover.textContent = wall(at, withDate) + " " + fmtValue(v, o.item.kind) + " " + fmtChange(changeOf(o.item, v), o.item.unit) +
                           (o.implied && o.implied[at] ? "（期货折算）" : "");
   }
 
+  /** 十字线联动：按时间同步，不用 echarts.connect（它传的是“第几个点”，各图点数不同、横轴范围不同，审查发现点少的图收不到、
+      越过别的图最后一个点时读数停在旧值、没交易的图被吸到最近的点上、“没有交易”永远出不来）。
+      鼠标所在的图把横坐标换成时间（不吸附），每张图自己算读数（showHover：没交易就写“没有交易”），能落在点上的图画十字线。 */
+  var hoverFrame = null, hoverReq = null;
+  function syncHover(src, t) {
+    hoverReq = { src: src, t: t };
+    if (hoverFrame !== null) return;
+    hoverFrame = requestAnimationFrame(function () {
+      hoverFrame = null;
+      var q = hoverReq;
+      S.charts.forEach(function (x) {
+        showHover(x, q.t);
+        if (x === q.src) return;
+        var at = q.t === null ? undefined : pointAt(x, q.t);
+        try {
+          if (at === undefined) { x.chart.dispatchAction({ type: "hideTip" }); return; }
+          var px = x.chart.convertToPixel({ xAxisIndex: 0 }, ms(at));
+          if (px === null || px === undefined || !isFinite(px)) { x.chart.dispatchAction({ type: "hideTip" }); return; }
+          x.chart.dispatchAction({ type: "showTip", x: px, y: (x.box.clientHeight || 120) / 2 });
+        } catch (err) { /* 已经销毁 */ }
+      });
+    });
+  }
+
   function wireCrosshair(o) {
-    o.box.addEventListener("mouseenter", function () { S.active = o; });
-    o.box.addEventListener("mouseleave", function () {
-      if (S.active !== o) return;
-      S.active = null;
-      S.charts.forEach(function (x) {
-        if (x !== o) x.chart.clearCrosshairPosition();
-        showHover(x, null);
-      });
+    var zr = o.chart.getZr();
+    zr.on("mousemove", function (e) {
+      if (!o.chart.containPixel({ gridIndex: 0 }, [e.offsetX, e.offsetY])) { syncHover(o, null); return; }
+      var v = o.chart.convertFromPixel({ xAxisIndex: 0 }, e.offsetX);
+      syncHover(o, v !== null && v !== undefined && isFinite(v) ? Math.round(v / 1000) : null);
     });
-    o.chart.subscribeCrosshairMove(function (p) {
-      if (S.active !== o) return;  // 只从鼠标所在的那张图往外同步（setCrosshairPosition 也会触发这个事件）
-      var t = p && p.time;
-      S.charts.forEach(function (x) {
-        if (t === undefined || t === null) {
-          if (x !== o) x.chart.clearCrosshairPosition();
-          showHover(x, null);
-          return;
-        }
-        if (x !== o) {
-          // 共用时间格的图：十字线放在 t 那一格；拼接的图只有自己的点，放在 t 之前最近的那个点上
-          var at = pointAt(x, t);
-          if (at === undefined) x.chart.clearCrosshairPosition();
-          else x.chart.setCrosshairPosition(x.values[at], x.joined ? at : t, x.series);
-        }
-        showHover(x, t);
-      });
-    });
+    zr.on("globalout", function () { syncHover(o, null); });
   }
 
   // ───── 拖选一段：只算这一段谁动了 ─────
 
-  /** 图上 x 坐标 → 时间。横轴是第几个点（逻辑下标），按这张图自己的横轴（共用时间格或拼接图自己的点）换算。 */
-  function slotAt(o, x) {
-    var axis = o.axis || S.slots;
+  /** 离 t 最近的一格（这张图自己的时间格 o.axis）。 */
+  function nearestSlot(axis, t) {
     if (!axis.length) return null;
-    var lg = o.chart.timeScale().coordinateToLogical(x);
-    if (lg === null || lg === undefined) return null;
-    var i = Math.max(0, Math.min(axis.length - 1, Math.round(lg)));
-    return axis[i];
+    var i = lowerBound(axis, t);
+    if (i <= 0) return axis[0];
+    if (i >= axis.length) return axis[axis.length - 1];
+    return t - axis[i - 1] <= axis[i] - t ? axis[i - 1] : axis[i];
   }
 
   /** 选区在这张图横轴上的下标 [i1, i2]：起点取 >= from 的第一个点，终点取 <= to 的最后一个点。
-      拼接的图在选区里一个点都没有（选区落在它没交易的时段）时 null，不画选区。 */
+      这张图在选区里一个点都没有（选区落在它没交易的时段）时 null，不画选区。 */
   function bandIndex(o, from, to) {
     var axis = o.axis || S.slots;
     if (!axis.length) return null;
@@ -489,76 +638,57 @@
     return [i1, i2];
   }
 
-  function band(o, cls) {
-    var b = o.box.querySelector("." + cls);
-    if (!b) { b = el("div", "sel-band " + cls); o.box.appendChild(b); }
-    return b;
-  }
-
-  function placeBand(b, x1, x2) {
-    b.style.left = Math.min(x1, x2) + "px";
-    b.style.width = Math.max(1, Math.abs(x2 - x1)) + "px";
-    b.classList.remove("hidden");
+  /** 画（或清掉）一张图上的选区：from / to 是时间（秒），null = 清掉。 */
+  function selArea(o, from, to) {
+    var data = from === null || from === undefined ? [] : [[{ xAxis: ms(from) }, { xAxis: ms(to) }]];
+    try { o.chart.setOption({ series: [{ id: "sel", markArea: { data: data } }] }); } catch (e) { /* 已经销毁 */ }
   }
 
   function paintBands() {
     S.charts.concat(S.overlay).forEach(function (o) {
-      var b = o.box.querySelector(".sel-keep");
-      if (!S.sel) { if (b) b.classList.add("hidden"); return; }
-      var ix = bandIndex(o, S.sel.from, S.sel.to);
-      if (!ix) { if (b) b.classList.add("hidden"); return; }
-      var ts = o.chart.timeScale();
-      var x1 = ts.logicalToCoordinate(ix[0]), x2 = ts.logicalToCoordinate(ix[1]);
-      if (x1 === null || x2 === null) return;
-      placeBand(band(o, "sel-keep"), x1, x2);
+      var ix = S.sel ? bandIndex(o, S.sel.from, S.sel.to) : null;
+      if (!ix) { selArea(o, null); return; }
+      selArea(o, o.axis[ix[0]], o.axis[ix[1]]);
     });
   }
 
+  /** 在图上按住鼠标拖一段：只算这一段谁动了（相关也是）。坐标换成时间用 ECharts 的 convertFromPixel（断轴、缩放都算进去）。 */
   function wireSelect(o) {
     var start = null;
-    function relX(e) {
+    function rel(e) {
       var r = o.box.getBoundingClientRect();
-      var w = o.chart.timeScale().width();
-      return Math.max(0, Math.min(w, e.clientX - r.left));
+      return [e.clientX - r.left, e.clientY - r.top];
+    }
+    function tAt(x) {
+      var v = o.chart.convertFromPixel({ xAxisIndex: 0 }, x);
+      return v === null || v === undefined || !isFinite(v) ? null : nearestSlot(o.axis, v / 1000);
     }
     function move(e) {
       if (!start) return;
-      var x = relX(e);
+      var x = rel(e)[0];
       if (Math.abs(x - start.x) < 4) return;
-      placeBand(band(o, "sel-drag"), start.x, x);
+      var t2 = tAt(x);
+      if (start.t !== null && t2 !== null) selArea(o, Math.min(start.t, t2), Math.max(start.t, t2));
     }
     function up(e) {
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", up);
       if (!start) return;
-      var s = start, x = relX(e);
+      var s = start, x = rel(e)[0];
       start = null;
-      var b = o.box.querySelector(".sel-drag");
-      if (b) b.classList.add("hidden");
-      if (Math.abs(x - s.x) < 4) { clickAt(o, x); return; }
-      var t2 = slotAt(o, x);
-      if (s.t === null || t2 === null || t2 === s.t) return;
+      if (Math.abs(x - s.x) < 4) { paintBands(); return; }  // 单击：不做什么（拖动才是选时段）
+      var t2 = tAt(x);
+      if (s.t === null || t2 === null || t2 === s.t) { paintBands(); return; }
       select(Math.min(s.t, t2), Math.max(s.t, t2));
     }
     o.box.addEventListener("pointerdown", function (e) {
       if (e.button !== 0 || e.pointerType === "touch") return;  // 触屏上拖动留给页面滚动
-      var x = relX(e);
-      start = { x: x, t: slotAt(o, x) };
+      var p = rel(e);
+      if (!o.chart.containPixel({ gridIndex: 0 }, p)) return;  // 缩放滑块、坐标轴上按下不算
+      start = { x: p[0], t: tAt(p[0]) };
       window.addEventListener("pointermove", move);
       window.addEventListener("pointerup", up);
     });
-  }
-
-  /** 单击：离异动标记 8 像素以内就打开那条异动。 */
-  function clickAt(o, x) {
-    var best = null, bestD = 9;
-    (o.marks || []).forEach(function (m) {
-      var mx = o.chart.timeScale().timeToCoordinate(m.time);
-      if (mx === null) return;
-      var dd = Math.abs(mx - x);
-      if (dd < bestD) { bestD = dd; best = m; }
-    });
-    if (best) window.location.href = "/alerts/" + encodeURIComponent(best.alertId);
   }
 
   function select(from, to) {
@@ -609,18 +739,53 @@
       T.store.set("tsen.macro.cmp", S.cmp.length ? S.cmp.join(",") : "");
       T.store.set("tsen.macro.cmpslots", S.cmp.length ? JSON.stringify(S.cmpSlot) : null);
       T.store.set("tsen.macro.norm", S.norm === "sigma" ? "sigma" : null);
+      T.store.set("tsen.macro.cmode", S.cmode === "multi" ? "multi" : null);
+      T.store.set("tsen.macro.dual", dualParam());
+      T.store.set("tsen.macro.inv", invParam() || null);
     }
     try {
       var params = new URLSearchParams(window.location.search);
       if (S.cmp.length) params.set("cmp", S.cmp.join(",")); else params.delete("cmp");
       if (S.norm === "sigma") params.set("norm", "sigma"); else params.delete("norm");
+      if (S.cmode === "multi") params.set("cmode", "multi"); else params.delete("cmode");
+      // 双轴清空过是 ""：也要写成 ?dual=（不写的话网址里只剩 ?cmp=，刷新后 loadCmp 按老链接打开成多变量）
+      var dp = dualParam();
+      if (dp !== null) params.set("dual", dp); else params.delete("dual");
+      if (invParam()) params.set("inv", invParam()); else params.delete("inv");
       var qs = params.toString();
       window.history.replaceState(null, "", window.location.pathname + (qs ? "?" + qs : "") + window.location.hash);
     } catch (e) { /* 老浏览器：不改网址 */ }
   }
 
+  /** 网址 / 浏览器里记的双轴：“左,右”（空的一边留空）；都空：读者清空过（""），从没选过：null。 */
+  function dualParam() {
+    if (!S.dual.left && !S.dual.right) return S.dualTouched ? "" : null;
+    return (S.dual.left || "") + "," + (S.dual.right || "");
+  }
+
+  function invParam() { return (S.inv.left ? "l" : "") + (S.inv.right ? "r" : ""); }
+
   function loadCmp() {
     var params = new URLSearchParams(window.location.search);
+    // 方式：网址写了 cmode 就用它；网址里只写了双轴（?dual=）或只写了多变量（?cmp=，老链接）的，按链接本身；都没有才看浏览器记的
+    var cm = params.get("cmode") ||
+      (params.get("dual") !== null ? "dual" : params.get("cmp") !== null ? "multi" : (T.store ? T.store.get("tsen.macro.cmode") : null));
+    S.cmode = cm === "multi" ? "multi" : "dual";
+    var dual = params.get("dual");
+    if (dual === null && T.store) dual = T.store.get("tsen.macro.dual");
+    if (dual !== null && dual !== undefined) {
+      S.dualTouched = true;
+      var lr = String(dual).split(",");
+      S.dual.left = (lr[0] || "").trim() || null;
+      S.dual.right = (lr[1] || "").trim() || null;
+      if (S.dual.right === S.dual.left) S.dual.right = null;
+    }
+    // 反转跟着变量走：网址里写了变量（?dual=）就只看网址里的 inv（没写 = 不反转），不拿浏览器里记的套到别的变量上
+    var inv = params.get("inv");
+    if (inv === null && params.get("dual") === null && T.store) inv = T.store.get("tsen.macro.inv");
+    inv = String(inv || "");
+    S.inv.left = inv.indexOf("l") >= 0;
+    S.inv.right = inv.indexOf("r") >= 0;
     var raw = params.get("cmp");
     if (raw === null && T.store) raw = T.store.get("tsen.macro.cmp");
     if (raw !== null && raw !== undefined) {
@@ -640,11 +805,70 @@
   }
 
   function cmpButtonState(btn, key) {
-    var on = S.cmp.indexOf(key) >= 0;
-    btn.textContent = on ? "✓ 对比" : "＋对比";
+    var side = S.cmode === "dual" ? dualSide(key) : null;
+    var on = S.cmode === "dual" ? !!side : S.cmp.indexOf(key) >= 0;
+    btn.textContent = side ? "✓ " + SIDE_NAME[side] : on ? "✓ 对比" : "＋对比";
     btn.classList.toggle("on", on);
-    btn.title = on ? "已在对比图里，点一下拿掉" : "加进对比图（最多 " + MAX_CMP + " 个）";
+    btn.title = S.cmode === "dual"
+      ? (side ? "已在对比图的" + SIDE_NAME[side] + "，点一下拿掉" : "放进双轴对比图（先左轴、再右轴；两边都有时换掉右轴）")
+      : (on ? "已在对比图里，点一下拿掉" : "加进对比图（最多 " + MAX_CMP + " 个）");
     btn.setAttribute("aria-pressed", on ? "true" : "false");
+  }
+
+  // ───── 双轴 ─────
+
+  var SIDES = ["left", "right"];
+  var SIDE_NAME = { left: "左轴", right: "右轴" };
+
+  function dualSide(key) {
+    return S.dual.left === key ? "left" : S.dual.right === key ? "right" : null;
+  }
+
+  /** 左轴蓝、右轴橙（--series-1 / --series-2），纵轴文字和线同色。 */
+  function axisColor(c, side) {
+    var pal = c.series || [];
+    return (side === "left" ? pal[0] || c.accent : pal[1] || c.amber) || c.accent;
+  }
+
+  /** 双轴的点选：已在某一边就拿掉；否则先填左轴、再填右轴，两边都有时换掉右轴。
+      “反转”跟着变量走：一边换了变量或拿掉了，那一边的反转取消（左右互换时反转跟着变量一起换边）。 */
+  function setSide(side, key) {
+    S.dual[side] = key;
+    S.inv[side] = false;
+  }
+
+  function toggleDual(key) {
+    var side = dualSide(key);
+    if (side) {
+      setSide(side, null);
+    } else if (!S.dual.left) {
+      setSide("left", key);
+    } else if (!S.dual.right) {
+      setSide("right", key);
+    } else {
+      setSide("right", key);
+      var it = itemByKey(key);
+      if (T.toast && it) T.toast("右轴换成了“" + it.name + "”");
+    }
+    S.dualTouched = true;
+    cmpChanged();
+  }
+
+  /** “＋对比”、标签、“谁动了”的一行：按当前的对比方式加进去 / 拿掉。 */
+  function pickCmp(key) {
+    if (S.cmode === "dual") {
+      toggleDual(key);
+      var it = itemByKey(key);
+      if (S.layout !== "compare" && T.toast && it && dualSide(key)) {
+        T.toast("已把“" + it.name + "”放进对比图的" + SIDE_NAME[dualSide(key)]);
+      }
+      return;
+    }
+    toggleCmp(key);
+  }
+
+  function cmpCount() {
+    return S.cmode === "dual" ? (S.dual.left ? 1 : 0) + (S.dual.right ? 1 : 0) : S.cmp.length;
   }
 
   /** 选择变了：更新按钮、计数、排行的标记；对比视图开着就重画。 */
@@ -652,7 +876,7 @@
     saveCmp();
     document.querySelectorAll("[data-cmp-key]").forEach(function (b) { cmpButtonState(b, b.getAttribute("data-cmp-key")); });
     var cnt = $("cmp-count");
-    if (cnt) cnt.textContent = S.cmp.length ? " · " + S.cmp.length : "";
+    if (cnt) cnt.textContent = cmpCount() ? " · " + cmpCount() : "";
     if (S.movers) renderMovers();
     if (S.layout === "compare" && S.series) renderCompare();
   }
@@ -676,23 +900,32 @@
     var live = {};
     allItems().forEach(function (it) { live[it.key] = 1; });
     var kept = S.cmp.filter(function (k) { return live[k]; });
-    if (kept.length === S.cmp.length) return;
+    var dualGone = SIDES.filter(function (s) { return S.dual[s] && !live[S.dual[s]]; });
+    if (kept.length === S.cmp.length && !dualGone.length) return;
     setCmp(kept);
+    dualGone.forEach(function (s) { setSide(s, null); });
     saveCmp();
     var cnt = $("cmp-count");
-    if (cnt) cnt.textContent = S.cmp.length ? " · " + S.cmp.length : "";
+    if (cnt) cnt.textContent = cmpCount() ? " · " + cmpCount() : "";
   }
 
   /** 第一次打开（没选过）：放“谁动了”的前 3 名。 */
   function defaultCmp() {
-    if (S.cmpTouched || S.cmp.length || !S.movers || S.sel) return;
+    if (!S.movers || S.sel) return;
     var keys = (S.movers.items || []).filter(function (m) { return m.z !== null && m.z !== undefined; })
-      .slice(0, 3).map(function (m) { return m.key; });
+      .map(function (m) { return m.key; });
     if (!keys.length) return;
-    setCmp(keys);
+    var changed = false;
+    if (!S.cmpTouched && !S.cmp.length) { setCmp(keys.slice(0, 3)); changed = true; }
+    if (!S.dualTouched && !S.dual.left && !S.dual.right) {
+      setSide("left", keys[0]);
+      setSide("right", keys[1] || null);
+      changed = true;
+    }
+    if (!changed) return;
     document.querySelectorAll("[data-cmp-key]").forEach(function (b) { cmpButtonState(b, b.getAttribute("data-cmp-key")); });
     var cnt = $("cmp-count");
-    if (cnt) cnt.textContent = " · " + S.cmp.length;
+    if (cnt) cnt.textContent = cmpCount() ? " · " + cmpCount() : "";
     renderMovers();
     if (S.layout === "compare" && S.series) renderCompare();
   }
@@ -721,17 +954,22 @@
       var row = el("div", "cmp-group");
       row.appendChild(el("span", "cmp-gname", g.name));
       g.items.forEach(function (it) {
-        var on = S.cmp.indexOf(it.key) >= 0, ok = hasData(it);
+        var dual = S.cmode === "dual", side = dual ? dualSide(it.key) : null;
+        var on = dual ? !!side : S.cmp.indexOf(it.key) >= 0, ok = hasData(it);
         var b = el("button", "cmp-chip" + (on ? " on" : ""));
         b.type = "button";
         b.disabled = !ok && !on;
         b.setAttribute("aria-pressed", on ? "true" : "false");
-        b.title = ok ? (on ? "点一下从对比图里拿掉" : "加进对比图") : "这段时间没有数据";
+        b.title = !ok ? "这段时间没有数据"
+          : dual ? (side ? "在" + SIDE_NAME[side] + "，点一下拿掉"
+                         : (!S.dual.left ? "放到左轴" : !S.dual.right ? "放到右轴" : "换掉右轴"))
+                 : (on ? "点一下从对比图里拿掉" : "加进对比图");
         var dot = el("i", "cmp-dot");
-        if (on) dot.style.background = cmpColor(c, it.key);
+        if (on) dot.style.background = dual ? axisColor(c, side) : cmpColor(c, it.key);
         b.appendChild(dot);
         b.appendChild(el("span", "", it.name));
-        b.addEventListener("click", function () { toggleCmp(it.key); });
+        if (side) b.appendChild(el("span", "cmp-side", side === "left" ? "左" : "右"));
+        b.addEventListener("click", function () { pickCmp(it.key); });
         row.appendChild(b);
       });
       box.appendChild(row);
@@ -764,9 +1002,19 @@
   function renderCompare() {
     destroy(S.overlay);
     var c = colors(), box = $("cmp-chart"), legend = $("cmp-legend");
+    document.querySelectorAll("[data-cmode]").forEach(function (b) {
+      b.classList.toggle("on", b.getAttribute("data-cmode") === S.cmode);
+    });
+    document.querySelectorAll("[data-cmode-only]").forEach(function (n) {
+      n.classList.toggle("hidden", n.getAttribute("data-cmode-only") !== S.cmode);
+    });
     renderPicks(c);
     box.textContent = "";
     legend.textContent = "";
+    if (S.cmode === "dual") renderDual(c, box, legend); else renderMulti(c, box, legend);
+  }
+
+  function renderMulti(c, box, legend) {
     var sigma = S.norm === "sigma";
     document.querySelectorAll("[data-norm]").forEach(function (b) {
       b.classList.toggle("on", b.getAttribute("data-norm") === (sigma ? "sigma" : "raw"));
@@ -777,20 +1025,15 @@
               "点上面的标签，把想比较的变量加进来（最多 " + MAX_CMP + " 个）");
       return;
     }
-    if (!LW) { message(box, "图表库没有加载", "刷新页面再试", true); return; }
+    if (!EC) { message(box, "图表库没有加载", "刷新页面再试", true); return; }
     var drawn = items.filter(function (it) { return !sigma || it.sigma_day > 0; });
     var hasLeft = !sigma && drawn.some(function (it) { return it.unit === "bp"; });
     var hasRight = drawn.some(function (it) { return sigma || it.unit !== "bp"; });
-    var opts = chartOptions(c, "%", false);
-    delete opts.localization;  // 两根纵轴单位不同：各用各的 priceFormat
-    opts.leftPriceScale = { visible: hasLeft, borderVisible: false, scaleMargins: { top: 0.12, bottom: 0.1 } };
-    opts.rightPriceScale.visible = hasRight || !hasLeft;
     // 每次重画换一个新的子元素：wireSelect 挂的事件处理跟着旧元素一起丢掉，不会越点越多
     var host = el("div", "cmp-host");
     box.appendChild(host);
-    var o = { box: host, lines: [], marks: [], axis: S.slots };
-    o.chart = LW.createChart(host, opts);
-    var zeroOn = {}, placed = {};
+    var slots = cmpSlots(drawn);
+    var o = { box: host, lines: [], axis: slots };
     // 每条线的数值（较起点的变化，或除以日波动）先算好：两根纵轴的范围要据此对齐 0
     var valuesOf = {}, span = { left: [0, 0], right: [0, 0] };
     items.forEach(function (it) {
@@ -804,9 +1047,20 @@
         span[sc][0] = Math.min(span[sc][0], v);
         span[sc][1] = Math.max(span[sc][1], v);
       });
-      valuesOf[it.key] = { values: values, times: pv.times };
+      valuesOf[it.key] = { values: values, times: Object.keys(values).map(Number).sort(function (a, b) { return a - b; }) };
     });
     var ranges = alignZero(span, hasLeft && hasRight);
+    var yAxes = [], yIndex = {};
+    ["left", "right"].forEach(function (side) {
+      if (side === "left" ? !hasLeft : !(hasRight || !hasLeft)) return;
+      var unitKey = sigma ? "sigma" : side === "left" ? "bp" : "%";
+      var r = ranges[side] || bounds([span[side][0], span[side][1]], [0]);
+      yIndex[side] = yAxes.length;
+      yAxes.push(valueAxis(c, { position: side, min: r.min !== undefined ? r.min : r[0], max: r.max !== undefined ? r.max : r[1],
+                                split: side === "right" || !hasRight,
+                                fmt: function (v) { return fmtNorm(v, unitKey, true); } }));
+    });
+    var series = [], zeroOn = {};
     items.forEach(function (it) {
       var color = cmpColor(c, it.key);
       var bp = !sigma && it.unit === "bp";
@@ -817,7 +1071,8 @@
       sw.style.borderTopStyle = bp ? "dashed" : "solid";
       li.appendChild(sw);
       var tag = tagOf(it);
-      li.appendChild(el("span", "", it.name + (tag && it.name.indexOf(tag) < 0 ? "（" + tag + "）" : "")));
+      var label = it.name + (tag && it.name.indexOf(tag) < 0 ? "（" + tag + "）" : "");
+      li.appendChild(el("span", "", label));
       var val = el("span", "lg-val", "");
       li.appendChild(val);
       var x = el("button", "cmp-x", "×");
@@ -831,41 +1086,322 @@
         val.textContent = "算不出平常的波动（历史太短），没画";
         return;
       }
-      var pv = valuesOf[it.key], values = pv.values;
-      var scaleId = bp ? "left" : "right";
-      var rng = ranges[scaleId];
-      var s = o.chart.addSeries(LW.LineSeries, {
-        color: color, lineWidth: 2, lineStyle: bp ? LW.LineStyle.Dashed : LW.LineStyle.Solid, priceScaleId: scaleId,
-        priceLineVisible: false, lastValueVisible: false, crosshairMarkerRadius: 3,
-        autoscaleInfoProvider: rng ? function () { return { priceRange: { minValue: rng[0], maxValue: rng[1] } }; } : withZero,
-        priceFormat: { type: "custom", minMove: 0.01, formatter: function (v) { return fmtNorm(v, unitKey, true); } }
+      var pv = valuesOf[it.key];
+      var side = bp ? "left" : "right";
+      series.push({
+        type: "line", name: label, yAxisIndex: yIndex[side], data: lineData(pv.values, slots), showSymbol: false,
+        symbolSize: 5, lineStyle: { width: 2, color: color, type: bp ? "dashed" : "solid" }, itemStyle: { color: color },
+        emphasis: { focus: "series" },
+        markLine: zeroOn[side] ? undefined : { silent: true, symbol: ["none", "none"], label: { show: false },
+                                               lineStyle: { type: "dashed", color: c.muted, width: 1 }, data: [{ yAxis: 0 }] }
       });
-      s.setData(seriesData(values, S.slots));
-      if (!zeroOn[scaleId]) {
-        zeroOn[scaleId] = 1;
-        s.createPriceLine({ price: 0, color: c.muted, lineWidth: 1, lineStyle: LW.LineStyle.Dashed, axisLabelVisible: false, title: "" });
-      }
-      // 每条异动画在第一条那时有数据的线上（不是一律画在第一条线上：它可能那时没交易）
-      var mk = alertMarkers(pv.times, c, true, null, placed);
-      if (mk.length) {
-        mk.forEach(function (m) { placed[m.alertId] = 1; });
-        o.marks = o.marks.concat(mk);
-        if (LW.createSeriesMarkers) LW.createSeriesMarkers(s, mk);
-      }
+      zeroOn[side] = 1;
       var last = it.change === null || it.change === undefined ? null : (sigma ? it.change / it.sigma_day : it.change);
       val.textContent = fmtNorm(last, unitKey);
-      o.lines.push({ series: s, item: it, val: val, unitKey: unitKey, last: last });
+      o.lines.push({ item: it, val: val, unitKey: unitKey, last: last, values: pv.values, times: pv.times,
+                     color: color, label: label });
     });
-    o.chart.subscribeCrosshairMove(function (p) {
+    series.push(selSeries(c));
+    ecMake(o);
+    var opt = baseOption();
+    opt.grid = { left: 8, right: 8, top: 14, bottom: 34, containLabel: true };
+    opt.tooltip = cmpTooltip(c, o, function (l, t) { return fmtNorm(valueAt(l.values, l.times, t), l.unitKey); });
+    opt.xAxis = timeAxis(c, slots, false);
+    opt.yAxis = yAxes;
+    opt.dataZoom = zoomSlider(c);
+    opt.series = series;
+    o.chart.setOption(opt);
+    function readout(t) {
       o.lines.forEach(function (l) {
-        var v = p && p.time && p.seriesData ? p.seriesData.get(l.series) : null;
-        l.val.textContent = v && v.value !== undefined ? fmtNorm(v.value, l.unitKey) : fmtNorm(l.last, l.unitKey);
+        var v = t === null ? null : valueAt(l.values, l.times, t);
+        l.val.textContent = fmtNorm(v === null ? l.last : v, l.unitKey);
       });
+    }
+    o.chart.on("updateAxisPointer", function (ev) {
+      var info = ev && ev.axesInfo && ev.axesInfo.filter(function (a) { return a.axisDim === "x"; })[0];
+      if (info && isFinite(info.value)) readout(Math.round(info.value / 1000));
+    });
+    host.addEventListener("mouseleave", function () { readout(null); });
+    wireSelect(o);
+    S.overlay.push(o);
+    paintBands();
+  }
+
+  /** 双轴图例里的一边：色块、名称、读数（实际值 + 较起点）、反转、拿掉。没选时提示点标签。 */
+  function dualSlot(side, it, c) {
+    var li = el("div", "lg-item cmp-li cmp-slot");
+    var sw = el("span", "lg-sw");
+    sw.style.borderTopColor = axisColor(c, side);
+    sw.style.borderTopWidth = "3px";
+    li.appendChild(sw);
+    var lbl = el("span", "cmp-axis", SIDE_NAME[side]);
+    lbl.style.color = axisColor(c, side);
+    li.appendChild(lbl);
+    if (!it) {
+      li.appendChild(el("span", "muted", side === "left" || S.dual.left ? "点上面的标签选一个" : "—"));
+      return { li: li, val: null };
+    }
+    var tag = tagOf(it);
+    li.appendChild(el("span", "cmp-name", it.name + (tag && it.name.indexOf(tag) < 0 ? "（" + tag + "）" : "")));
+    var val = el("span", "lg-val", "");
+    li.appendChild(val);
+    var inv = el("label", "cmp-inv");
+    inv.title = "把这根纵轴上下颠倒：反向关系（VIX 对标普、美元/韩元对 KOSPI）反转后两条线同向";
+    var cb = el("input");
+    cb.type = "checkbox";
+    cb.checked = !!S.inv[side];
+    cb.addEventListener("change", function () {
+      S.inv[side] = cb.checked;
+      saveCmp();
+      renderCompare();
+    });
+    inv.appendChild(cb);
+    inv.appendChild(el("span", "", "反转"));
+    li.appendChild(inv);
+    var x = el("button", "cmp-x", "×");
+    x.type = "button";
+    x.title = "从" + SIDE_NAME[side] + "拿掉";
+    x.setAttribute("aria-label", "拿掉 " + it.name);
+    x.addEventListener("click", function () { setSide(side, null); S.dualTouched = true; cmpChanged(); });
+    li.appendChild(x);
+    return { li: li, val: val };
+  }
+
+  /** 读数：实际值 + 较窗口起点的变化（收益率 bp，其余 %）。小数位和趋势小图一样用 fmtValue 的默认位数：
+      纵轴刻度的位数（axisDigits，按范围挑，价格类可以是 0 位）只给刻度和线尾标签用，读数用它会把 $203.47 写成 $203。 */
+  function dualReading(it, v) {
+    if (v === null || v === undefined || !isFinite(v)) return "—";
+    var ch = changeOf(it, v);
+    return fmtValue(v, it.kind) + (ch === null ? "" : "（" + fmtChange(ch, it.unit) + "）");
+  }
+
+  function renderDual(c, box, legend) {
+    var its = { left: itemByKey(S.dual.left), right: itemByKey(S.dual.right) };
+    var slots = {};
+    SIDES.forEach(function (side) {
+      slots[side] = dualSlot(side, its[side], c);
+      legend.appendChild(slots[side].li);
+    });
+    var drawn = SIDES.filter(function (s) { return its[s] && hasData(its[s]); });
+    SIDES.forEach(function (s) { if (its[s] && !hasData(its[s]) && slots[s].val) slots[s].val.textContent = "这段时间没有数据"; });
+    loadPair();
+    if (!drawn.length) {
+      message(box, its.left || its.right ? "选的变量这段时间没有数据" : "还没有选变量",
+              "点上面的标签：第一个放左轴，第二个放右轴");
+      return;
+    }
+    if (!EC) { message(box, "图表库没有加载", "刷新页面再试", true); return; }
+    var host = el("div", "cmp-host");
+    box.appendChild(host);
+    var axisSlots = cmpSlots(drawn.map(function (s) { return its[s]; }));  // （slots 是上面两边的图例）
+    var o = { box: host, lines: [], axis: axisSlots };
+    var yAxes = [], series = [];
+    drawn.forEach(function (side) {
+      var it = its[side], color = axisColor(c, side), pv = pointsOf(it), real = {};
+      it.points.forEach(function (p) { real[p[0]] = p[1]; });
+      var all = pv.times.map(function (t) { return pv.values[t]; });
+      var digits = axisDigits(all, it.kind);
+      var axisKind = it.kind === "price" ? "level" : it.kind;  // 纵轴不带 $（窄）
+      var fmt = function (v) { return fmtValue(v, axisKind, digits); };
+      var yi = yAxes.length;
+      // 不定死范围：缩放滑块拉到一段时（filterMode filter），两根纵轴按看得见的部分重算
+      yAxes.push(valueAxis(c, { position: side, color: color, inverse: !!S.inv[side], fmt: fmt, split: yi === 0 }));
+      var tag = tagOf(it);
+      var label = it.name + (tag && it.name.indexOf(tag) < 0 ? "（" + tag + "）" : "");
+      var data = lineData(real, axisSlots);
+      series.push({
+        id: "line-" + side, type: "line", name: label, yAxisIndex: yi, data: data, showSymbol: false, symbolSize: 5,
+        lineStyle: { width: 2, color: color }, itemStyle: { color: color }, emphasis: { disabled: true },
+        // 线尾标签写看得见的最后一个点的值（缩放到前面一段、收益率最后是期货折算时，和“最新值”不是一回事）；
+        // ECharts 给 formatter 的是整条线的最后一点，所以自己算（endValue，缩放时 refreshEnd 重算）
+        endLabel: { show: true, formatter: function () { return fmt(endValue(data, null)); },
+                    color: "#fff", backgroundColor: color, padding: [2, 4], borderRadius: 3, fontSize: 11, distance: 4 }
+      });
+      if (it.fill && it.fill.length) {  // 收益率夜里按期货折算的部分：同色虚线
+        var fv = {};
+        it.fill.forEach(function (p) { fv[p[0]] = p[1]; });
+        series.push({ type: "line", yAxisIndex: yi, data: lineData(fv, axisSlots), showSymbol: false, silent: true,
+                      emphasis: { disabled: true }, lineStyle: { width: 1, type: "dashed", color: color }, itemStyle: { color: color } });
+      }
+      var last = it.value;
+      if (slots[side].val) slots[side].val.textContent = dualReading(it, last);
+      o.lines.push({ item: it, val: slots[side].val, digits: digits, last: last, side: side, values: pv.values,
+                     times: pv.times, color: color, label: label, data: data, fmt: fmt });
+    });
+    series.push(selSeries(c));
+    ecMake(o);
+    var opt = baseOption();
+    opt.grid = { left: 8, right: 8, top: 14, bottom: 34, containLabel: true };
+    opt.tooltip = cmpTooltip(c, o, function (l, t) { return dualReading(l.item, valueAt(l.values, l.times, t)); });
+    opt.xAxis = timeAxis(c, axisSlots, false);
+    opt.yAxis = yAxes;
+    opt.dataZoom = zoomSlider(c, "filter");
+    opt.series = series;
+    o.chart.setOption(opt);
+    function readout(t) {
+      o.lines.forEach(function (l) {
+        if (!l.val) return;
+        var v = t === null ? null : valueAt(l.values, l.times, t);
+        l.val.textContent = dualReading(l.item, v === null ? l.last : v);
+      });
+    }
+    o.chart.on("updateAxisPointer", function (ev) {
+      var info = ev && ev.axesInfo && ev.axesInfo.filter(function (a) { return a.axisDim === "x"; })[0];
+      if (info && isFinite(info.value)) readout(Math.round(info.value / 1000));
+    });
+    host.addEventListener("mouseleave", function () { readout(null); });
+    // 缩放以后：线尾标签换成看得见的最后一个点的值
+    o.chart.on("datazoom", function () {
+      var ext = null;
+      try { ext = o.chart.getModel().getComponent("xAxis", 0).axis.scale.getExtent(); } catch (e) { ext = null; }
+      o.chart.setOption({ series: o.lines.map(function (l) {
+        var v = endValue(l.data, ext);
+        return { id: "line-" + l.side, endLabel: { formatter: function () { return l.fmt(v); } } };
+      }) });
     });
     wireSelect(o);
     S.overlay.push(o);
-    refit(S.overlay);
+    paintBands();
   }
+
+  /** 线上 ext（[起, 止] 毫秒，null = 整条）范围里最后一个有值的点的值。 */
+  function endValue(data, ext) {
+    for (var i = data.length - 1; i >= 0; i--) {
+      var p = data[i];
+      if (p[1] === null || p[1] === undefined) continue;
+      if (ext && (p[0] < ext[0] || p[0] > ext[1])) continue;
+      return p[1];
+    }
+    return null;
+  }
+
+  /** 双轴下面的统计：两边都选了才取；同一组参数（变量 + 时段）不重复取。 */
+  function loadPair() {
+    var box = $("cmp-stats");
+    if (!box) return;
+    var ready = S.layout === "compare" && S.cmode === "dual" && S.series && S.dual.left && S.dual.right;
+    box.classList.toggle("hidden", !ready);
+    if (!ready) return;
+    var ia = itemByKey(S.dual.left), ib = itemByKey(S.dual.right);
+    var q = "a=" + encodeURIComponent(S.dual.left) + "&b=" + encodeURIComponent(S.dual.right) +
+            (ia && ia.symbol ? "&sa=" + encodeURIComponent(ia.symbol) : "") +
+            (ib && ib.symbol ? "&sb=" + encodeURIComponent(ib.symbol) : "") + "&" + moversQuery();
+    if (q === S.pairQuery) {
+      if (S.pair && S.pair._q === q) renderPair();  // 已经取到；还在取的话等它回来
+      return;
+    }
+    S.pairQuery = q;
+    var seq = ++S.pairSeq;
+    box.classList.add("loading");
+    getJSON("/api/macro/pair?" + q).then(function (d) {
+      if (seq !== S.pairSeq) return;
+      d._q = q;
+      S.pair = d;
+      renderPair();
+    }).catch(function (err) {
+      if (seq !== S.pairSeq) return;
+      S.pairQuery = null;  // 下次再试
+      box.textContent = "";
+      box.appendChild(el("div", "mv-msg err", "算相关失败：" + (errText(err) || "网络错误")));
+    }).then(function () { if (seq === S.pairSeq) box.classList.remove("loading"); });
+  }
+
+  function fmtR(r) {
+    if (r === null || r === undefined || !isFinite(r)) return "—";
+    return (r > 0 ? "+" : r < 0 ? MINUS : "") + Math.abs(r).toFixed(2);
+  }
+
+  /** 各个滞后的相关画成小柱图（−60 … +60 分钟）：正 = 左轴领先；最强的那根描边。 */
+  function lagBars(d, c) {
+    var W = 260, H = 64, mid = H / 2, n = d.lags.length, bw = W / n;
+    var ns = "http://www.w3.org/2000/svg";
+    var svg = document.createElementNS(ns, "svg");
+    svg.setAttribute("viewBox", "0 0 " + W + " " + (H + 14));
+    svg.setAttribute("class", "cmp-lagbars");
+    svg.setAttribute("role", "img");
+    svg.setAttribute("aria-label", "错开不同分钟数时的相关系数");
+    var axis = document.createElementNS(ns, "line");
+    axis.setAttribute("x1", 0); axis.setAttribute("x2", W); axis.setAttribute("y1", mid); axis.setAttribute("y2", mid);
+    axis.setAttribute("stroke", c.border);
+    svg.appendChild(axis);
+    d.lags.forEach(function (x, i) {
+      if (x.r === null || x.r === undefined) return;
+      var h = Math.abs(x.r) * (mid - 2);
+      var rect = document.createElementNS(ns, "rect");
+      rect.setAttribute("x", (i * bw + bw * 0.15).toFixed(1));
+      rect.setAttribute("width", (bw * 0.7).toFixed(1));
+      rect.setAttribute("y", (x.r >= 0 ? mid - h : mid).toFixed(1));
+      rect.setAttribute("height", Math.max(h, 0.5).toFixed(1));
+      var best = d.best && d.best.lag_min === x.lag_min;
+      rect.setAttribute("fill", x.lag_min === 0 ? c.text : best ? c.accent : c.muted);
+      rect.setAttribute("opacity", best || x.lag_min === 0 ? "1" : "0.55");
+      var tt = document.createElementNS(ns, "title");
+      tt.textContent = (x.lag_min > 0 ? "左轴领先 " + x.lag_min + " 分钟" : x.lag_min < 0 ? "右轴领先 " + (-x.lag_min) + " 分钟" : "同期") +
+                       "：r = " + fmtR(x.r) + "（" + x.n + " 对）";
+      rect.appendChild(tt);
+      svg.appendChild(rect);
+    });
+    [["−" + d.max_lag_min, 0, "start"], ["0", W / 2, "middle"], ["+" + d.max_lag_min, W, "end"]].forEach(function (a) {
+      var tx = document.createElementNS(ns, "text");
+      tx.setAttribute("x", a[1]); tx.setAttribute("y", H + 11); tx.setAttribute("text-anchor", a[2]);
+      tx.setAttribute("font-size", "9"); tx.setAttribute("fill", c.muted);
+      tx.textContent = a[0];
+      svg.appendChild(tx);
+    });
+    return svg;
+  }
+
+  function renderPair() {
+    var box = $("cmp-stats"), d = S.pair;
+    if (!box || !d) return;
+    var c = colors();
+    box.textContent = "";
+    var range = S.sel ? "所选：" + wall(S.sel.from, true) + " – " + wall(S.sel.to, !sameDay(S.sel.from, S.sel.to))
+                      : ((S.series && S.series.name) || "") + "（整个窗口）";
+    var cards = el("div", "cmp-cards");
+    var c1 = el("div", "cmp-card");
+    c1.appendChild(el("div", "cmp-card-l", "同期相关（5 分钟变化）"));
+    var rv = el("div", "cmp-card-v", fmtR(d.r));
+    if (d.r !== null && d.r !== undefined) rv.appendChild(el("span", "cmp-card-s", " " + d.strength + (d.significant ? "" : "，不显著")));
+    c1.appendChild(rv);
+    c1.appendChild(el("div", "cmp-card-sub", d.n + " 对 · " + range));
+    cards.appendChild(c1);
+    var c2 = el("div", "cmp-card");
+    c2.appendChild(el("div", "cmp-card-l", "领先滞后（±" + d.max_lag_min + " 分钟）"));
+    var lead = d.lead_min;
+    var who = lead === null || lead === undefined ? "看不出谁领先"
+      : (lead > 0 ? d.a.name : d.b.name) + " 领先 " + Math.abs(lead) + " 分钟";
+    c2.appendChild(el("div", "cmp-card-v cmp-card-txt", who));
+    c2.appendChild(el("div", "cmp-card-sub", d.best && d.best.r !== null
+      ? "最强：" + (d.best.lag_min === 0 ? "同期" : (d.best.lag_min > 0 ? "左轴领先 " : "右轴领先 ") + Math.abs(d.best.lag_min) + " 分钟") + "，r " + fmtR(d.best.r)
+      : "—"));
+    cards.appendChild(c2);
+    if (d.lags && d.r !== null && d.r !== undefined) {
+      var c3 = el("div", "cmp-card cmp-card-wide");
+      c3.appendChild(el("div", "cmp-card-l", "错开几分钟时的相关（右边 = 左轴领先）"));
+      c3.appendChild(lagBars(d, c));
+      cards.appendChild(c3);
+    }
+    box.appendChild(cards);
+    var notes = (d.summary || []).slice();
+    if (S.inv.left !== S.inv.right && d.r !== null && d.r < 0) notes.push("反转了一根纵轴：负相关在图上看起来是同向");
+    notes.forEach(function (s) { box.appendChild(el("div", "cmp-sum small", s)); });
+  }
+
+  document.querySelectorAll("[data-cmode]").forEach(function (b) {
+    b.addEventListener("click", function () {
+      S.cmode = b.getAttribute("data-cmode") === "multi" ? "multi" : "dual";
+      cmpChanged();
+    });
+  });
+  var swapBtn = $("cmp-swap");
+  if (swapBtn) swapBtn.addEventListener("click", function () {
+    var l = S.dual.left, il = S.inv.left;
+    S.dual.left = S.dual.right; S.dual.right = l;
+    S.inv.left = S.inv.right; S.inv.right = il;
+    S.dualTouched = true;
+    cmpChanged();
+  });
 
   document.querySelectorAll("[data-norm]").forEach(function (b) {
     b.addEventListener("click", function () {
@@ -875,7 +1411,10 @@
     });
   });
   var clearBtn = $("cmp-clear");
-  if (clearBtn) clearBtn.addEventListener("click", function () { setCmp([]); S.cmpTouched = true; cmpChanged(); });
+  if (clearBtn) clearBtn.addEventListener("click", function () {
+    if (S.cmode === "dual") { setSide("left", null); setSide("right", null); S.dualTouched = true; } else { setCmp([]); S.cmpTouched = true; }
+    cmpChanged();
+  });
 
   function setLayout(layout) {
     S.layout = layout === "compare" || layout === "overlay" ? "compare" : "grid";
@@ -918,14 +1457,15 @@
 
   function moversQuery() {
     if (!S.sel) return QUERY;
-    // 时间格 t 上的点是 [t, t + 步长) 里最后一根：起点取格子结束（之前最后一根就是这个点），终点取格子里最后一分钟
-    var step = ((S.series && S.series.step_minutes) || 1) * 60;
-    var from = S.sel.from + step, to = S.sel.to + step - 60;
+    // 图上的点画在那一根 K 线自己的时间（降采样取桶内最后一根，macro_data.last_in_bucket）：起点取它之后一分钟
+    // （接口取严格早于起点的最后一根，就是这个点），终点就是终点那个点（接口取不晚于终点的最后一根）
+    var from = S.sel.from + 60, to = S.sel.to;
     if (to <= from) to = from + 60;
     return "start=" + encodeURIComponent(naiveIso(from)) + "&end=" + encodeURIComponent(naiveIso(to));
   }
 
   function loadMovers() {
+    loadPair();
     var seq = ++S.moversSeq;
     if (resetBtn) resetBtn.classList.toggle("hidden", !S.sel);
     moversRange.textContent = S.sel
@@ -977,10 +1517,11 @@
     var tg = tagOf(it);
     if (tg) name.appendChild(el("span", "tag" + (it.holding ? " tag-hold" : ""), tg));
     row.appendChild(name);
-    var inCmp = S.cmp.indexOf(it.key) >= 0;
+    var side = S.cmode === "dual" ? dualSide(it.key) : null;
+    var inCmp = S.cmode === "dual" ? !!side : S.cmp.indexOf(it.key) >= 0;
     if (inCmp) {
       row.classList.add("in-cmp");
-      row.style.setProperty("--cmp-color", cmpColor(colors(), it.key));
+      row.style.setProperty("--cmp-color", side ? axisColor(colors(), side) : cmpColor(colors(), it.key));
     }
     row.setAttribute("data-key", it.key);
     var bar = el("div", "mv-bar");
@@ -1002,10 +1543,10 @@
     row.appendChild(el("div", "mv-chg " + ud(it.change, it.unit), fmtChange(it.change, it.unit)));
     var zs = hasZ ? (it.z > 0 ? "+" : it.z < 0 ? MINUS : "") + Math.abs(it.z).toFixed(1) : "—";
     row.appendChild(el("div", "mv-z", hasZ ? "z " + zs : zs));
-    row.title = tip + (S.layout === "compare" ? "\n点一下：" + (inCmp ? "从对比图里拿掉" : "加进对比图")
+    row.title = tip + (S.layout === "compare" ? "\n点一下：" + (inCmp ? "从对比图里拿掉" : S.cmode === "dual" ? "放进双轴对比图" : "加进对比图")
                                             : "\n点一下：跳到这张小图（切到“对比”视图后点一下是加进对比图）");
     row.addEventListener("click", function () {
-      if (S.layout === "compare") { toggleCmp(it.key); return; }
+      if (S.layout === "compare") { pickCmp(it.key); return; }
       var target = gridBox.querySelector('.tr-card[data-key="' + (window.CSS && CSS.escape ? CSS.escape(it.key) : it.key) + '"]');
       if (target) target.scrollIntoView({ behavior: "smooth", block: "center" });
     });
@@ -1105,16 +1646,28 @@
 
   // ───── 读取 ─────
 
+  /** 趋势数据出错时把提示写在看得见的那一格：对比视图里 gridBox 是隐藏的。 */
+  function seriesBox() {
+    return (S.layout === "compare" && $("cmp-chart")) || gridBox;
+  }
+
   function loadAll() {
+    S.pairQuery = null;  // 数据重新读了（补抓）：相关也重算，不用缓存
+    var seq = ++S.seriesSeq;  // 丢掉过期的响应（连点“现在补抓”时先发的后到）
     getJSON("/api/macro/series?" + QUERY).then(function (d) {
+      if (seq !== S.seriesSeq) return;
       S.series = d;
       pruneCmp();
       renderFresh();
-      try { renderSeries(); } catch (err) { message(gridBox, "画图出错", errText(err), true); }
+      try { renderSeries(); } catch (err) { message(seriesBox(), "画图出错", errText(err), true); }
     }).catch(function (err) {
+      if (seq !== S.seriesSeq) return;
       freshEl.textContent = "读取分钟线库失败";
-      if (S.layout === "compare") setLayout("grid");
-      message(gridBox, "取趋势数据失败", errText(err) || "网络错误", true);
+      // 不改视图（setLayout 会把读者选的“对比”从浏览器里抹掉，一次网络错误之后每次打开都是“分开”）；
+      // 旧的图先释放，提示写在当前看得见的那一格
+      destroy(S.charts);
+      destroy(S.overlay);
+      message(seriesBox(), "取趋势数据失败", errText(err) || "网络错误", true);
       if (alertsBox) { alertsBox.textContent = ""; alertsBox.appendChild(el("li", "muted small", "—")); }
     });
     loadMovers();
@@ -1136,15 +1689,10 @@
     if (S.curve) renderCurve();
   });
 
-  var resizeTimer = null;
-  window.addEventListener("resize", function () {
-    clearTimeout(resizeTimer);
-    resizeTimer = setTimeout(paintBands, 120);
-  });
 
   loadCmp();
   var cnt0 = $("cmp-count");
-  if (cnt0) cnt0.textContent = S.cmp.length ? " · " + S.cmp.length : "";
+  if (cnt0) cnt0.textContent = cmpCount() ? " · " + cmpCount() : "";
   var saved = T.store ? T.store.get("tsen.macro.layout") : null;
   if (saved === "compare" || saved === "overlay") {
     S.layout = "compare";

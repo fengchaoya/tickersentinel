@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from tickersentinel.config import ASSET_CLASS_NAMES, BASKET_PREFIX, DEFAULT_THEME, EXCHANGE_NAMES, Settings, Theme, exchange_of
+from tickersentinel.detect.clock import EXTENDED_HOURS
 
 
 def _named(u, codes) -> str:
@@ -68,8 +69,11 @@ def describe_scope(settings: Settings) -> str:
         themes = "、".join(u.themes[k].name for k in u.theme_keys_of(inst.symbol))
         cls = ASSET_CLASS_NAMES.get(inst.asset_class, inst.asset_class)
         hours = ""
+        h = settings.hours_for(inst.symbol)
         if inst.asset_class == "us_equity":
-            hours = "，盘前 + 盘中 + 盘后" if settings.hours_for(inst.symbol) == "extended" else "，只盯常规时段"
+            hours = {"extended": "，盘前 + 盘中 + 盘后", "24x5": "，24 小时（含夜盘，周末不盯）"}.get(h, "，只盯常规时段")
+        elif inst.asset_class == "foreign_equity" and h in ("extended", "24x5") and exchange_of(inst.symbol) in EXTENDED_HOURS:
+            hours = "，盘前 + 正规时段 + 盘后（当地 08:00–20:00）"
         mon = "" if inst.monitor else "，不做异动检测"
         lines.append(f"- {inst.symbol} {inst.name}（{cls}{hours}{mon}）｜主题：{themes}｜{_rules_text(settings, inst.symbol)}")
     extra = [i for i in u.watchlist if not i.holding]
@@ -98,7 +102,8 @@ def describe_scope(settings: Settings) -> str:
         parts += [n for flag, n in ((mc.boj, "日本央行"), (mc.korea_exports, "韩国出口"), (mc.opex, "期权到期"),
                                     (mc.us_market, "美股休市")) if flag]
         lines.append("**宏观日程**（settings.yaml 的 events.macro）：" + "、".join(parts))
-    lines += ["", "改范围：config/assets.yaml（持仓、灵敏度）与 config/themes/（板块联动）；正在运行的 tsen run 一分钟内自动读到，不用重启（只有 settings.yaml 的改动要重启）。"]
+    lines += ["", "改范围：config/assets.yaml（持仓、灵敏度）与 config/themes/（板块联动）；"
+                  "正在运行的 tsen run 一分钟内自动读到，不用重启（只有 settings.yaml 的改动要重启）。"]
     return "\n".join(lines)
 
 

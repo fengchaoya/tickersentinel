@@ -115,6 +115,42 @@ async def test_overnight_source_keeps_only_night_sessions(calendar):
     assert await src.overnight_bars(["MU"], start=et(date(2026, 10, 31), 1), end=et(date(2026, 10, 31), 23)) == {}
 
 
+async def test_hyperliquid_one_failing_contract_does_not_drop_the_others(calendar, monkeypatch):
+    """一个合约的 K 线请求出错：原来整次请求抛 SourceError，前面已取到的一起丢、夜盘持仓全部盯不到；现在出错的记进
+    Bars.failed，其余照常返回，全部出错才抛。合约列表过期后刷新失败：沿用旧列表，过一会儿再刷（审查 prices-6）。"""
+    from tickersentinel.sources import prices_overnight as po
+    from tickersentinel.sources.base import SourceError
+
+    now = datetime(2026, 10, 28, 6, 0, tzinfo=UTC)
+    inner = hl_transport(int(now.timestamp() * 1000), [])
+    state = {"bad": {"xyz:SMH"}, "meta_down": False}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if body["type"] == "meta" and state["meta_down"]:
+            return httpx.Response(403, text="forbidden")  # 不在重试的状态码里：测试不用等退避
+        if body["type"] == "candleSnapshot" and body["req"]["coin"] in state["bad"]:
+            return httpx.Response(422, text="boom")
+        return inner.handle_request(request)
+
+    monkeypatch.setattr(po, "MIN_GAP", 0)
+    src = HyperliquidPriceSource(aliases={"SOXX": "SMH"}, client=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    bars = await src.intraday_bars(["SOXX", "MU"], start=now - timedelta(minutes=5), end=now)
+    assert list(bars) == ["MU"] and set(bars.failed) == {"SOXX"}
+    # 经由 OvernightPriceSource（监控、采集用的那一层）：failed 一路传上来
+    night = OvernightPriceSource(SegPrices({}), src, calendar)
+    got = await night.overnight_bars(["SOXX", "MU"], start=now - timedelta(minutes=5), end=now)
+    assert "MU" in got and set(got.failed) == {"SOXX"}
+    state["bad"] = {"xyz:SMH", "xyz:MU"}
+    with pytest.raises(SourceError):  # 全部出错：照旧抛
+        await src.intraday_bars(["SOXX", "MU"], start=now - timedelta(minutes=5), end=now)
+    state["bad"], state["meta_down"] = set(), True
+    src._markets_at -= po.MARKETS_TTL + 1  # 合约列表过期，刷新时出错
+    bars = await src.intraday_bars(["MU"], start=now - timedelta(minutes=5), end=now)
+    assert list(bars) == ["MU"] and not bars.failed
+    await src.aclose()
+
+
 def test_to_frame_empty():
     assert to_frame([]).empty
 

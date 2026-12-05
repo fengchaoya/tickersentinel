@@ -19,7 +19,10 @@ _RETRY_STATUS = {429, 500, 502, 503, 504}
 def make_client(timeout: float = 12.0, headers: dict[str, str] | None = None, **kw: Any) -> httpx.AsyncClient:
     h = {"User-Agent": DEFAULT_UA}
     h.update(headers or {})
-    return httpx.AsyncClient(timeout=timeout, headers=h, follow_redirects=True, **kw)
+    # 带密钥请求头的来源（Alpaca）传 follow_redirects=False：httpx 跨域重定向只去掉 Authorization / Cookie，
+    # 自定义的密钥头会原样带到重定向目标（审查 prices-7）
+    kw.setdefault("follow_redirects", True)
+    return httpx.AsyncClient(timeout=timeout, headers=h, **kw)
 
 
 async def request(
@@ -42,6 +45,9 @@ async def request(
             if resp.status_code >= 400:
                 raise SourceError(f"[{source}] HTTP {resp.status_code}：{_redact(str(resp.url))} {resp.text[:200]!r}",
                                   status=resp.status_code)
+            if resp.is_redirect:  # 不跟随重定向的客户端（follow_redirects=False）：当作取数失败
+                raise SourceError(f"[{source}] HTTP {resp.status_code} 重定向到 {_redact(resp.headers.get('location', ''))}，"
+                                  f"不跟随：{_redact(str(resp.url))}", status=resp.status_code)
             return resp
         except httpx.HTTPError as exc:
             last_exc = exc

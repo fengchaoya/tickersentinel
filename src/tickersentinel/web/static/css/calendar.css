@@ -14,7 +14,7 @@
 
 /* ── 顶部 ── */
 .cal-toolbar { gap: 10px; }
-.cal-alert { background: var(--amber-soft); color: var(--amber); border: 1px solid var(--border); border-radius: var(--radius-sm);
+.cal-alert { background: var(--amber-soft); color: var(--amber-text); border: 1px solid var(--border); border-radius: var(--radius-sm);
   padding: 8px 12px; font-size: 13px; margin-bottom: 12px; }
 .cal-alert code { color: inherit; }
 .cal-head { flex-wrap: wrap; row-gap: 8px; }
@@ -44,7 +44,7 @@
 
 .cal-dh { display: flex; align-items: center; gap: 6px; padding: 0 2px 2px; min-height: 22px; }
 .cal-dn { font-size: 12.5px; font-weight: 600; color: var(--text-2); font-variant-numeric: tabular-nums; }
-.cal-cell.is-today .cal-dn { background: var(--accent); color: #fff; border-radius: 999px; min-width: 22px; height: 22px;
+.cal-cell.is-today .cal-dn { background: var(--accent); color: var(--on-accent); border-radius: 999px; min-width: 22px; height: 22px;
   display: inline-flex; align-items: center; justify-content: center; padding: 0 6px; }
 .cal-today { font-size: 11px; color: var(--accent); font-weight: 600; }
 .cal-hol { margin-left: auto; font-size: 10.5px; color: var(--muted); border: 1px solid var(--border-strong); border-radius: 999px;

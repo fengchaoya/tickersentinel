@@ -10,7 +10,7 @@
 .mc-custom.on input[type="datetime-local"] { border-color: var(--accent); }
 .mc-custom input:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
 
-.mc-alert { background: var(--amber-soft); color: var(--amber); border-radius: var(--radius-sm); padding: 8px 12px;
+.mc-alert { background: var(--amber-soft); color: var(--amber-text); border-radius: var(--radius-sm); padding: 8px 12px;
   font-size: 13px; margin-bottom: 12px; }
 .mc-anchor { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; padding: 8px 12px; margin-bottom: 12px;
   background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius-sm); color: var(--text-2); }
@@ -81,9 +81,7 @@
 .tr-nodata { height: 140px; display: flex; align-items: center; justify-content: center; color: var(--muted); font-size: 12.5px;
   margin: 2px 4px 4px; background: var(--panel-2); border-radius: var(--radius-sm); }
 .tag { display: inline-block; font-size: 10.5px; line-height: 1; padding: 3px 5px; border-radius: 999px;
-  background: var(--amber-soft); color: var(--amber); font-weight: 500; vertical-align: 1px; }
-.sel-band { position: absolute; top: 0; bottom: 0; background: var(--accent-soft); border-left: 1px solid var(--accent);
-  border-right: 1px solid var(--accent); pointer-events: none; z-index: 3; }
+  background: var(--amber-soft); color: var(--amber-text); font-weight: 500; vertical-align: 1px; }
 
 /* ── 叠加 ── */
 .ov-block { margin-top: 12px; }
@@ -140,4 +138,26 @@
 .tr-cmp.on { color: var(--muted); }
 .tr-cmp:hover { text-decoration: underline; }
 .mv-row.in-cmp { box-shadow: inset 3px 0 0 var(--cmp-color, var(--accent)); }
+/* 双轴：左右两边的图例、反转；图下的相关 / 领先滞后 */
+.cmp-top { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; }
+.cmp-side { font-size: 10.5px; color: var(--muted); font-weight: 600; }
+.cmp-slot { flex-wrap: wrap; gap: 4px 6px; }
+.cmp-slot + .cmp-slot { margin-left: 6px; }
+.cmp-axis { font-size: 11.5px; font-weight: 600; }
+.cmp-name { color: var(--text); font-weight: 600; }
+.cmp-inv { display: inline-flex; align-items: center; gap: 3px; font-size: 11.5px; color: var(--muted); cursor: pointer; }
+.cmp-inv input { margin: 0; }
+.cmp-stats { margin-top: 10px; }
+.cmp-stats.loading { opacity: 0.5; }
+.cmp-cards { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1.4fr); gap: 8px; }
+@media (max-width: 760px) { .cmp-cards { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); } .cmp-card-wide { grid-column: 1 / -1; } }
+.cmp-card { background: var(--panel-2); border-radius: var(--radius-sm); padding: 8px 10px; min-width: 0; }
+.cmp-card-l { font-size: 11.5px; color: var(--muted); }
+.cmp-card-v { font-size: 18px; font-weight: 600; font-variant-numeric: tabular-nums; color: var(--text); }
+.cmp-card-v.cmp-card-txt { font-size: 14px; line-height: 1.5; padding: 3px 0 2px; }
+.cmp-card-s { font-size: 12px; font-weight: 500; color: var(--text-2); }
+.cmp-card-sub { font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cmp-lagbars { display: block; width: 100%; height: auto; max-height: 90px; margin-top: 2px; }
+.cmp-sum { color: var(--text-2); margin-top: 6px; }
+.cmp-sum + .cmp-sum { margin-top: 2px; }
 .tag.tag-hold { background: var(--accent-soft); color: var(--accent); }

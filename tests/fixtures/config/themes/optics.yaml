@@ -48,5 +48,5 @@ news:
   zh: ["光模块", "CPO 光模块"]
 
 indicators:
-  - {key: cny, name: 美元/人民币, symbol: "CNY=X", group: 光模块, kind: level, ref: 24h}
+  - {key: cnh, name: 美元/离岸人民币, symbol: "CNH=X", group: 光模块, kind: level, ref: 24h}
   - {key: chinext, name: 创业板指, symbol: "399006.SZ", group: 光模块, kind: level, ref: close}

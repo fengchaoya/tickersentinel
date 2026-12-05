@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from dataclasses import replace
 from datetime import datetime
 
 from tickersentinel.config import Universe
@@ -25,14 +26,40 @@ class NewsHub:
         """symbols 的公司新闻 + 板块新闻（这些代码所属主题的检索词，键为 SECTOR:<主题>；sector_of 指定按哪些代码的主题，
         默认就是 symbols——光模块股的异动只检索光模块的板块新闻，不检索存储芯片的）。"""
         queries: dict[str, dict[str, list[str]]] = {}
+        sector_of = sector_of or symbols
+        symbols = self.with_aliases(symbols)
         for sym in symbols:
+            if sym in queries:
+                continue
             try:
                 queries[sym] = self.universe.get(sym).queries
             except KeyError:
                 queries[sym] = {"en": [sym]}
+            if sym not in self.universe.symbols and self.universe.underlying_map.get(sym) in symbols:
+                queries[sym] = {}  # 持仓的另一个上市代码（ADR）：只取它的公告和公司新闻，关键词检索已由持仓的检索词覆盖
         if include_sector:
-            queries.update(self.universe.sector_news(sector_of or symbols))
+            queries.update(self.universe.sector_news(sector_of))
         return NewsQuery(start=start, end=end, symbols=tuple(symbols), queries=queries, langs=langs)
+
+    def with_aliases(self, symbols: list[str]) -> list[str]:
+        """带上同一家公司的另一个上市代码（underlying_map 里指向持仓的）：持仓是首尔主上市时带上美国 ADR（SKHY：SEC 公告、
+        Finnhub 公司新闻只认美股代码），持仓是 ADR 时带上首尔主上市（000660.KS：DART 公告只认首尔代码）。各来源自己跳过不认的代码；
+        别名的关键词检索置空（build_query），不会重复检索。"""
+        out = list(symbols)
+        for sym in symbols:
+            out += [a for a in self.universe.aliases_of(sym) if a not in out]
+        return out
+
+    def relabel(self, items: list[NewsItem], asked: list[str]) -> list[NewsItem]:
+        """为持仓带上的别名条目归到持仓名下（SKHY 的 6-K 记为 000660.KS 的公告，000660.KS 的 DART 公告记为 SKHY 的）。"""
+        alias = {a: h for h in asked for a in self.universe.aliases_of(h) if a not in asked}
+        if not alias:
+            return items
+        out = []
+        for it in items:
+            syms = tuple(dict.fromkeys(alias.get(x, x) for x in it.symbols))
+            out.append(it if syms == it.symbols else replace(it, symbols=syms))
+        return out
 
     async def collect(self, symbols: list[str], start: datetime, end: datetime, *, include_sector: bool = True,
                       langs: tuple[str, ...] = ("en", "ko", "zh"), sector_of: list[str] | None = None) -> list[NewsItem]:
@@ -46,7 +73,7 @@ class NewsHub:
                 log.warning("新闻源 %s 失败：%s", src.name, res)
                 continue
             items.extend(i for i in res if start <= i.published_at <= end)
-        return dedupe(items)
+        return dedupe(self.relabel(items, list(symbols)))
 
     async def aclose(self) -> None:
         for src in self.sources:

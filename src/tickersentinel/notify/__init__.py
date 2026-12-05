@@ -40,5 +40,6 @@ def _build_remote(settings: Settings, provider: str) -> Notifier:
 
         return FeishuNotifier(sec.get("feishu_app_id"), sec.get("feishu_app_secret"), sec.get("feishu_chat_id"),
                               domain=settings.notify.feishu_domain,
-                              ack=settings.chat.ack if settings.chat.enabled else "")
+                              ack=settings.chat.ack if settings.chat.enabled else "",
+                              owner_open_id=sec.get("feishu_owner_open_id"))
     raise ValueError(f"未知的推送渠道：{provider}")

@@ -13,8 +13,18 @@ from typing import Literal
 
 import pandas as pd
 
-from tickersentinel.agents.render import fmt_price, link, link_refs, pct, short_source
-from tickersentinel.config import BASKET_PREFIX, Settings, Theme, is_us_symbol
+from tickersentinel.agents.render import (
+    filing_label,
+    fmt_price,
+    item_time,
+    link,
+    link_refs,
+    news_tag,
+    pct,
+    primary_symbol,
+    short_source,
+)
+from tickersentinel.config import BASKET_PREFIX, EXCHANGE_NAMES, Settings, Theme, exchange_of, is_us_symbol
 from tickersentinel.detect.baseline import estimate_beta
 from tickersentinel.detect.basket import add_baskets
 from tickersentinel.events.digest import event_line, events_prompt_lines, local_day
@@ -27,20 +37,63 @@ from tickersentinel.news.hub import NewsHub
 from tickersentinel.sources.base import PriceSource
 from tickersentinel.storage import Storage
 from tickersentinel.textutil import truncate
-from tickersentinel.timeutil import fmt_local, tz_abbr, utcnow, weekday_cn
+from tickersentinel.timeutil import ET, fmt_local, tz_abbr, utcnow, weekday_cn
 
 log = logging.getLogger(__name__)
+
+
+def _stale(q: Quote | None, today: date) -> bool:
+    """美股报价的最新一笔成交早于今天（美东日期）：今天还没有成交（盘前简报时冷门同业常这样），
+    price 是上一交易日最后一笔（常是盘后），prev_close 是再前一天的收盘——不是“较昨收”（2026-11-22 审查 agents-2）。"""
+    return (q is not None and q.ts is not None and q.session in SESSION_TAGS and is_us_symbol(q.symbol)
+            and q.ts.astimezone(ET).date() < today)
 
 
 def _last_close(q: Quote | None, today: date) -> float | None:
     """今天（交易所日期）之前最近一个交易日的收盘价。有分钟数据时是 prev_close；
     只有日线时（session="closed"，如取不到盘前成交）price 就是日线最后一行的收盘：
-    那一行早于今天时它才是“昨收”，否则（盘中/收盘后手动运行）仍取 prev_close。"""
+    那一行早于今天时它才是“昨收”，否则（盘中/收盘后手动运行）仍取 prev_close。
+    今天还没有成交的美股报价（_stale）：最后一笔是上一交易日盘中的，它约等于昨收；是盘前 / 盘后的，昨收不知道（None）。"""
     if q is None:
         return None
     if q.session == "closed" and (q.day is None or q.day < today):
         return q.price
+    if _stale(q, today):
+        return q.price if q.session == "regular" else None
     return q.prev_close
+
+
+# 报价的时段（Quote.session）→ 简报里的说法；没有分钟数据（只有日线）的是最近一个交易日的收盘
+SESSION_TAGS = {"pre": "盘前（较昨收）", "regular": "盘中（较昨收）", "post": "盘后（较昨收）"}
+CLOSE_TAG = "最近收盘"
+# 今天还没有成交的美股报价（_stale）：上一交易日盘前 / 盘后的最后一笔较前一日收盘；最后一笔在盘中的就是最近收盘
+STALE_NAMES = {"pre": "上一交易日盘前", "post": "上一交易日盘后"}
+STALE_TAGS = {k: f"{v}（较前一日收盘）" for k, v in STALE_NAMES.items()}
+
+
+def _session_tag(q: Quote, today: date) -> str:
+    if _stale(q, today):
+        return STALE_TAGS.get(q.session or "", CLOSE_TAG)
+    return SESSION_TAGS.get(q.session or "", CLOSE_TAG)
+
+
+def _stale_note(sym: str, q: Quote | None, today: date) -> str:
+    """“，上一交易日盘后 $110.00（较前一日收盘 +10.0%）”：今天还没有成交、最后一笔在上一交易日盘前 / 盘后时；否则空。"""
+    if not _stale(q, today) or q.session not in STALE_NAMES or q.price is None:
+        return ""
+    return f"，{STALE_NAMES[q.session]} {fmt_price(sym, q.price)}（较前一日收盘 {pct(q.change_pct)}）"
+
+
+def _by_session(quotes: dict[str, Quote], u, today: date) -> dict[str, list[tuple[str, float]]]:
+    """按报价时段分组：{"盘前（较昨收）": [(名称, 涨跌%)…], "最近收盘": […]}，盘前在前；没有涨跌的跳过。
+    today（美东日期）：今天还没有成交的美股报价归到“上一交易日盘后（较前一日收盘）”或“最近收盘”。"""
+    out: dict[str, list[tuple[str, float]]] = {}
+    for tag in [*SESSION_TAGS.values(), *STALE_TAGS.values(), CLOSE_TAG]:
+        xs = [(u.label(sym), x.change_pct) for sym, x in quotes.items()
+              if x.change_pct is not None and _session_tag(x, today) == tag]
+        if xs:
+            out[tag] = xs
+    return out
 
 
 # 盘前 / 收盘简报回看“上一份简报之后”的新闻，最多回看这么久（三天长周末 + 余量）
@@ -78,9 +131,11 @@ class BriefBuilder:
         snapshot = await self._snapshot(kind, now)
         try:
             items = await self.news.collect(s.universe.symbols, start, now)
+            # 马上拷一份：NewsHub 是和归因、对话共用的，等大模型写简报期间别处的 collect 会把 last_errors 换掉
+            news_errors = dict(self.news.last_errors)
         except Exception as exc:
             log.warning("简报获取新闻失败：%s", exc)
-            items = []
+            items, news_errors = [], {"news": f"{type(exc).__name__}"}
         if kind != "weekly":
             items = self.storage.unseen(items)
         items = self._select(items)
@@ -107,8 +162,8 @@ class BriefBuilder:
             health = await linkage_report(s, self.prices, brief=True)  # 只有发现问题才有内容；失败返回空，不影响周报
             if health:
                 body += "\n\n" + health
-        if self.news.last_errors:
-            body += "\n\n⚠️ 部分数据源失败：" + "；".join(f"{k}" for k in self.news.last_errors)
+        if news_errors:
+            body += "\n\n⚠️ 部分数据源失败：" + "；".join(f"{k}" for k in news_errors)
         title = f"{TITLES[kind]} · {fmt_local(now, s.tz, '%m-%d')} {weekday_cn(now, s.tz)}"
         return BriefResult(Message(title=title, body=body, kind="brief"), items, used_llm)
 
@@ -128,7 +183,7 @@ class BriefBuilder:
         counts: dict[str, int] = {}
         out = []
         for it in sorted(items, key=lambda x: x.published_at, reverse=True):
-            key = it.symbols[0] if it.symbols else SECTOR
+            key = primary_symbol(it) or SECTOR
             if it.kind == "filing" or counts.get(key, 0) < cap:
                 out.append(it)
                 if it.kind != "filing":
@@ -143,7 +198,7 @@ class BriefBuilder:
 
     def _news_tag(self, it: NewsItem) -> str:
         sec = next((x for x in it.symbols if is_sector(x)), None)
-        return self._sector_name(sec) if sec else ",".join(it.symbols)
+        return news_tag(it, self._sector_name(sec) if sec else "行业")
 
     def _events(self, kind: BriefKind, now: datetime) -> list[Event]:
         """事件日历（由 EventHub 定时刷新入库）里今天起的事件；周报看得更远。"""
@@ -185,14 +240,19 @@ class BriefBuilder:
             return [f"- 行情获取失败：{type(exc).__name__}: {truncate(str(exc), 120)}"]
 
     def _sector_rows(self) -> list[tuple[Theme, str | None, list[str]]]:
-        """简报里每个生效主题一行：(主题, 基准, 同业)。只有一个主题时不写主题名，和原来一样。"""
-        u = self.settings.universe
+        """简报里每个生效主题一行：(主题, 基准, 同业)。只有一个主题时不写主题名，和原来一样。
+        基准是主题自己的（basket → 整个主题的篮子），不取某只持仓的 benchmark_for：持仓本身也是同业时那是
+        不含它的篮子（basket:<主题>:-<代码>，2026-11-22 审查 detect-2）。"""
         rows = []
-        for th in u.active_themes:
-            holders = u.theme_holdings(th.key)
-            bench = u.benchmark_for(holders[0]) if holders else None
+        for th in self.settings.universe.active_themes:
+            bench = (th.basket_code if th.basket else th.benchmark.strip()) or None
             rows.append((th, bench, list(th.peers)))
         return rows
+
+    def _holding_baskets(self) -> list[str]:
+        """各标的自己的篮子基准（含留一法篮子 basket:<主题>:-<代码>）：收盘简报拆分“板块 / 个股”要用。"""
+        u = self.settings.universe
+        return [b for s in u.symbols if (b := u.benchmark_for(s)) and b.startswith(BASKET_PREFIX)]
 
     def _sector_label(self, th: Theme, bench: str | None) -> str:
         u = self.settings.universe
@@ -212,14 +272,19 @@ class BriefBuilder:
     async def _premarket_snapshot(self, now: datetime) -> list[str]:
         u = self.settings.universe
         today = self.calendar.exchange_date(now)
-        syms = self._fetch_list([*u.us_peers, *u.foreign_refs])
+        adrs = {i.symbol: a for i in u.holdings if (a := u.adr_of(i.symbol)) is not None}
+        extra = [x for a in adrs.values() for x in (a.symbol, a.fx_symbol) if x]
+        syms = self._fetch_list([*u.us_peers, *u.foreign_refs, *extra])
         q = await self.prices.latest_quotes(syms)
         lines = []
         for inst in u.holdings:
             sq = q.get(inst.symbol)
+            if not is_us_symbol(inst.symbol):  # 海外持仓（首尔 000660.KS）：当地最近一个交易日的收盘，和它的美国 ADR
+                lines.append(self._foreign_holding_line(inst, sq, q, adrs.get(inst.symbol)))
+                continue
             last_close = _last_close(sq, today)
-            line = f"- {inst.symbol}：昨收 {fmt_price(inst.symbol, last_close)}"
-            if sq and sq.session == "pre" and sq.price is not None:
+            line = f"- {inst.symbol}：昨收 {fmt_price(inst.symbol, last_close)}" + _stale_note(inst.symbol, sq, today)
+            if sq and sq.session == "pre" and sq.price is not None and not _stale(sq, today):
                 line += f"，盘前 {fmt_price(inst.symbol, sq.price)}（{pct(sq.change_pct)}）"
             if inst.underlying and (uq := q.get(inst.underlying)) and uq.price is not None:
                 day = f" {uq.day:%m-%d}" if uq.day else ""
@@ -234,23 +299,54 @@ class BriefBuilder:
         for th, bench, peer_list in self._sector_rows():
             label = self._sector_label(th, bench)
             if bench and bench.startswith(BASKET_PREFIX):
-                chg = [q[m].change_pct for m in u.basket_members(bench) if m in q and q[m].change_pct is not None]
-                if chg:
-                    lines.append(f"- 板块 {label}：成分最近一个交易日平均 {pct(sum(chg) / len(chg))}")
+                groups = _by_session({m: q[m] for m in u.basket_members(bench) if m in q}, u, today)
+                if groups:  # 成分有的在盘前、有的只有最近收盘（海外）：分开平均，不把盘前涨跌说成上一交易日
+                    one = len(groups) == 1
+                    lines.append(f"- 板块 {label}：" + "｜".join(
+                        f"成分{tag}平均 {pct(sum(v for _, v in xs) / len(xs))}" + ("" if one else f"（{len(xs)} 只）")
+                        for tag, xs in groups.items()))
             elif bench and (bq := q.get(bench)) is not None:
-                lines.append(f"- 板块 {label}：昨收 {fmt_price(bench, _last_close(bq, today))}"
-                             + (f"，盘前 {pct(bq.change_pct)}" if bq.session == "pre" else ""))
-            peers = [f"{u.label(p)} {pct(q[p].change_pct)}" for p in peer_list if p in q]
-            if peers:
-                lines.append(f"- {th.name + ' ' if multi else ''}同业最近收盘：" + "｜".join(peers))
+                lines.append(f"- 板块 {label}：昨收 {fmt_price(bench, _last_close(bq, today))}" + _stale_note(bench, bq, today)
+                             + (f"，盘前 {pct(bq.change_pct)}" if bq.session == "pre" and not _stale(bq, today) else ""))
+            # 同业按各自报价的时段分组：美股同业有盘前成交时是盘前较昨收，海外同业是最近一个交易日的收盘
+            for tag, xs in _by_session({p: q[p] for p in peer_list if p in q}, u, today).items():
+                lines.append(f"- {th.name + ' ' if multi else ''}同业{tag}：" + "｜".join(f"{name} {pct(v)}" for name, v in xs))
         return lines
+
+    def _foreign_holding_line(self, inst, sq: Quote | None, q: dict[str, Quote], adr) -> str:
+        """“000660.KS：首尔 11-06 收 ₩1,132,000（-10.4%）；SKHY 昨收 $123.45 → 折合 $78.10，ADR 溢价 +58.1%”。
+        Naver 报价在 NXT 盘前 / 盘后时写“盘后 ₩…”（较前一交易日收盘）。"""
+        sym = inst.symbol
+        where = EXCHANGE_NAMES.get(exchange_of(sym) or "", "")
+        if sq is None or sq.price is None:
+            return f"- {sym}：{where}行情取不到"
+        if sq.session in ("pre", "post", "regular"):
+            tag = {"pre": "盘前", "post": "盘后", "regular": "盘中"}[sq.session]
+            line = f"- {sym}：{where}{tag} {fmt_price(sym, sq.price)}（较昨收 {pct(sq.change_pct)}）"
+        else:
+            day = f" {sq.day:%m-%d}" if sq.day else ""
+            line = f"- {sym}：{where}{day} 收 {fmt_price(sym, sq.price)}（{pct(sq.change_pct)}）"
+        aq = q.get(adr.symbol) if adr is not None else None
+        if aq is not None:
+            today = self.calendar.exchange_date(utcnow())
+            adr_close = _last_close(aq, today)
+            line += f"；{adr.symbol} 昨收 {fmt_price(adr.symbol, adr_close)}" + _stale_note(adr.symbol, aq, today)
+            fx = q.get(adr.fx_symbol) if adr.fx_symbol else None
+            if fx and fx.price and adr.adr_ratio and adr_close:
+                implied = sq.price / adr.adr_ratio / fx.price  # ADR 相对首尔股价长期有溢价，展示溢价水平
+                line += f" → 折合 ${implied:,.2f}，ADR 溢价 {pct((adr_close / implied - 1) * 100)}"
+            if aq.session == "pre" and aq.price is not None and not _stale(aq, today):
+                line += f"，盘前 {fmt_price(adr.symbol, aq.price)}（{pct(aq.change_pct)}）"
+        return line
 
     async def _close_snapshot(self, now: datetime) -> list[str]:
         u = self.settings.universe
-        syms = self._fetch_list(u.us_peers)
+        holding_baskets = self._holding_baskets()
+        syms = self._fetch_list([*u.us_peers, *holding_baskets])
         daily = await self.prices.daily_bars(syms, lookback_days=self.settings.monitor.price.beta_lookback_days + 5)
         today = self.calendar.exchange_date(now)
-        baskets = {b: u.basket_members(b) for _, b, _ in self._sector_rows() if b and b.startswith(BASKET_PREFIX)}
+        baskets = {b: u.basket_members(b) for b in [*(b for _, b, _ in self._sector_rows() if b), *holding_baskets]
+                   if b.startswith(BASKET_PREFIX)}
         if baskets:
             _, daily = add_baskets(baskets, daily=daily)
 
@@ -326,9 +422,9 @@ class BriefBuilder:
         parts.append("【新闻与公告条目】（编号. [时间|来源|相关标的] 标题 — 摘要）")
         for i, it in enumerate(items, 1):
             tag = self._news_tag(it)
-            src = "SEC公告" if it.kind == "filing" else (it.source or it.provider)
+            src = filing_label(it) if it.kind == "filing" else (it.source or it.provider)
             summary = f" — {truncate(it.summary, 160)}" if it.summary else ""
-            parts.append(f"{i}. [{fmt_local(it.published_at, tz, '%m-%d %H:%M')}|{src}|{tag}] {it.title}{summary}")
+            parts.append(f"{i}. [{item_time(it, tz)}|{src}|{tag}] {it.title}{summary}")
         if not items:
             parts.append("（本时段没有新的新闻条目）")
         return "\n".join(parts)
@@ -341,13 +437,14 @@ class BriefBuilder:
         if recap:
             parts += ["", "**盘中异动**", *recap]
         parts += ["", "**新闻**（未配置大模型，仅列标题）"]
-        groups = [*u.symbols, *dict.fromkeys(i.symbols[0] for i in items if i.symbols and is_sector(i.symbols[0]))]
+        primary = {id(i): primary_symbol(i) for i in items}
+        groups = [*u.symbols, *dict.fromkeys(p for p in primary.values() if p and is_sector(p))]
         for g in groups:
-            sel = [i for i in items if (i.symbols[:1] == (g,))][:5]
+            sel = [i for i in items if primary[id(i)] == g][:5]
             if not sel:
                 continue
             parts.append(f"{self._sector_name(g) if is_sector(g) else g}：")
-            parts += [f"- {fmt_local(i.published_at, tz, '%H:%M')} {link(truncate(i.title, 70), i.url)} — {short_source(i)}" for i in sel]
+            parts += [f"- {item_time(i, tz, '%H:%M')} {link(truncate(i.title, 70), i.url)} — {short_source(i)}" for i in sel]
         if not items:
             parts.append("- 本时段没有新的新闻")
         return "\n".join(parts)

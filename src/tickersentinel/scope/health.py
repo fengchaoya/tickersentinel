@@ -71,7 +71,7 @@ async def check_themes(settings: Settings, prices: PriceSource, *, similar: bool
         hs = [s for s in holders[t.key] if s in r]
         us_peers = [p for p in t.peers if is_us_symbol(p)]
         for p in us_peers:
-            vals = [c for s in hs if (c := residual_corr(r, s, p)[0]) is not None]
+            vals = [c for s in hs if s != p and (c := residual_corr(r, s, p)[0]) is not None]  # 持仓本身也是同业：不和自己比
             if vals:
                 h.peers[p] = float(np.mean(vals))
                 if h.peers[p] < WEAK_PEER:
@@ -87,9 +87,9 @@ async def check_themes(settings: Settings, prices: PriceSource, *, similar: bool
                 h.night[o] = best
                 if best[0] < WEAK_NIGHT:
                     h.advice.append(f"「{t.name}」的夜间信号 {u.label(o)}（{o}）对持仓次日开盘的预示变弱了（偏相关最高 {best[0]:.2f}）")
-        bs = basket_series(r, us_peers)
         for s in hs:
             rb = r_squared(r[s], r[t.benchmark])[0] if not t.basket and t.benchmark in r else None
+            bs = basket_series(r, [p for p in us_peers if p != s])  # 持仓本身也是同业时不含它自己（和检测用的篮子一样）
             rk = r_squared(r[s], bs)[0] if bs is not None else None
             h.bench_r2[s] = (rb, rk)
         pairs = [v for v in h.bench_r2.values() if v[0] is not None and v[1] is not None]

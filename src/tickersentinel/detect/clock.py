@@ -6,10 +6,14 @@
   覆盖美东周日 20:00 到周五 20:00，和 24 小时交易的券商一致；周五 20:00 到周日 20:00 的周末不切段。
   以后要盯周末：在 UsEquityClock 里加一个 kind="weekend" 的段（那时只有合约自己定价，没有正股成交），hours 加一档 24x7。
   参照价：盘前 / 盘中 = 上一交易日收盘；盘后 / 夜盘 = 刚收盘的那个交易日的收盘（盘后的 +8% 指较今天收盘）。
-- cme（期货）：每个工作日一段，美东前一天 18:00 到当天 17:00（周日晚开盘的那段算周一的）；节假日没有数据，自然不触发。
+- cme（期货）：每个工作日一段，美东前一天 18:00 到当天 17:00（周日晚开盘的那段算周一的）；节假日照样切段、只是没有 K 线
+  （监控每段记一条“休市？”，不算检测失败，见 jobs/monitor.py 的 _tick_group）。
   参照价 = 上一段结束（美东 17:00）时的价格。
 - utc（加密货币）：UTC 自然日，参照价 = UTC 0 点。
 - 海外交易所（XKRX 首尔、XTKS 东京……）：exchange_calendars 的常规时段，参照价 = 上一交易日收盘。
+  首尔另有盘前盘后（EXTENDED_HOURS，hours: extended 的资产才盯；数据来自 NXT，见 sources/prices_naver_kr.py）：
+  盘前 [08:00, 08:50)（参照前一交易日收盘）、盘后 [收盘, 20:00 KST)（参照当天官方收盘，和下一个交易日的盘前、正规时段共用 key），
+  和美股盘后 / 盘前同一套设计。开收盘时间来自 exchange_calendars（高考日这类特殊交易日在那边维护，不在这里写死）。
 
 段的 key（如 "2026-10-21"、"cme:2026-10-21"）用作冷却去重和入库的 session_day。参照价相同的几段共用一个 key：
 D 日盘后、D′（下一个交易日）的夜盘、盘前、盘中都以 D 日收盘为参照，key 都是 D′——冷却和全天累计在它们之间连续，
@@ -184,28 +188,80 @@ class UtcClock(Clock):
         return [self.segment_for(today - timedelta(days=k)) for k in range(days, 0, -1)]
 
 
+# 有盘前盘后的海外交易所（当地时间）：盘前开始、盘前结束、盘后结束。首尔：NXT（넥스트레이드）盘前 08:00–08:50、
+# 盘后 15:40–20:00（15:30–15:40 没有成交，盘后段从正规时段收盘算起）；KRX 自己的盘前市场推迟到 2027 年底以后
+EXTENDED_HOURS: dict[str, tuple[time, time, time]] = {"XKRX": (time(8, 0), time(8, 50), time(20, 0))}
+
+
 class ExchangeClock(Clock):
     """海外交易所的常规时段（exchange_calendars）。午休在网格里前向填充；检测时午休后的头几分钟当作开盘对待
-    （见 detect/price.py：跨午休的窗口不算，复盘后先预热），否则午休前后的价差会被当成“几分钟内急涨急跌”。"""
+    （见 detect/price.py：跨午休的窗口不算，复盘后先预热），否则午休前后的价差会被当成“几分钟内急涨急跌”。
 
-    def __init__(self, exchange: str):
+    extended=True 且交易所在 EXTENDED_HOURS 里时，每个交易日再切出盘前（kind="pre"）、盘后（kind="post"）两段：
+    盘前和正规时段参照前一交易日收盘、key = 当天；盘后参照当天收盘、key = 下一个交易日（和下一个交易日的盘前、正规时段连续）。"""
+
+    def __init__(self, exchange: str, extended: bool = False):
         self.name = exchange
         self.calendar = MarketCalendar(exchange)
+        self.extended = extended and exchange in EXTENDED_HOURS
+
+    def _key(self, day: date) -> str:
+        return f"{self.name}:{day.isoformat()}"
 
     def _seg(self, s: Session) -> Segment:
         prev = self.calendar.previous_session(s.day).close
         return Segment(s.day, s.open, s.close, s.break_start, s.break_end, kind="exchange",
-                       key=f"{self.name}:{s.day.isoformat()}", ref_at=prev)
+                       key=self._key(s.day), ref_at=prev)
+
+    def segments_on(self, day: date) -> list[Segment]:
+        s = self.calendar.session(day)
+        if s is None:
+            return []
+        regular = self._seg(s)
+        if not self.extended:
+            return [regular]
+        pre_open, pre_close, post_close = EXTENDED_HOURS[self.name]
+        tz = self.calendar.tz
+        out = []
+        p0, p1 = _at(day, pre_open, tz), min(_at(day, pre_close, tz), s.open)
+        if p0 < p1:
+            out.append(Segment(day, p0, p1, kind="pre", key=self._key(day), ref_at=regular.ref_at))
+        out.append(regular)
+        nxt = self.calendar.next_session(day + timedelta(days=1)).day
+        end = max(_at(day, post_close, tz), s.close + timedelta(hours=1))
+        out.append(Segment(day, s.close, end, kind="post", key=self._key(nxt), ref_at=s.close))
+        return out
 
     def segment_at(self, ts: datetime) -> Segment | None:
-        s = self.calendar.session_at(ts)
-        return self._seg(s) if s is not None else None
+        if not self.extended:
+            s = self.calendar.session_at(ts)
+            return self._seg(s) if s is not None else None
+        return next((g for g in self.segments_on(self.calendar.exchange_date(ts)) if g.contains(ts)), None)
+
+    def same_key_before(self, seg: Segment) -> list[Segment]:
+        """和 seg 共用一个 key、在它之前的段：正规时段 ← 盘前、上一个交易日的盘后。"""
+        if not self.extended:
+            return []
+        prev = self.calendar.previous_session(seg.day).day
+        segs = [*self.segments_on(prev), *self.segments_on(seg.day)]
+        return sorted((g for g in segs if g.key == seg.key and g.close <= seg.open), key=lambda g: g.open)
 
     def previous(self, seg: Segment, n: int) -> list[Segment]:
-        return [self._seg(s) for s in self.calendar.sessions_before(seg.day, n)]
+        if seg.kind == "exchange":
+            return [self._seg(s) for s in self.calendar.sessions_before(seg.day, n)]
+        out = [g for s in self.calendar.sessions_before(seg.day, n) for g in self.segments_on(s.day) if g.kind == seg.kind]
+        return sorted(out, key=lambda g: g.open)[-n:]
 
     def completed(self, now: datetime, days: int) -> list[Segment]:
-        return [self._seg(s) for s in self.calendar.last_completed_sessions(now, days)]
+        if not self.extended:
+            return [self._seg(s) for s in self.calendar.last_completed_sessions(now, days)]
+        today = self.calendar.exchange_date(now)
+        sessions = self.calendar.sessions_before(today, days)
+        if (s_today := self.calendar.session(today)) is not None:
+            sessions.append(s_today)
+        segs = [g for s in sessions for g in self.segments_on(s.day) if g.close <= now]
+        keep = sorted({g.day for g in segs})[-days:]
+        return [g for g in segs if g.day in keep]
 
 
 def clock_key(asset_class: str, symbol: str) -> str:
@@ -221,11 +277,12 @@ def clock_key(asset_class: str, symbol: str) -> str:
     return "us"
 
 
-def build_clock(key: str, calendar: MarketCalendar, *, extended: bool = True, overnight: bool = False) -> Clock:
+def build_clock(key: str, calendar: MarketCalendar, *, extended: bool | None = None, overnight: bool = False) -> Clock:
+    """extended：不写时美股带盘前盘后（和以前一样）、海外交易所不带；海外交易所写 True 且在 EXTENDED_HOURS 里才切盘前盘后。"""
     if key == "us":
-        return UsEquityClock(calendar, extended=extended, overnight=overnight)
+        return UsEquityClock(calendar, extended=True if extended is None else extended, overnight=overnight)
     if key == "cme":
         return CmeClock()
     if key == "utc":
         return UtcClock()
-    return ExchangeClock(key)
+    return ExchangeClock(key, extended=bool(extended))

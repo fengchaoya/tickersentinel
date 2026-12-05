@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import itertools
 import logging
 import re
 import time
@@ -47,6 +48,7 @@ class IncomingMessage:
     text: str
     chat_id: str
     reply_to_text: str | None = None  # 如果是回复某条推送，这里是那条推送的内容
+    sender_id: str | None = None  # 发送人（飞书 open_id）；网页 / 终端为空
 
 
 def chat_system(settings: "Settings", tools: list[ToolSpec] | None = None) -> str:
@@ -90,12 +92,18 @@ class ChatAgent:
         self.tools = tools or ChatTools(settings, storage, prices=prices, news=news, events=events, calendar=calendar,
                                         macro=macro)
         self.last_result: LLMResult | None = None  # 最近一次回答的诊断信息（用了哪个模型、调了哪些工具）
+        # 问答要等回答完才入库（20–50 秒）：还没答完的问题记在内存里，追问时让模型看到；/new 加一代，
+        # 在途的回答完成时代数变了就不写库（否则“新对话”里又出现旧问题）
+        self._inflight: dict[str, dict[int, str]] = {}
+        self._generation: dict[str, int] = {}
+        self._seq = itertools.count(1)
 
     @property
     def max_tool_rounds(self) -> int:
         return int(getattr(self.settings.chat, "max_tool_rounds", MAX_TOOL_ROUNDS))
 
-    def build_prompt(self, msg: IncomingMessage) -> str:
+    def build_prompt(self, msg: IncomingMessage, pending: list[str] | None = None) -> str:
+        """pending：同一会话里读者更早发出、还在回答中的问题（还没入库）。"""
         tz = self.settings.tz
         now = utcnow()
         parts = [f"【现在】{fmt_local(now, tz, '%Y-%m-%d %H:%M')} {tz_abbr(now, tz)} {weekday_cn(now, tz)}"]
@@ -110,6 +118,9 @@ class ChatAgent:
             for role, past in history:  # 历史回答里的链接对模型没用、又占篇幅：只保留链接文字
                 who = "读者" if role == "user" else "你"
                 parts.append(f"{who}：{truncate(_MD_LINK.sub(lambda m: m.group(1), past), 800)}")
+        if pending:
+            parts.append("【读者刚才还问了】（正在另外回答，还没答完；现在的问题可能是接着它问的）")
+            parts += [f"读者：{truncate(q, 800)}" for q in pending]
         if msg.reply_to_text:
             parts += ["【读者回复的那条推送】", truncate(msg.reply_to_text, 2000)]
         parts += ["【读者现在的问题】", msg.text.strip()]
@@ -134,6 +145,8 @@ class ChatAgent:
             return None
         if text in RESET_COMMANDS:
             self.storage.clear_chat(msg.chat_id)
+            self._generation[msg.chat_id] = self._generation.get(msg.chat_id, 0) + 1
+            self._inflight.pop(msg.chat_id, None)
             return "好的，已开始新对话（之前的对话不再作为上下文）。"
         if text.lower() in MACRO_COMMANDS:
             return await self.macro_reply()
@@ -146,19 +159,29 @@ class ChatAgent:
         tools = self.tools.specs()
         session = self.tools.session()
         t0 = time.monotonic()
+        gen = self._generation.get(msg.chat_id, 0)
+        inflight = self._inflight.setdefault(msg.chat_id, {})
+        pending = list(inflight.values())
+        token = next(self._seq)
+        inflight[token] = text
         try:
             res = await self.llm.complete_with_tools(
-                "chat", system=chat_system(self.settings, tools), prompt=self.build_prompt(msg),
+                "chat", system=chat_system(self.settings, tools), prompt=self.build_prompt(msg, pending),
                 tools=tools, execute=session.execute, max_rounds=self.max_tool_rounds,
                 system_no_tools=chat_system(self.settings, None))  # 路由到不支持工具的供应商时用
         except LLMUnavailable as exc:
             log.warning("对话调用大模型失败：%s", exc)
             return f"大模型暂时不可用，稍后再试。\n（{truncate(str(exc), 200)}）"
+        finally:
+            self._inflight.get(msg.chat_id, {}).pop(token, None)
         self.last_result = res
         log.info("对话回答完成：%s，调用模型 %d 次，工具 %s，用时 %.1f 秒", res.provider, res.rounds,
                  "、".join(f"{c.name}{'(失败)' if c.is_error else ''}" for c in res.tool_calls) or "无",
                  time.monotonic() - t0)
         answer = session.link_refs(res.text.strip())
+        if self._generation.get(msg.chat_id, 0) != gen:  # 回答期间读者发了 /new：照常回复，但不进新对话的上下文
+            log.info("回答期间开始了新对话，这一轮不写入对话记录")
+            return answer
         self.storage.add_chat_message(msg.chat_id, "user", text)
         self.storage.add_chat_message(msg.chat_id, "assistant", answer)
         return answer

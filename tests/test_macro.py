@@ -3,7 +3,7 @@
 import asyncio
 import json
 import sqlite3
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 
 import httpx
 import pandas as pd
@@ -64,6 +64,66 @@ def test_off_hours_futures_measure_since_us_close_and_24h_mode(calendar):
     assert o.change_1h == pytest.approx(-2.0)
 
 
+def test_futures_lagging_right_after_us_close_is_not_whole_day_change(calendar):
+    """16:05 刚收盘：期货在 Yahoo 上延迟 10–15 分钟，最后一根还在 15:55。原来参照按最后一根的时刻找“美股收盘”，
+    找到的是前一天 16:00，“标普期货 较美股收盘 +1.5%”其实是今天一整天的涨幅（盘后财报异动最集中的时段）。
+    参照按现在算：期货还没追上今天的收盘时不给变化；追上以后较今天 16:00。"""
+    fut = series({"2026-10-08 16:00": 6000.0, "2026-10-09 15:55": 6090.0})
+    spx = ind(off_hours_name="标普期货")
+    now = pd.Timestamp("2026-10-09 16:05", tz=ET).to_pydatetime()
+    q = build_quote(spx, fut, calendar, symbol="ES=F", off_hours=True, now=now)
+    assert q.change is None and q.change_label == "较美股收盘"
+    caught_up = series({"2026-10-08 16:00": 6000.0, "2026-10-09 15:59": 6090.0, "2026-10-09 16:10": 6096.09})
+    later = pd.Timestamp("2026-10-09 16:22", tz=ET).to_pydatetime()
+    q = build_quote(spx, caught_up, calendar, symbol="ES=F", off_hours=True, now=later)
+    assert q.change == pytest.approx(0.1)  # 6096.09 / 6090（今天收盘那一刻）
+
+
+async def test_snapshot_right_after_close_falls_back_to_spot_index(settings, calendar):
+    """刚收盘、期货还没追上：快照改用现货指数的收盘（较昨收），不显示错位的“较美股收盘”。"""
+    for th in settings.universe.themes.values():
+        th.indicators = []
+    settings.macro.indicators = [ind(key="spx", name="标普500", symbol="^GSPC", off_hours_symbol="ES=F",
+                                     off_hours_name="标普期货")]
+    yf = FakeYF({"^GSPC": frame({"2026-10-08 15:59": 100.0, "2026-10-09 15:59": 101.0}),
+                 "ES=F": frame({"2026-10-08 16:00": 6000.0, "2026-10-09 15:55": 6090.0})})
+    src = MacroSource(settings, calendar, yf=yf, http=treasury_http())
+    now = pd.Timestamp("2026-10-09 16:05", tz=ET).to_pydatetime()
+    q = (await src.snapshot(now)).get("spx")
+    assert set(yf.asked[-1]) == {"^GSPC", "ES=F"}
+    assert q.symbol == "^GSPC" and not q.off_hours and q.change_label == "较昨收" and q.change == pytest.approx(1.0)
+    # 期货追上以后照常显示期货
+    yf.bars["ES=F"] = frame({"2026-10-08 16:00": 6000.0, "2026-10-09 15:59": 6090.0, "2026-10-09 16:10": 6096.09})
+    q = (await src.snapshot(pd.Timestamp("2026-10-09 16:22", tz=ET).to_pydatetime(), use_cache=False)).get("spx")
+    assert q.symbol == "ES=F" and q.off_hours and q.change == pytest.approx(0.1)
+    # 收盘很久以后（周六）只取期货
+    await src.snapshot(datetime(2026, 10, 10, 14, 0, tzinfo=UTC), use_cache=False)
+    assert yf.asked[-1] == ["ES=F"]
+
+
+def kst_series(points: dict[str, float]) -> pd.Series:
+    """{'2026-11-17 15:29': 2600, ...}（首尔时间）→ UTC 索引。"""
+    idx = pd.DatetimeIndex([pd.Timestamp(k, tz="Asia/Seoul") for k in points]).tz_convert(UTC)
+    return pd.Series(list(points.values()), index=idx)
+
+
+def test_foreign_index_close_reference_uses_its_own_trading_day(calendar):
+    """KOSPI 这类海外指数：“昨收”是当地上一个交易日的收盘。原来按美股日历取美东 24:00，落在首尔盘中（11-17 +4% 显示成 +0.7%）。"""
+    days = {"2026-11-13": 2450.0, "2026-11-16": 2500.0}  # 周五、周一（中间是周末）
+    pts = {f"{d} {hm}": v * f for d, v in days.items() for hm, f in (("09:00", 0.99), ("13:59", 1.01), ("15:29", 1.0))}
+    after_close = kst_series({**pts, "2026-11-17 09:00": 2550.0, "2026-11-17 13:59": 2650.0, "2026-11-17 15:29": 2600.0})
+    kospi = ind(symbol="^KS11")
+    assert kospi.exchange_code == "XKRX"
+    q = build_quote(kospi, after_close, calendar, symbol="^KS11", off_hours=False)
+    assert q.change_label == "较昨收" and q.change == pytest.approx(4.0)  # 2600 / 2500
+    morning = kst_series({**pts, "2026-11-17 09:00": 2520.0, "2026-11-17 11:00": 2544.5})  # 首尔上午 = 美东前一天晚上
+    assert build_quote(kospi, morning, calendar, symbol="^KS11", off_hours=False).change == pytest.approx(1.78)
+    # 带后缀的（创业板指 399006.SZ）同样按当地交易日；写了 exchange 的以它为准；美股的指数不受影响
+    assert ind(symbol="399006.SZ").exchange_code == "XSHG"
+    assert ind(symbol="^FOO", exchange="XTKS").exchange_code == "XTKS"
+    assert ind(symbol="^VIX").exchange_code is None and ind(symbol="ES=F").exchange_code is None
+
+
 def test_parse_treasury_csv():
     c = parse_treasury_csv(TREASURY_CSV)
     assert c.day == date(2026, 10, 20) and c.yields == {"2Y": 4.79, "5Y": 4.94, "10Y": 5.12, "30Y": 5.42}
@@ -116,6 +176,61 @@ async def test_macro_source_snapshot_switches_to_futures_off_hours(settings, cal
     with pytest.raises(SourceError, match="全部取不到"):
         await MacroSource(settings, calendar, yf=FakeYF(error=SourceError("限流")),
                           http=treasury_http(status=503)).snapshot(at(s, 60))
+
+
+def _only_tnx(settings):
+    for th in settings.universe.themes.values():
+        th.indicators = []
+    settings.macro.indicators = [ind(key="us10y", name="美债10年", symbol="^TNX", kind="yield", group="利率")]
+    return FakeYF({"^TNX": frame({"2026-10-08 15:00": 5.0, "2026-10-09 10:00": 5.02})})
+
+
+async def test_slow_treasury_does_not_drop_whole_snapshot(settings, calendar):
+    """财政部站点挂住（比 macro.timeout_seconds 还久）：原来 gather 等曲线等到整份快照被异动推送的 wait_for 取消，
+    yfinance 已经拿到的变量也一起丢掉，下一条异动再等一遍。现在曲线最多等一半的时间，请求在后台接着跑、不重复发。"""
+    settings.macro.timeout_seconds = 0.4
+    yf = _only_tnx(settings)
+    calls = []
+
+    async def slow(req):
+        calls.append(req.url)
+        await asyncio.sleep(3)
+        return httpx.Response(200, text=TREASURY_CSV)
+
+    src = MacroSource(settings, calendar, yf=yf, http=httpx.AsyncClient(transport=httpx.MockTransport(slow)))
+    now = at(calendar.session(TARGET_DAY), 60)
+    snap = await asyncio.wait_for(src.snapshot(now), settings.macro.timeout_seconds)  # monitor._macro_snapshot 的等法
+    assert snap.get("us10y") is not None and snap.curve is None and "treasury" in snap.errors
+    again = await asyncio.wait_for(src.snapshot(now, use_cache=False), settings.macro.timeout_seconds)
+    assert again.get("us10y") is not None and len(calls) == 1  # 上一次的请求还在后台跑：不再发一次
+    src._treasury_cache.task.cancel()
+
+
+async def test_failed_treasury_is_not_retried_every_snapshot(settings, calendar):
+    """财政部返回错误：10 分钟内不再请求（每条异动都重试一遍等于每次都多等一个 HTTP 往返）；之前取到过的曲线照样用。"""
+    yf = _only_tnx(settings)
+    calls = []
+    status = {"code": 503}
+
+    def handler(req):
+        calls.append(req.url)
+        return httpx.Response(status["code"], text=TREASURY_CSV)
+
+    src = MacroSource(settings, calendar, yf=yf, http=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    now = at(calendar.session(TARGET_DAY), 60)
+    snap = await src.snapshot(now)
+    assert snap.curve is None and "treasury" in snap.errors and snap.get("us10y") is not None
+    n = len(calls)
+    snap = await src.snapshot(now, use_cache=False)
+    assert len(calls) == n and "treasury" in snap.errors  # 负缓存：不再请求
+    # 有旧值时：过期后刷新失败，沿用旧曲线
+    status["code"] = 200
+    src._treasury_cache.failed_at = None
+    assert (await src.snapshot(now, use_cache=False)).curve.yields["10Y"] == 5.12
+    status["code"] = 503
+    src._treasury_cache.at -= 4 * 3600  # 3 小时缓存过期
+    stale = await src.snapshot(now, use_cache=False)
+    assert stale.curve.yields["10Y"] == 5.12 and "treasury" not in stale.errors
 
 
 class FakeMacro:

@@ -37,6 +37,7 @@ SHARED_KEY = "feishu:calendar_shared"  # 已经把谁以什么角色加进了哪
 ROLE_RANK = {"free_busy_reader": 1, "reader": 2, "writer": 3, "owner": 4}
 KIND_TAGS = {"earnings": "财报", "insider_sale": "拟减持", "lockup_expiry": "解禁", "custom": "日程", "macro": "宏观"}
 SOURCE_NAMES = {"config": "手工录入", "sec_6k": "SEC 6-K 公告", "sec_144": "SEC Form 144", "jpx": "东京交易所",
+                "dart_ir": "DART 公告（业绩说明会）", "dart_insider": "DART 公告（内部人交易计划）",
                 "finnhub": "Finnhub", "yfinance": "Yahoo Finance", "fed": "美联储", "bls": "美国劳工统计局（BLS）",
                 "bea": "美国经济分析局（BEA）", "census": "美国人口普查局", "treasury": "美国财政部", "boj": "日本央行",
                 "calendar_rules": "按交易所日历与惯例推算"}
@@ -45,6 +46,11 @@ FAR_FUTURE_DAYS = 3660
 
 def _gen_key(cid: str, event_key: str) -> str:
     return f"feishu:calendar_gen:{cid}:{event_key}"
+
+
+def _pending_key(cid: str, event_key: str) -> str:
+    """建日程的请求发出去了、还没确认成功：记下用的幂等键和内容哈希（成功后删掉）。"""
+    return f"feishu:calendar_pending:{cid}:{event_key}"
 
 
 @dataclass
@@ -75,6 +81,20 @@ def _fmt_money(v: float) -> str:
     return f"${v / 1e9:.2f}B" if abs(v) >= 1e9 else f"${v / 1e6:.1f}M" if abs(v) >= 1e6 else f"${v:,.0f}"
 
 
+def _sale_amount(d: dict) -> str:
+    """拟出售的金额：SEC Form 144 是美元（market_value_usd），DART 交易计划是韩元（market_value_krw）。"""
+    if d.get("market_value_usd") is not None:
+        return _fmt_money(d["market_value_usd"])
+    if d.get("market_value_krw") is not None:
+        from tickersentinel.sources.dart import format_krw
+
+        try:
+            return format_krw(float(d["market_value_krw"]))
+        except (TypeError, ValueError):
+            return ""
+    return ""
+
+
 def describe(e: Event, settings: Settings) -> str:
     tz = settings.tz
     d = e.details or {}
@@ -100,11 +120,18 @@ def describe(e: Event, settings: Settings) -> str:
         if d.get("relationship"):
             who += f"（{d['relationship']}）"
         lines.append(f"申报人：{who}")
+        transfer = d.get("market_sale") is False  # DART 计划里含赠与、代物清偿等：不是在市场上卖
         if d.get("shares") is not None:
-            lines.append(f"拟出售：{d['shares']:,} 股" + (f"，约 {_fmt_money(d['market_value_usd'])}"
-                                                        if d.get("market_value_usd") is not None else ""))
+            amount = _sale_amount(d)
+            lines.append(f"{'拟减持（转让 / 赠与）' if transfer else '拟出售'}：{d['shares']:,} 股"
+                         + (f"，约 {amount}" if amount else ""))
         if d.get("approx_sale_date"):
-            lines.append(f"预计出售日：{d['approx_sale_date']}")
+            lines.append(f"{'计划开始日' if transfer else '预计出售日'}：{d['approx_sale_date']}"
+                         + (f" ~ {d['plan_end']}" if d.get("plan_end") and d["plan_end"] != d["approx_sale_date"] else ""))
+        if d.get("method"):
+            lines.append(f"方式：{d['method']}")
+        if d.get("withdrawn"):
+            lines.append("这份计划已撤回")
         if d.get("broker"):
             lines.append(f"经纪商：{d['broker']}")
     if d.get("note"):
@@ -278,12 +305,23 @@ class CalendarSync:
         # 我们自己删掉的（事件从库里消失）记一个“代数”，事件原样回来时代数不同、键也不同（2026-10-21 审查发现）
         gen = self.storage.kv_get(_gen_key(cid, e.key)) or "0"
         idem = hashlib.sha256(f"{cid}|{e.key}|{h}|{retry_tag}|{gen}".encode()).hexdigest()
+        # 上次建这个日程没确认成功（超时：飞书那边可能已经建好了）：沿用上次的键，否则事件内容一变（确认、改时间）
+        # 键就跟着变，飞书里多出一个不在映射里、永远不会删的旧日程（审查 feishu-3）。沿用旧键时飞书可能
+        # 原样返回按旧内容建的那个，所以内容不同时哈希留空，下次同步按现在的内容更新
+        pkey = _pending_key(cid, e.key)
+        pending = (self.storage.kv_get(pkey) or "").split("|")
+        stored_hash = h
+        if len(pending) == 2 and pending[0]:
+            idem, stored_hash = pending[0], (h if pending[1] == h else "")
+        else:
+            self.storage.kv_set(pkey, f"{idem}|{h}")
         created = await self.api.create_event(cid, body, idempotency_key=idem)
         event_id = created.get("event_id")
         if not event_id:
             raise FeishuError(-1, "创建日程的响应里没有 event_id", "创建日程", area="calendar")
         # 先记下映射再加参与人：加参与人失败时下次同步不会重复建日程（哈希里不含参与人状态的话会漏加，所以失败时清掉哈希）
-        self.storage.set_feishu_calendar_event(cid, e.key, event_id, h)
+        self.storage.set_feishu_calendar_event(cid, e.key, event_id, stored_hash)
+        self.storage.kv_delete(pkey)
         if attendee:
             try:
                 await self.api.add_event_attendees(cid, event_id, [attendee])

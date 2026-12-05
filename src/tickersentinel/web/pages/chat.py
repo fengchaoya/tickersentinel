@@ -1,6 +1,7 @@
 """网页上提问（总览页左边的“对话”选项卡）：和飞书里同一套对话（agents/chat.py 的 ChatAgent，带查询工具）。
 用飞书推送时和飞书是**同一个会话**（chat_id = FEISHU_CHAT_ID）：上下文共用，飞书里的问答也显示在网页上（2026-11-01 用户要求）；
-没有飞书时会话 id = web。历史存在 chat_messages 里；/new 清空。本地大模型一次回答要 20–50 秒，前端先显示“思考中”。
+没有飞书时会话 id = web。历史存在 chat_messages 里；/new 清空。网页上的每一问一答都入库（/macro、/scope、出错的也算，
+_keep），否则每分钟刷新对话记录时会被抹掉；它们也就进了之后提问的上下文。本地大模型一次回答要 20–50 秒，前端先显示“思考中”。
 
 路由：
 - GET  /partials/chat     最近几轮问答（页面打开时显示）
@@ -69,13 +70,37 @@ async def chat_api(request: Request):
         return JSONResponse({"ok": False, "error": f"问题太长：最多 {MAX_TEXT} 字"}, status_code=422)
     from tickersentinel.agents.chat import IncomingMessage
 
+    cid = chat_id(ctx)
     try:
         ref = str((body or {}).get("reply_to_text") or "").strip()[:MAX_CONTEXT] or None  # 像在飞书里回复那条推送
-        msg = IncomingMessage(text=text, chat_id=chat_id(ctx), reply_to_text=ref)
+        msg = IncomingMessage(text=text, chat_id=cid, reply_to_text=ref)
         answer = await asyncio.wait_for(ctx.chat.handle(msg), ANSWER_TIMEOUT)
     except TimeoutError:
-        return JSONResponse({"ok": False, "error": f"等了 {ANSWER_TIMEOUT / 60:.0f} 分钟还没有回答，大模型可能没在运行"})
+        error = f"等了 {ANSWER_TIMEOUT / 60:.0f} 分钟还没有回答，大模型可能没在运行"
+        _keep(ctx, cid, text, error)
+        return JSONResponse({"ok": False, "error": error})
     except Exception as exc:  # 和飞书一样：出错只回一句，详情在日志
         log.exception("网页提问处理失败")
-        return JSONResponse({"ok": False, "error": f"处理这个问题时出错了：{type(exc).__name__}: {exc}"[:300]})
-    return JSONResponse({"ok": True, "answer_html": str(md_to_html(answer or "（没有回答）"))})
+        error = f"处理这个问题时出错了：{type(exc).__name__}: {exc}"[:300]
+        _keep(ctx, cid, text, error)
+        return JSONResponse({"ok": False, "error": error})
+    answer = answer or "（没有回答）"
+    _keep(ctx, cid, text, answer)
+    return JSONResponse({"ok": True, "answer_html": str(md_to_html(answer))})
+
+
+def _keep(ctx, cid: str, text: str, answer: str) -> None:
+    """把这一问一答记进对话记录（ChatAgent 只记走大模型答成的那种）：/macro、/scope 的方案与确认、降级提示、出错，
+    不入库的话页面每分钟刷新一次对话记录（/partials/chat）就把它们抹掉了（/scope 的方案还等着读者回“确认”）。
+    ChatAgent 已经记过的（最后两条就是这一问一答）不重复记；/new 清空了记录，不记。"""
+    from tickersentinel.agents.chat import RESET_COMMANDS
+
+    if text in RESET_COMMANDS:
+        return
+    try:
+        if ctx.storage.recent_chat(cid, 2) == [("user", text), ("assistant", answer)]:
+            return
+        ctx.storage.add_chat_message(cid, "user", text)
+        ctx.storage.add_chat_message(cid, "assistant", answer)
+    except Exception:  # 记不进去只是刷新后看不到，不影响这次回答
+        log.exception("网页提问的回答没有记进对话记录")

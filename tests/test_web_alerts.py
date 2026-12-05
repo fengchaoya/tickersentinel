@@ -837,3 +837,41 @@ async def test_chart_api_passes_bar_store(settings, calendar):
     ctx = make_ctx(settings, storage=st, now=NOW, bars=bar_store_from(market))
     async with client(ctx) as c:
         assert 'data-has-prices="1"' in (await c.get(f"/alerts/{aid}")).text
+
+
+async def test_chart_converts_stored_prev_close_after_a_split(settings, calendar):
+    """入库时记下的参照价（alerts.prev_close）是当时的价格：之后拆了股，分钟线（库里换算过的、Yahoo 现取的）都是新价格，
+    参照价要跟着换算，不然整条线差出一个拆股比例（2026-11-07 审查发现）。"""
+    market = build_market(calendar)
+    ts = at(market.target, 120)
+    prev_close = float(market.daily["MU"]["close"].iloc[-2])
+    trig = [_rapid(anchor=ts - timedelta(minutes=20))]
+    store = bar_store_from(market)
+    want = await alerts_chart.build(settings, calendar, CountingPrices(market), _alert("MU", ts, triggers=trig,
+                                                                                        prev_close=prev_close), NOW, store=store)
+    day = (ts + timedelta(days=1)).date()  # 异动之后一拆三
+    store.conn.execute("INSERT INTO splits VALUES ('MU', ?, 3.0, 0, 'x')", (day.isoformat(),))
+    store.conn.commit()
+    old = _alert("MU", ts, triggers=trig, prev_close=prev_close * 3)  # 当时记下的是旧价格
+    got = await alerts_chart.build(settings, calendar, CountingPrices(market), old, NOW, store=store)
+    sym = next(s for s in got["series"] if s["role"] == "symbol")
+    exp = next(s for s in want["series"] if s["role"] == "symbol")
+    assert sym["ref"] == pytest.approx(exp["ref"]) and sym["points"] == exp["points"]
+
+
+async def test_chart_keeps_prev_close_when_drawn_bars_are_old_scale(settings, calendar):
+    """现取的分钟线还是旧价格时（夜盘的成交历史不换算），参照价不能除：按画出来的 K 线挑口径。"""
+    from tickersentinel.barstore import BarStore
+
+    market = build_market(calendar)
+    ts = at(market.target, 120)
+    prev_close = float(market.daily["MU"]["close"].iloc[-2])
+    trig = [_rapid(anchor=ts - timedelta(minutes=20))]
+    alert = _alert("MU", ts, triggers=trig, prev_close=prev_close)
+    want = await alerts_chart.build(settings, calendar, CountingPrices(market), alert, NOW)
+    store = BarStore(":memory:")  # 库里没有这段分钟线（走现取），但记着之后一拆三
+    store.conn.execute("INSERT INTO splits VALUES ('MU', ?, 3.0, 0, 'x')", ((ts + timedelta(days=1)).date().isoformat(),))
+    got = await alerts_chart.build(settings, calendar, CountingPrices(market), alert, NOW, store=store)
+    assert got["source"] == "Yahoo"
+    sym = next(s for s in got["series"] if s["role"] == "symbol")
+    assert sym["ref"] == pytest.approx(prev_close) and sym["points"] == want["series"][0]["points"]

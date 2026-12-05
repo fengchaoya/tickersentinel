@@ -131,6 +131,54 @@ async def test_ask_errors_and_missing_chat_are_reported(settings, monkeypatch):
         assert "没有接上对话功能" in (await c.get("/partials/chat")).text
 
 
+async def test_answers_that_skip_the_llm_and_errors_survive_the_refresh(settings):
+    """frontother-1：/macro、/scope、降级提示、出错的回答 ChatAgent 不入库；页面每分钟刷新对话记录（/partials/chat）时会被抹掉。
+    网页这边补记一问一答；走大模型、ChatAgent 自己记过的不重复记；/new 不记。"""
+    from tickersentinel.agents.chat import ChatAgent
+    from tickersentinel.llm.client import LLMClient
+
+    st = Storage(":memory:")
+    ctx = make_ctx(settings, storage=st)
+    ctx.chat = ChatAgent(settings, LLMClient(settings.llm), st)  # 没有宏观数据源：/macro 直接回一句
+    async with client(ctx) as c:
+        js = (await c.post("/api/chat", json={"text": "/macro"}, headers=write_headers(ctx))).json()
+        assert js["ok"] and "宏观数据没有开启" in js["answer_html"]
+        log = (await c.get("/partials/chat")).text
+        assert "/macro" in log and "宏观数据没有开启" in log
+        await c.post("/api/chat", json={"text": "/new"}, headers=write_headers(ctx))
+        assert st.recent_chat("web", 10) == []
+    # ChatAgent 自己记过的：不重复
+    ctx = ctx_with_chat(settings)
+    async with client(ctx) as c:
+        await c.post("/api/chat", json={"text": "MU 呢？"}, headers=write_headers(ctx))
+    assert len(ctx.storage.recent_chat("web", 10)) == 2
+    # 出错：问题和错误说明也留着
+    ctx = ctx_with_chat(settings, boom=True)
+    async with client(ctx) as c:
+        await c.post("/api/chat", json={"text": "为什么跌"}, headers=write_headers(ctx))
+        log = (await c.get("/partials/chat")).text
+    assert "为什么跌" in log and "LM Studio 没开" in log
+
+
+async def test_stale_token_is_marked_and_a_fresh_one_can_be_fetched(settings):
+    """frontother-3（报告附录 B）/ -4（审查单元编号）：重启后 token 换了，403 带 X-Tsen-Stale-Token，页面去 /api/token 换新的重发。"""
+    from pathlib import Path
+
+    ctx = ctx_with_chat(settings)
+    async with client(ctx) as c:
+        r = await c.post("/api/chat", json={"text": "hi"}, headers={"X-Tsen-Token": "old", "Origin": "http://127.0.0.1:8765"})
+        assert r.status_code == 403 and r.headers.get("x-tsen-stale-token") == "1"
+        r = await c.post("/api/chat", json={"text": "hi"}, headers={"X-Tsen-Token": ctx.token, "Origin": "https://evil.example"})
+        assert r.status_code == 403 and "x-tsen-stale-token" not in r.headers  # 跨站的不是“过期”，不换
+        r = await c.get("/api/token")
+        assert r.json() == {"token": ctx.token} and r.headers["cache-control"] == "no-store"
+        assert (await c.get("/api/token", headers={"Sec-Fetch-Site": "cross-site"})).status_code == 403
+    js = (Path(__file__).parents[1] / "src" / "tickersentinel" / "web" / "static" / "js" / "app.js").read_text(encoding="utf-8")
+    assert 'r.headers.get("X-Tsen-Stale-Token")' in js and "refreshToken().then" in js
+    ov = (Path(__file__).parents[1] / "src" / "tickersentinel" / "web" / "static" / "js" / "overview.js").read_text(encoding="utf-8")
+    assert "restore();" in ov and "chatInput.value = text" in ov  # 没答成时问题放回输入框
+
+
 async def test_overview_has_chat_box_instead_of_status_card(settings):
     ctx = ctx_with_chat(settings)
     async with client(ctx) as c:

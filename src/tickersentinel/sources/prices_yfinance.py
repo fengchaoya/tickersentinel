@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 import gc
 import logging
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 
 import pandas as pd
 
@@ -20,7 +20,8 @@ from tickersentinel.timeutil import ET, UTC, utcnow
 
 log = logging.getLogger(__name__)
 
-_COLS = {"Open": "open", "High": "high", "Low": "low", "Close": "close", "Adj Close": "adj_close", "Volume": "volume"}
+_COLS = {"Open": "open", "High": "high", "Low": "low", "Close": "close", "Adj Close": "adj_close", "Volume": "volume",
+         "Stock Splits": "splits"}
 
 
 def split_by_symbol(df: pd.DataFrame | None, symbols: list[str]) -> dict[str, pd.DataFrame]:
@@ -39,11 +40,53 @@ def split_by_symbol(df: pd.DataFrame | None, symbols: list[str]) -> dict[str, pd
     result = {}
     for s, sub in out.items():
         sub = sub.rename(columns=_COLS)
-        keep = [c for c in ("open", "high", "low", "close", "adj_close", "volume") if c in sub.columns]
+        keep = [c for c in ("open", "high", "low", "close", "adj_close", "volume", "splits") if c in sub.columns]
+        events = _split_column(sub)
         sub = sub[keep].dropna(subset=["close"])
         if not sub.empty:
+            # 收盘为空的行照旧丢掉，但上面的拆股不能跟着丢：2026-11-21 实测 SNDK 除权日（11-20，一拆八）那一行 Yahoo 的
+            # Close 是 NaN、Stock Splits 是 8.0，丢掉以后没有一处知道拆过股（现取的历史分钟线换算不了，detect/splits.py）
+            sub.attrs["splits"] = events
             result[s] = sub
     return result
+
+
+def _split_column(sub: pd.DataFrame) -> dict[date, float]:
+    """日线 splits 列里的拆股 {除权日: 比例}（含收盘为空的行）。"""
+    if "splits" not in sub.columns:
+        return {}
+    out = {}
+    for i, v in sub["splits"].items():
+        try:
+            v = float(v)
+        except (TypeError, ValueError):
+            continue
+        if v == v and v > 0 and v != 1.0:
+            out[pd.Timestamp(i).date()] = v
+    return out
+
+
+Splits = dict[str, tuple[list[tuple[date, float]], dict[date, float]]]
+
+
+def split_events(df: pd.DataFrame | None, symbols: list[str]) -> Splits:
+    """yf.download(actions=True) 的结果里的拆股：{代码: ([(除权日, 比例)], {日期: 日收盘})}（3.0 = 一拆三，合股小于 1；没拆过的不列）。
+    日收盘是 Yahoo 换算过拆股的（auto_adjust=False 的 Close 只换算拆股、不换算分红），分钟线库按它判断哪些 K 线还是旧价格。"""
+    if df is None or df.empty or not isinstance(df.columns, pd.MultiIndex):
+        return {}
+    level = 0 if any(s in set(df.columns.get_level_values(0)) for s in symbols) else 1
+    out: Splits = {}
+    for s in symbols:
+        try:
+            sub = df.xs(s, axis=1, level=level)
+            col = sub["Stock Splits"]
+        except KeyError:
+            continue
+        ev = [(pd.Timestamp(i).date(), float(v)) for i, v in col.dropna().items() if float(v) > 0 and float(v) != 1.0]
+        if ev:
+            closes = sub["Close"].dropna() if "Close" in sub else pd.Series(dtype=float)
+            out[s] = (ev, {pd.Timestamp(i).date(): float(v) for i, v in closes.items() if float(v) > 0})
+    return out
 
 
 def _to_utc_index(df: pd.DataFrame) -> pd.DataFrame:
@@ -177,7 +220,9 @@ class YFinancePriceSource(PriceSource):
             failed.update(bad)
             for sym, sub in split_by_symbol(raw, live).items():
                 if sym not in bad:
-                    parts[sym].append(sub)
+                    # 每段先各自转 UTC 再拼：yfinance 把一次下载的索引统一成“有数据的代码”里最常见的交易所时区，
+                    # 两段的构成不同（某个市场长假、某个代码前一段失败）时区就不同，拼出 object 索引、抛 ValueError（审查 prices-5）
+                    parts[sym].append(_to_utc_index(sub))
             # 从旧到新一段段取：某个代码这一段失败了，就不再取它更新的段——返回的数据停在断掉的地方，
             # 分钟线采集下一轮从库里最后一根接着取，不会在中间留下一个永远补不上的空洞
             live = [s for s in live if s not in bad]
@@ -185,7 +230,7 @@ class YFinancePriceSource(PriceSource):
         out = Bars(failed=failed)
         for sym, frames in parts.items():
             if frames:
-                df = _to_utc_index(pd.concat(frames))
+                df = pd.concat(frames).sort_index(kind="stable")  # 稳定排序：两段重叠的那一分钟留后一段的
                 out[sym] = df[~df.index.duplicated(keep="last")]
         if not out:
             if failed:  # 不是休市：限流、网络出错（监控那边会换兜底的数据源，采集计入失败）
@@ -200,11 +245,25 @@ class YFinancePriceSource(PriceSource):
 
     def _daily_sync(self, symbols, lookback_days):
         start = (utcnow() - timedelta(days=int(lookback_days * 1.6) + 10)).date()
-        raw, _ = self._download(symbols, start=start.isoformat(), interval="1d")
+        # actions=True：带上拆股列（splits，除权日那一行是比例）——除权日检测要把前几段按旧价格记的高低点换算掉（prepare_context）
+        raw, _ = self._download(symbols, start=start.isoformat(), interval="1d", actions=True)
         out = {s: _to_date_index(df) for s, df in split_by_symbol(raw, symbols).items()}
         if not out:
             raise SourceError(f"[yfinance] 日线没有返回任何数据（{', '.join(symbols)}）：网络或限流")
         return out
+
+    async def splits(self, symbols, since: datetime) -> "Splits":
+        """since 以来的拆股和换算过拆股的日收盘（{代码: ([(除权日, 比例)], {日期: 收盘})}，只列拆过的），
+        给分钟线库换算旧价格用（barstore.apply_split）。一个都取不到（网络、限流）时抛 SourceError。"""
+        return await asyncio.to_thread(self._splits_sync, list(symbols), since)
+
+    def _splits_sync(self, symbols: list[str], since: datetime) -> "Splits":
+        raw, failed = self._download(symbols, start=since.date().isoformat(), interval="1d", actions=True)
+        if (raw is None or raw.empty) and failed:
+            raise SourceError(f"[yfinance] 查拆股失败：{next(iter(failed.values()))[:150]}")
+        if failed:
+            log.warning("查拆股：%d 个代码取不到（%s），下次再查", len(failed), "、".join(sorted(failed)[:5]))
+        return split_events(raw, symbols)
 
     async def latest_quotes(self, symbols):
         daily = await self.daily_bars(symbols, lookback_days=10)

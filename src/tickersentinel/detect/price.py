@@ -90,6 +90,20 @@ def volume_ratio(volume: np.ndarray, profile: np.ndarray | None, w: int | None) 
     return actual / expected if expected > 0 else None
 
 
+def _to_last_real(v: pd.DataFrame) -> pd.DataFrame:
+    """视图切到最后一根真实 K 线为止（session_frame 的 real 列）。实盘取到的分钟线本来就止于最后一笔成交（n_obs），这一步是空操作；
+    回放用的是整段数据，没有成交的分钟由前向填充补出来——不切的话，只靠“时间过去”就成立的条件（攒够最短窗口、开头预热、冷却到期 / 扩大、
+    窗口滑走旧起点）回放在没成交的那一分钟就推，实盘要等下一笔成交（成交稀疏的盘前、盘后、夜盘、首尔 NXT；
+    tests/test_replay_live_consistency.py，2026-11-28）。没有 real 列的（篮子、旧调用）原样返回。"""
+    if v.empty or "real" not in v.columns:
+        return v
+    real = v["real"].to_numpy(dtype=bool)
+    if not real.any():
+        return v.iloc[:0]
+    last = int(np.flatnonzero(real)[-1]) + 1
+    return v if last == len(v) else v.iloc[:last]
+
+
 class PriceAnomalyDetector:
     def __init__(self, cfg: PriceRules, rules: dict[str, PriceRules] | None = None):
         """cfg：默认检测参数；rules：按资产的检测参数（config/assets.yaml 的警报标准，见 Settings.rules_for）。"""
@@ -106,7 +120,7 @@ class PriceAnomalyDetector:
     def evaluate(self, ctx: SessionContext, frames: dict[str, pd.DataFrame], as_of: datetime | None = None) -> list[Alert]:
         """frames：经 session_frame() 对齐的当日分钟数据（需包含基准与同业）。返回候选异动（未经冷却过滤）。"""
         k = self.bars_until(ctx, as_of)
-        views = {s: f.iloc[: min(f.attrs.get("n_obs", 0), k)] for s, f in frames.items()}
+        views = {s: _to_last_real(f.iloc[: min(f.attrs.get("n_obs", 0), k)]) for s, f in frames.items()}
         if getattr(ctx.session, "kind", "regular") in THIN_SEGMENTS:
             views = {s: despike(v) for s, v in views.items()}
         alerts = []
@@ -250,6 +264,7 @@ class PriceAnomalyDetector:
             benchmark=bench,
             **asdict(contexts[head.context_window]),
             contexts=contexts,
+            path=v["close"],
         )
 
 

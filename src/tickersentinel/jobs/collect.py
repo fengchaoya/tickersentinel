@@ -2,12 +2,17 @@
 
 采哪些代码（targets）：
 - 宏观变量：settings.yaml 的 macro.indicators 和生效主题的 indicators（symbol 与 off_hours_symbol 都采，盘前盘后都要）；
-- 监控分组（jobs/monitor.build_groups）里每组要取的代码：持仓、基准、同业、夜间信号、篮子成分；hours: 24x5 的持仓另取夜盘。
+- 监控分组（jobs/monitor.build_groups）里每组要取的代码：持仓、基准、同业、夜间信号、篮子成分；hours: 24x5 的持仓另取夜盘；
+- 议息概率（macro.fed_odds）要用的 30 天联邦基金期货：本月起 2 × 会议数 + 1 个月的 ZQ 合约（fedwatch.rolling_contracts），
+  跨月时自动换一组（上个月的合约到期了，不再采；库里的留着）。网页的议息概率小图读这些分钟线现算。
 监控范围热更新（App.apply_scope）时 reload()，新加的代码自动补历史。
 
 怎么取：
 - 白天（含盘前盘后）一律用 yfinance，不走行情路由的 Alpaca 兜底：同一个代码的分钟线不混用两个来源（决策 18：成交量口径不同）；
 - 夜盘用行情源的 overnight_bars（Hyperliquid，只返回夜盘时段），来源记为 hyperliquid。
+- 首尔股票（.KS / .KQ）在 sources.prices.korea: naver 时直接用 Naver（不走兜底：Naver 一时取不到就记失败、下一轮从断掉的地方再取，
+  不让 yfinance 的延迟数据混进来），来源按市场记 naver_krx / naver_nxt。Naver 只保留约 6 个交易日，所以库里积累的才是完整数据；
+  补历史时更早的部分（超出 NAVER_DAYS）用 yfinance，按首尔日期整天切开，来源记 yfinance。
 
 增量：每个代码从“库里最后一根和上次查到的时刻里较晚的那个”往前 OVERLAP（40 分钟）取到现在——期货、利率在 Yahoo 上延迟 10–15 分钟，
 首尔、东京延迟 20 分钟，最近几根还会被修正，同一分钟再写一次就覆盖。起点相近（RECENT 以内）的合成一次批量下载；停机后的空档单独一批补，
@@ -15,6 +20,8 @@
 
 取数失败和休市要分清（2026-10-31）：yfinance 对每个代码分别记错误，“没数据”（休市、没成交）照常推进“查到哪一刻”；
 限流、网络出错的代码不推进，下一轮从库里最后一根往前重取，恢复后自动补上断掉的那段（以前一律当休市，那段就永久缺了）。
+夜盘（Hyperliquid）有自己的游标（_night_checked），只在夜盘取成功时推进；失败计入失败轮数，补历史时夜盘失败也进 _failed 重补。
+游标只在内存里，刚启动时从库里最后一根 hyperliquid 来源的 K 线接上（最多往前 NIGHT_CATCHUP），Hyperliquid 断开期间重启也能补回那段夜盘。
 
 顺带：财政部收益率曲线每 12 小时刷新一次（全年逐日，画日线）；超过 keep_minute_days 的 1 分钟线每天压一次成 5 分钟线。
 失败记日志和状态（App 写进心跳，网页顶栏小标悬停能看到）；连续失败 bars.alert_after_failures 轮推一条提醒（App.collect_bars），
@@ -49,6 +56,19 @@ RECENT = timedelta(hours=2)
 RETRY_FAILED = timedelta(minutes=30)  # 补历史失败的代码，隔这么久再试
 CURVE_EVERY = timedelta(hours=12)
 COMPACT_EVERY = timedelta(hours=24)
+SPLIT_EVERY = timedelta(hours=6)  # 多久查一次拆股（Yahoo 拆股当天就有记录；库里拆股前的旧价格要换算，见 barstore.apply_split）
+RESCAN_DAYS = 40  # 这么多天以内的拆股每次查都重扫：补历史（29 天）时混进来的旧价格（夜盘成交历史不换算）也换掉
+_NO_SPLITS = ("=", "^", "-USD", ":")  # 期货、汇率、指数、加密货币、伪代码：不会拆股，不去查
+_FUTURES_SUFFIX = (".CBT", ".CME", ".NYM", ".CMX", ".NYB")
+
+
+def may_split(symbol: str) -> bool:
+    """股票 / ETF 才可能拆股（查拆股时跳过期货、汇率、指数、加密货币、议息的 ZQ 合约）。"""
+    return not any(x in symbol for x in _NO_SPLITS) and not symbol.upper().endswith(_FUTURES_SUFFIX)
+# 重启后夜盘最多往前补这么久（从库里最后一根 hyperliquid K 线接上，_night_start）：Hyperliquid 的 1 分钟线只保留最近 5000 根
+# （约 3.5 天），再早的只有摊开的 5 分钟线。最后一根很久以前（合约下架过、断开好几天）时也只重取这么多，更早的缺口不再补。
+NIGHT_CATCHUP = timedelta(days=3)
+NAVER_DAYS = timedelta(days=5)  # 起点早于这么久以前才用 yfinance 补更早的部分（Naver 保留约 6 个交易日 ≈ 8 个自然日）
 
 
 @dataclass(frozen=True)
@@ -73,8 +93,8 @@ class CollectStatus:
                 "symbols": symbols, "backfilling": len(self.backfilling)}
 
 
-def collect_targets(settings: "Settings", calendar: "MarketCalendar") -> dict[str, Want]:
-    """要存的代码 → 怎么取（盘前盘后、夜盘）。同一个代码出现在几处时取并集。"""
+def collect_targets(settings: "Settings", calendar: "MarketCalendar", now: datetime | None = None) -> dict[str, Want]:
+    """要存的代码 → 怎么取（盘前盘后、夜盘）。同一个代码出现在几处时取并集。now 决定议息概率用哪几个月的 ZQ 合约。"""
     from tickersentinel.jobs.monitor import build_groups
 
     out: dict[str, Want] = {}
@@ -91,6 +111,11 @@ def collect_targets(settings: "Settings", calendar: "MarketCalendar") -> dict[st
             add(ind.symbol, True, False)
             add(ind.off_hours_symbol, True, False)
             add(ind.proxy_symbol, True, False)  # 收益率夜里没数据：存对应的国债期货，网页用它折算
+        if settings.macro.fed_odds.enabled:
+            from tickersentinel.fedwatch import rolling_contracts
+
+            for sym in rolling_contracts(now or utcnow(), settings.macro.fed_odds.meetings):
+                add(sym, True, False)
     try:
         groups = build_groups(settings, calendar)
     except Exception as exc:  # 配置或交易日历出问题：至少把宏观变量存下来
@@ -105,7 +130,7 @@ def collect_targets(settings: "Settings", calendar: "MarketCalendar") -> dict[st
 class BarCollector:
     def __init__(self, settings: "Settings", calendar: "MarketCalendar", store: "BarStore", *,
                  day: "PriceSource | None" = None, night: "PriceSource | None" = None,
-                 macro: "MacroSource | None" = None, clock=utcnow):
+                 macro: "MacroSource | None" = None, korea: "PriceSource | None" = None, clock=utcnow):
         from tickersentinel.sources.prices_yfinance import YFinancePriceSource
 
         self.settings = settings
@@ -113,15 +138,22 @@ class BarCollector:
         self.store = store
         self.day = day or YFinancePriceSource()
         self.night = night
+        self.korea = korea  # sources.prices.korea: naver 时的 Naver 源（sources.korea_source），首尔股票用它采
         self.macro = macro
         self.clock = clock
         self.status = CollectStatus()
         self._targets: dict[str, Want] | None = None
+        self._targets_month: tuple[int, int] | None = None  # 按哪个月算的（议息概率的 ZQ 合约按月滚动）
         self._checked: dict[str, datetime] = {}  # 这个进程里最后一次成功查到哪一刻（休市的代码不必每轮从库里最后一根重查）
         self._failed: dict[str, datetime] = {}  # 补历史失败的时刻
+        # 夜盘（Hyperliquid）自己的“查到哪一刻”：只在夜盘取数成功时推进。白天的 _checked 夜里照样推进（yfinance 夜里没数据 = 休市），
+        # 夜盘跟着它走的话，Hyperliquid 断掉的那段恢复后就永远补不回来了
+        self._night_checked: dict[str, datetime] = {}
         self._backfill_task: asyncio.Task | None = None
         self._curve_at: datetime | None = None
+        self._curve_done: set[int] = set()  # 这个进程里已经在次年取过整年的往年（库里没到年末最后一个工作日也不再取）
         self._compact_at: datetime | None = None
+        self._split_at: datetime | None = None
         self._lock = asyncio.Lock()
 
     @property
@@ -129,8 +161,12 @@ class BarCollector:
         return self.settings.bars
 
     def targets(self) -> dict[str, Want]:
-        if self._targets is None:
-            self._targets = collect_targets(self.settings, self.calendar)
+        from tickersentinel.fedwatch import et_month
+
+        now = self.clock()
+        if self._targets is None or (self.settings.macro.fed_odds.enabled and et_month(now) != self._targets_month):
+            self._targets = collect_targets(self.settings, self.calendar, now)
+            self._targets_month = et_month(now)
         return self._targets
 
     def reload(self) -> None:
@@ -151,7 +187,7 @@ class BarCollector:
             new = [s for s in targets if s not in self._checked and self.store.last_ts(s) is None]
             starts = {s: self._start(s, now) for s in targets if s not in new}
             rows, errors = 0, []
-            for (prepost, tier), syms in self._batches(starts, targets, now).items():
+            for (prepost, _tier), syms in self._batches(starts, targets, now).items():
                 start = max(min(starts[s] for s in syms), now - timedelta(days=max(self.cfg.backfill_days, 1)))
                 try:
                     n, failed = await self._fetch_day(syms, start, now, prepost=prepost)
@@ -163,11 +199,22 @@ class BarCollector:
                     errors.append(str(exc))
             night = [s for s in starts if targets[s].night]
             if night and self.night is not None:
-                start = min(starts[s] for s in night)
+                nstarts = {s: self._night_start(s, starts[s], now) for s in night}
+                start = max(min(nstarts.values()), now - timedelta(days=max(self.cfg.backfill_days, 1)))
                 try:
-                    rows += await self._fetch_night(night, start, now)
-                except SourceError as exc:  # 夜盘取不到只少了夜盘
-                    log.warning("分钟线采集：夜盘失败：%s", exc)
+                    n, nfailed = await self._fetch_night(night, start, now)
+                    rows += n
+                    for s in night:
+                        if s in nfailed:  # 这个合约这一次没取到（其余照常）：不推进它的游标
+                            self._night_checked.setdefault(s, nstarts[s] + OVERLAP)
+                        else:
+                            self._night_checked[s] = now
+                    if nfailed:
+                        errors.append(f"夜盘取数失败（{'、'.join(sorted(nfailed)[:5])}）：{next(iter(nfailed.values()))[:150]}")
+                except SourceError as exc:  # 夜盘取不到只少了夜盘：不推进夜盘的游标，下一轮从断掉的地方再取；计入失败
+                    for s in night:
+                        self._night_checked.setdefault(s, nstarts[s] + OVERLAP)
+                    errors.append(f"夜盘取数失败（{'、'.join(sorted(night)[:5])}）：{str(exc)[:150]}")
             self.status.rows = rows
             if errors:
                 self.status.failures += 1
@@ -189,6 +236,18 @@ class BarCollector:
         ref = max([t for t in (last, checked) if t is not None], default=now)
         return ref - OVERLAP
 
+    def _night_start(self, sym: str, day_start: datetime, now: datetime) -> datetime:
+        """夜盘的起点：夜盘自己的游标往前 OVERLAP。这个进程还没取过夜盘时（刚启动）从库里最后一根 hyperliquid K 线往前 OVERLAP
+        ——不能用库里任意来源的最后一根：Hyperliquid 断开期间 04:00 以后 yfinance 的盘前 K 线照常入库，这时重启的话
+        断掉的那段夜盘就永远补不回来了。最多往前 NIGHT_CATCHUP；库里一根 hyperliquid 都没有时和白天一样。"""
+        checked = self._night_checked.get(sym)
+        if checked is None:
+            checked = self.store.last_ts(sym, source="hyperliquid")
+            if checked is None:
+                return day_start
+            checked = max(checked, now - NIGHT_CATCHUP)
+        return checked - OVERLAP
+
     @staticmethod
     def _batches(starts: dict[str, datetime], targets: dict[str, Want], now: datetime) -> dict[tuple[bool, str], list[str]]:
         """起点相近的合成一次下载：按（盘前盘后、最近 / 空档）分批。"""
@@ -203,20 +262,87 @@ class BarCollector:
         """取一批代码写进库。返回（写入的行数，{取数失败的代码: 原因}）。
         失败的代码（限流、网络；数据源在结果的 failed 里列出）不推进“查到哪一刻”：下一轮还从库里最后一根往前取，
         恢复后把断掉的那段补上。休市没数据的照常推进（不然周末每一轮都从周五重取）。"""
-        try:
-            bars = await self.day.intraday_bars(syms, start=start, end=end + timedelta(minutes=1), prepost=prepost)
-        except NoDataError:  # 休市、周末：这段时间本来就没有 K 线
-            bars = {}
-        failed = {s: e for s, e in (getattr(bars, "failed", None) or {}).items() if s in syms}
-        rows = sum(self.store.upsert(s, df, "yfinance") for s, df in bars.items())
+        from tickersentinel.sources.prices_naver_kr import is_korean
+
+        kr = [s for s in syms if self.korea is not None and is_korean(s)]
+        rest = [s for s in syms if s not in kr]
+        rows, failed = 0, {}
+        if rest:
+            try:
+                bars = await self.day.intraday_bars(rest, start=start, end=end + timedelta(minutes=1), prepost=prepost)
+                failed = {s: e for s, e in (getattr(bars, "failed", None) or {}).items() if s in rest}
+            except NoDataError:  # 休市、周末：这段时间本来就没有 K 线
+                bars = {}
+            except SourceError as exc:  # 整批出错（限流、Yahoo 宕机）：这几个记为失败，同一批的首尔股票照样走 Naver
+                bars, failed = {}, {s: str(exc) for s in rest}
+            rows += sum(self.store.upsert(s, df, "yfinance") for s, df in bars.items())
+        if kr:
+            n, bad = await self._fetch_korea(kr, start, end, prepost=prepost)
+            rows += n
+            failed.update(bad)
         for s in syms:
             if s not in failed:
                 self._checked[s] = end
         return rows, failed
 
-    async def _fetch_night(self, syms: list[str], start: datetime, end: datetime) -> int:
+    async def _fetch_korea(self, syms: list[str], start: datetime, end: datetime, *,
+                           prepost: bool) -> tuple[int, dict[str, str]]:
+        """首尔股票：Naver（按市场记来源）；起点早于 NAVER_DAYS 以前时，Naver 最早那天之前的整天用 yfinance 补
+        （只补整个首尔日期：起点在某天中间时从第二天 00:00 补起，免得同一天里一半 Naver、一半 yfinance；
+        Naver 一根都没给的代码，最近 NAVER_DAYS 那几天也不拿 yfinance 顶）。
+        Naver 出错的代码记为失败（不推进“查到哪一刻”），不改用 yfinance；yfinance 补更早部分失败的（整次出错或
+        结果的 failed 里有它）也记为失败、进 _failed（过 RETRY_FAILED 整段重补），Naver 取到的照样入库。"""
+        from tickersentinel.sources.prices_naver_kr import KST, day_start, first_day
+
+        assert self.korea is not None
+        try:
+            bars = await self.korea.intraday_bars(syms, start=start, end=end + timedelta(minutes=1), prepost=prepost)
+            failed = {s: e for s, e in (getattr(bars, "failed", None) or {}).items() if s in syms}
+        except NoDataError:
+            bars, failed = {}, {}
+        except SourceError as exc:
+            return 0, {s: str(exc) for s in syms}
+        rows = 0
+        if start < end - NAVER_DAYS:  # 补历史：更早的部分 Naver 已经没有了
+            d0 = start.astimezone(KST).date()
+            first = start if start == day_start(d0) else day_start(d0 + timedelta(days=1))  # 整天切开
+            keep = day_start((end - NAVER_DAYS).astimezone(KST).date())  # Naver 保留期内的日期不用 yfinance
+            cuts = {s: (day_start(d) if (d := first_day(bars.get(s))) else keep) for s in syms if s not in failed}
+            cuts = {s: c for s, c in cuts.items() if c > first}
+            if cuts:
+                bad: dict[str, str] = {}
+                try:
+                    old = await self.day.intraday_bars(list(cuts), start=first, end=max(cuts.values()), prepost=prepost)
+                except NoDataError:
+                    old = {}
+                except SourceError as exc:
+                    old, bad = {}, {s: str(exc) for s in cuts}
+                bad.update({s: e for s, e in (getattr(old, "failed", None) or {}).items() if s in cuts})
+                for s, df in old.items():
+                    if s in cuts and df is not None and len(df := df[(df.index >= first) & (df.index < cuts[s])]):
+                        rows += self.store.upsert(s, df, "yfinance")
+                if bad:
+                    log.warning("分钟线采集：用 yfinance 补首尔更早的分钟线失败（%s）：%s", "、".join(bad),
+                                next(iter(bad.values()))[:200])
+                    now = self.clock()
+                    for s, e in bad.items():
+                        failed[s] = f"yfinance 补更早的部分失败：{e}"
+                        self._failed[s] = now
+        for s, df in bars.items():
+            if df is None or df.empty:
+                continue
+            if "venue" in df.columns:
+                for venue, part in df.groupby("venue"):
+                    rows += self.store.upsert(s, part, f"naver_{venue}")
+            else:
+                rows += self.store.upsert(s, df, "naver")
+        return rows, failed
+
+    async def _fetch_night(self, syms: list[str], start: datetime, end: datetime) -> tuple[int, dict[str, str]]:
+        """返回（写入的行数, {代码: 取数失败的原因}）：个别合约出错时其余照常入库（审查 prices-6）。"""
         bars = await self.night.overnight_bars(syms, start=start, end=end)
-        return sum(self.store.upsert(s, df, "hyperliquid") for s, df in bars.items())
+        failed = dict(getattr(bars, "failed", None) or {})
+        return sum(self.store.upsert(s, df, "hyperliquid") for s, df in bars.items()), failed
 
     # ───────── 补历史 ─────────
 
@@ -246,9 +372,12 @@ class BarCollector:
                         raise SourceError(failed[sym])
                     if want.night and self.night is not None:
                         try:
-                            n += await self._fetch_night([sym], start, now)
-                        except SourceError as exc:
-                            log.warning("补夜盘历史失败（%s）：%s", sym, exc)
+                            got, nfailed = await self._fetch_night([sym], start, now)
+                            n += got
+                            if nfailed:
+                                raise SourceError(nfailed.get(sym) or next(iter(nfailed.values())))
+                        except SourceError as exc:  # 夜盘失败也记为失败：过 RETRY_FAILED 整段再补（白天的重写一遍不要紧）
+                            raise SourceError(f"夜盘：{exc}") from exc
                     out[sym] = n
                     self._failed.pop(sym, None)
                     log.info("分钟线库：%s 补了 %d 行（最近 %d 天）", sym, n, days)
@@ -276,6 +405,15 @@ class BarCollector:
             except SourceError as exc:
                 log.warning("财政部收益率曲线入库失败：%s", exc)
                 self._curve_at = now - CURVE_EVERY + timedelta(hours=1)  # 一小时后再试
+        if self._split_at is None or now - self._split_at >= SPLIT_EVERY:
+            self._split_at = now
+            try:
+                await self.check_splits(now)
+            except SourceError as exc:
+                log.warning("查拆股失败（一小时后再试）：%s", exc)
+                self._split_at = now - SPLIT_EVERY + timedelta(hours=1)
+            except Exception:  # pragma: no cover - 查拆股出错不影响采集
+                log.exception("查拆股出错")
         if self._compact_at is None or now - self._compact_at >= COMPACT_EVERY:
             self._compact_at = now
             try:
@@ -285,22 +423,59 @@ class BarCollector:
             except Exception:  # pragma: no cover - 压缩失败不影响采集
                 log.exception("分钟线库压缩失败")
 
+    async def check_splits(self, now: datetime | None = None) -> dict[str, int]:
+        """库里股票 / ETF 的拆股：查 Yahoo，按它换算过拆股的日收盘把还是旧价格的 K 线换算成新价格（BarStore.apply_split）。
+        RESCAN_DAYS 以内的拆股每次都重扫（已经是新价格的不会再除），更早的换算过一次就跳过。返回 {代码: 换算的行数}。
+        数据源没有 splits（测试替身、别的源）时什么都不做。"""
+        now = now or self.clock()
+        lookup = getattr(self.day, "splits", None)
+        if lookup is None:
+            return {}
+        first = await asyncio.to_thread(self.store.first_ts)
+        syms = [s for s in await asyncio.to_thread(self.store.symbols) if may_split(s)]
+        if first is None or not syms:
+            return {}
+        events = await lookup(syms, first - timedelta(days=1))
+        done: dict[str, int] = {}
+        for sym, (evs, closes) in events.items():
+            for day, ratio in evs:
+                recent = (now.date() - day).days <= RESCAN_DAYS
+                if not recent and await asyncio.to_thread(self.store.split_applied, sym, day):
+                    continue
+                n = await asyncio.to_thread(self.store.apply_split, sym, day, ratio, closes, now=now)
+                if n:
+                    done[sym] = done.get(sym, 0) + n
+        return done
+
     async def collect_curve(self, now: datetime | None = None) -> int:
-        """今年的全年逐日曲线；更早的年份库里没有才取（treasury_years 年）。"""
+        """今年的全年逐日曲线；更早的年份库里没有、或者没到该年最后一个工作日（年底停机、12-31 的曲线晚于最后一次刷新）
+        才取（treasury_years 年）。往年在次年 1 月 2 日以后取过一次，这个进程里就不再取（那一年确实缺最后几天时不每 12 小时重取）。"""
         if self.macro is None:
             return 0
         now = now or self.clock()
         have = self.store.curve(date(now.year - self.cfg.treasury_years + 1, 1, 1))
-        have_years = {d.year for d in have.index} if not have.empty else set()
+        last: dict[int, date] = {}
+        for d in ([] if have.empty else have.index):
+            last[d.year] = max(last.get(d.year, d), d)
         rows = 0
         for year in range(now.year - self.cfg.treasury_years + 1, now.year + 1):
-            if year != now.year and year in have_years:
+            if year != now.year and (year in self._curve_done or (year in last and last[year] >= _last_weekday(year))):
                 continue
             curves = await self.macro.treasury_year(year)
             rows += self.store.upsert_curve((c.day, c.yields) for c in curves)
+            if year != now.year and now.date() >= date(year + 1, 1, 2):
+                self._curve_done.add(year)
         return rows
 
     async def aclose(self) -> None:
         if self._backfill_task is not None and not self._backfill_task.done():
             self._backfill_task.cancel()
             await asyncio.gather(self._backfill_task, return_exceptions=True)
+
+
+def _last_weekday(year: int) -> date:
+    """该年最后一个工作日（只看周末；12-31 财政部照常公布曲线）。"""
+    d = date(year, 12, 31)
+    while d.weekday() >= 5:
+        d -= timedelta(days=1)
+    return d

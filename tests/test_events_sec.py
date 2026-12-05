@@ -236,6 +236,17 @@ def test_parse_real_skhy_6ks():
     ("Results for the first half of 2026 will be announced on 28 October 2026 at 08:00 CET.",
      "2026-10-28 08:00 CET", utc(2026, 10, 28, 7, 0), "2026H1"),
     ("The Company will announce its 3Q26 earnings on November 5, 2026.", "2026-11-05", None, "2026Q3"),  # 只有日期
+    # 报告期和 earnings 之间夹着年份（最常见的写法）
+    ("UMC will report its Q3 2026 earnings on October 28, 2026 at 3:00 p.m. Taiwan time.",
+     "2026-10-28 15:00 CST", utc(2026, 10, 28, 7, 0), "2026Q3"),
+    ("The Company will announce third quarter 2026 earnings on October 29, 2026 before the market opens.",
+     "2026-10-29", None, "2026Q3"),
+    ("KB Financial Group will release 3Q 2026 Earnings on October 23, 2026 at 4:00 p.m. KST.",
+     "2026-10-23 16:00 KST", utc(2026, 10, 23, 7, 0), "2026Q3"),
+    ("XYZ will report Q3 FY26 earnings on November 12, 2026 at 4:30 PM ET.",
+     "2026-11-12 16:30 EST", utc(2026, 11, 12, 21, 30), "2026Q3"),
+    ("XYZ will report third quarter fiscal 2026 earnings on November 12, 2026 at 4:30 PM ET.",
+     "2026-11-12 16:30 EST", utc(2026, 11, 12, 21, 30), "2026Q3"),
 ])
 def test_parse_earnings_announcement_variants(text, local_time, at, period):
     a = parse_earnings_announcement(text, date(2026, 10, 14))
@@ -248,6 +259,53 @@ def test_parse_earnings_announcement_variants(text, local_time, at, period):
     "The Company plans to hold a conference call for its 2026 3Q earnings results.",  # 没有日期
 ])
 def test_parse_earnings_announcement_rejects(text):
+    assert parse_earnings_announcement(text, date(2026, 10, 14)) is None
+
+
+@pytest.mark.parametrize("text, filed, local_time", [
+    # 时间段的 am / pm 写在结尾：开始时刻是下午 4:30，不是凌晨 4:30
+    ("ABC will hold a conference call on its third quarter 2026 earnings results on October 22, 2026, "
+     "4:30 - 5:30 p.m. Eastern Time.", date(2026, 10, 14), "2026-10-22 16:30 EDT"),
+    ("ABC will host an earnings call for the third quarter of 2026 on October 22, 2026 from 4:30 to 5:30 PM ET.",
+     date(2026, 10, 14), "2026-10-22 16:30 EDT"),
+    ("ABC will host an earnings call for the third quarter of 2026 on October 22, 2026, 11:00 - 12:00 p.m. ET.",
+     date(2026, 10, 14), "2026-10-22 11:00 EDT"),
+    ("ABC will host an earnings call for the third quarter of 2026 on October 22, 2026, 8:00 - 9:00 a.m. ET.",
+     date(2026, 10, 14), "2026-10-22 08:00 EDT"),
+    # 没有时刻：发布日不是“截至 XX 的季度 / 财年”的期末日
+    ("XYZ will announce its financial results for the second quarter of the fiscal year ending March 31, 2027 "
+     "on November 11, 2026.", date(2026, 10, 20), "2026-11-11"),
+    ("XYZ will release its results for the quarter ending December 31, 2026 on January 28, 2027, "
+     "before the market opens.", date(2026, 12, 1), "2027-01-28"),
+    # 业绩 6-K 里顺带提到临时股东大会：取的是业绩发布那天
+    ("XYZ will announce its third quarter 2026 earnings results on November 5, 2026. The Company will also hold its "
+     "Extraordinary General Meeting of Shareholders on December 3, 2026 at 10:00 a.m. KST.", date(2026, 10, 14),
+     "2026-11-05"),
+])
+def test_parse_earnings_announcement_time_ranges_and_period_ends(text, filed, local_time):
+    a = parse_earnings_announcement(text, filed)
+    assert a is not None and a.local_time == local_time
+
+
+@pytest.mark.parametrize("text", [
+    # 分红、股东大会类 6-K：不是业绩预告
+    "Approved the distribution of earnings for the second quarter of 2026. The ex-dividend date is scheduled for "
+    "December 17, 2026 and the payment date is January 14, 2027.",
+    "Decision on Cash Dividends. Reflecting the operating results for the fiscal year 2026, the Board resolved a "
+    "year-end dividend. Record date: December 31, 2026.",
+    "Results of the Board meeting: the Company will hold its Extraordinary General Meeting of Shareholders on "
+    "December 3, 2026 at 10:00 a.m. KST.",
+    # 报告期后面夹年份的写法放开之后，分红 / 股东大会里的“fiscal 2025 earnings”“retained earnings”仍然不算
+    "The Board approved the distribution of fiscal 2025 earnings. The ex-dividend date is scheduled for "
+    "December 17, 2026 and dividends will be paid on January 14, 2027.",
+    "Decision on Cash Dividends. The Company will pay a quarterly dividend from retained earnings for fiscal 2026. "
+    "Record date: December 31, 2026.",
+    "The Company will hold its Annual General Meeting of Shareholders on March 25, 2027 at 9:00 a.m. KST to approve "
+    "the financial statements and the appropriation of fiscal 2026 earnings.",
+    # 分句里没有分红字样也不算：“fiscal + 年份 + earnings” 不是业绩主题
+    "The Board approved the distribution of fiscal 2025 earnings on December 17, 2026.",
+])
+def test_parse_earnings_announcement_rejects_dividend_and_meeting_6ks(text):
     assert parse_earnings_announcement(text, date(2026, 10, 14)) is None
 
 

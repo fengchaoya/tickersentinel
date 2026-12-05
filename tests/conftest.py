@@ -22,6 +22,97 @@ TARGET_DAY = date(2026, 10, 9)  # 回放/检测用的“当天”（周五）
 BENCH = "SOXX"
 
 
+# ───────── 联网拦截：测试“全部离线”不只靠约定 ─────────
+# 连接（socket.connect / connect_ex，含 asyncio、httpx、requests、yfinance 底层）和 DNS 解析（getaddrinfo）只放行本机：
+# 回环地址、Unix socket（asyncio 的事件循环自己要用）。别的一律抛 NetworkBlocked（是 OSError，代码按“断网”处理），
+# 并且这个测试结束时判失败、写明连了哪里——被代码里宽泛的 except 吞掉的联网也逃不掉。漏换数据源的测试会立刻暴露。
+
+class NetworkBlocked(OSError):
+    pass
+
+
+_NET_ATTEMPTS: list[str] = []
+_LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1", "0.0.0.0", "", None}
+
+
+def _is_local(host) -> bool:
+    if isinstance(host, bytes):
+        host = host.decode("ascii", "replace")
+    if host in _LOCAL_HOSTS:
+        return True
+    h = str(host)
+    return h.startswith("127.") or h.endswith(".localhost") or h == "::ffff:127.0.0.1"
+
+
+def _install_network_guard() -> None:
+    import socket
+
+    if getattr(socket, "_tsen_guarded", False):
+        return
+    real_connect, real_connect_ex, real_getaddrinfo = socket.socket.connect, socket.socket.connect_ex, socket.getaddrinfo
+
+    def _check(sock, address) -> None:
+        if sock.family == getattr(socket, "AF_UNIX", None):
+            return
+        host = address[0] if isinstance(address, tuple) and address else address
+        if not _is_local(host):
+            _NET_ATTEMPTS.append(f"connect {address!r}")
+            raise NetworkBlocked(f"测试不许联网：connect {address!r}（换成假数据源 / httpx.MockTransport）")
+
+    def connect(self, address):
+        _check(self, address)
+        return real_connect(self, address)
+
+    def connect_ex(self, address):
+        _check(self, address)
+        return real_connect_ex(self, address)
+
+    def getaddrinfo(host, *args, **kwargs):
+        if not _is_local(host):
+            _NET_ATTEMPTS.append(f"getaddrinfo {host!r}")
+            raise NetworkBlocked(f"测试不许联网：解析 {host!r}（换成假数据源 / httpx.MockTransport）")
+        return real_getaddrinfo(host, *args, **kwargs)
+
+    socket.socket.connect = connect
+    socket.socket.connect_ex = connect_ex
+    socket.getaddrinfo = getaddrinfo
+    socket._tsen_guarded = True
+
+
+_install_network_guard()
+
+
+# ───────── 测试不读项目根目录的 .env ─────────
+# load_settings 默认会 load_dotenv(PROJECT_ROOT / ".env")；worktree 里 tsen sandbox 拷来的 .env 是作者真实的 key。走 cli.main 之类的测试
+# 一读就把 key 写进 os.environ，之后的测试按 Secrets() 拿到真 key、去连 Alpaca / Finnhub（2026-11-28 联网拦截抓到）。
+# 一律不读；每个测试结束后还原环境变量。
+import tickersentinel.config as _config  # noqa: E402
+
+_config.load_dotenv = lambda *a, **k: False
+
+
+@pytest.fixture(autouse=True)
+def _restore_environ():
+    import os
+
+    saved = dict(os.environ)
+    yield
+    if os.environ != saved:
+        os.environ.clear()
+        os.environ.update(saved)
+
+
+@pytest.fixture(autouse=True)
+def _no_network():
+    """每个测试结束时检查有没有联网尝试（被吞掉的也算）。"""
+    start = len(_NET_ATTEMPTS)
+    yield
+    tried = _NET_ATTEMPTS[start:]
+    del _NET_ATTEMPTS[start:]
+    if tried:
+        pytest.fail("测试尝试联网（已拦下）：" + "；".join(dict.fromkeys(tried)), pytrace=False)
+
+
 @pytest.fixture(scope="session")
 def calendar() -> MarketCalendar:
     return MarketCalendar()
@@ -36,6 +127,7 @@ def settings(tmp_path) -> Settings:
     s.notify.provider = "console"
     s.notify.console_log_path = None
     s.events.macro.enabled = False  # 宏观日程的来源会联网；测试全部离线，需要时在测试里单独打开并替换来源
+    s.macro.fed_odds.enabled = False  # 议息概率要联网（纽约联储、Kalshi、美联储日程页）；tests/test_fed_odds.py 里换成假的再打开
     s.briefs.weekly.linkage_check = False  # 联动体检会查 Yahoo 的相似股票（联网）
     return s
 

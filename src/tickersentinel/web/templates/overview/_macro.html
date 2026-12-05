@@ -60,6 +60,19 @@
   </div>
 </div>
 {%- endif %}
+{%- if m.fed %}
+<div class="mq-group">
+  <div class="mq-gname">议息预期<span class="muted"> · {{ m.fed.day.strftime('%m-%d') }} 会议{% if m.fed.range %}，现在 {{ m.fed.range }}{% if m.fed.inferred %}（按期货推断）{% endif %}{% endif %}</span></div>
+  {#- 不能加 mq-link：那个类的 ::after 要铺满一张表格行（tr.mq-row 定位），放在这里会铺满整页、盖住页面上的点击（2026-11-07 的 bug） #}
+  <a class="mq-fed" href="/macro" title="30 天联邦基金期货按 CME FedWatch 的方法算；Kalshi 是预测市场报价 · 点开看接下来几次会议">
+    {%- if m.fed.moves %}
+    {%- for label, pct in m.fed.moves %}<span>{{ label }} <strong class="num">{{ pct }}%</strong>{% if loop.first and m.fed.change is not none and (m.fed.change|abs) >= 1 %} <span class="muted num">24h {{ '%+.0f'|format(m.fed.change) }}</span>{% endif %}</span>{% if not loop.last %}<span class="muted"> · </span>{% endif %}{% endfor %}
+    <span class="muted">（ZQ）</span>
+    {%- endif %}
+    {%- for label, pct in m.fed.kalshi %}<span class="muted">{% if m.fed.moves %}｜{% endif %}Kalshi {{ label }} <span class="num">{{ pct }}%</span></span>{% endfor %}
+  </a>
+</div>
+{%- endif %}
 {%- for th in m.themes %}
 <div class="mq-group mq-theme">
   <div class="mq-gname">板块指标 · {{ th.name }}</div>

@@ -88,6 +88,8 @@ events:
     jpx: true                    # 东京交易所官方财报日程（东京上市的公司，已确认）
     sec_6k: true                 # 外国发行人（ADR）用 6-K 公布的业绩发布时间（已确认）
     sec_144: true                # 持仓的内部人拟减持通知 Form 144（美国发行人；外国发行人不提交 144）
+    dart_ir: true                # 首尔代码在 DART 申报的业绩说明会时间（已确认）；需要 OPENDART_API_KEY 和 sources.filings.dart.enabled
+    dart_insider: true           # 首尔持仓的内部人交易计划（D005）里的卖出，相关公司不看；同上
   insider_sale_min_usd: 1000000  # 拟减持金额低于 100 万美元的不收录
   digest:
     enabled: true
@@ -122,6 +124,14 @@ macro:
     # 其他可选：铜 HG=F（经济周期）、5 年期利率 ^FVX、3 个月国库券 ^IRX、布伦特 BZ=F、费城半导体指数 ^SOX。
     # 只有盘中数据的指数可以用 off_hours_symbol 在盘外换成盘前盘后也交易的 ETF（宏观页标“ETF”），例如：
     #   - {key: sox, name: 费城半导体, symbol: "^SOX", group: 股指, kind: level, ref: close, off_hours_symbol: "SOXX", off_hours_name: 半导体ETF（SOXX）}
+  # 议息预期（市场隐含的 FOMC 决议概率，类似 CME FedWatch）：30 天联邦基金期货（Yahoo 的 ZQ 各月合约，约延迟 10 分钟）
+  # 按 CME 的方法算；当前目标区间与 EFFR 取自纽约联储；Kalshi 预测市场的报价作对照。都不要 key。
+  # 附在异动推送的宏观快照里一行（in_alert），/macro、tsen macro、网页宏观页（概率表 + 走势小图）和总览看板都能看到。
+  fed_odds:
+    enabled: true
+    meetings: 4                  # 算接下来几次会议（推送只写下一次）；分钟线采集相应存本月起 2×4+1 = 9 个月的 ZQ 合约
+    in_alert: true
+    kalshi: true                 # 同时取 Kalshi 的议息市场（公开行情接口，每 5 分钟一次请求）；不想连它就设 false
 
 # ───────────────────────── 异动归因 ─────────────────────────
 attribution:
@@ -141,6 +151,10 @@ sources:
     fallback: alpaca             # 主源报错或缺代码时用它补：none | alpaca | yfinance（需要对应的 key，没有就不启用）
     official_closes: true        # 日线收盘价优先用 Alpaca SIP（与官方收盘一致；免费账户只给 15 分钟以前的数据，日线够用）
     alpaca_feed: iex             # Alpaca 实时分钟线：免费账户只能 iex（sip 只给 15 分钟以前的，兜底的历史请求会自动用 sip）
+    # 首尔股票（.KS / .KQ）的分钟线与报价：yfinance（默认；延迟约 20 分钟，每天 14:59 以后没有数据，没有 NXT 盘前盘后）|
+    # naver（Naver 证券的非官方接口：实时、正规时段完整含收盘竞价、NXT 08:00–20:00；robots.txt 不允许抓取、可能随时失效，
+    # 取不到时整段退回 yfinance）。日线和官方收盘价一律 yfinance。持有首尔股票并想盯盘前盘后（hours: extended）时改成 naver
+    korea: yfinance
   night:                         # 美股夜盘（美东 20:00–04:00，周日晚到周五凌晨；assets.yaml 里 hours: 24x5 的资产才用）
     provider: hyperliquid        # Hyperliquid 上 trade.xyz 的股票永续合约：公开接口、不要 key；工作日夜里参考价取自 Blue Ocean 夜盘成交，
                                  # 实测和次日盘前开盘的跳空相关 0.99。none = 不取夜盘（24x5 当 extended）
@@ -163,7 +177,7 @@ sources:
       # 各类型的 /A 修订自动包含；SC 13D/G 同时匹配 2024 年底改名后的 SCHEDULE 13D/G
       forms: ["8-K", "6-K", "4", "10-Q", "10-K", "SC 13D", "SC 13G", "424B5"]
     dart:
-      enabled: false             # TODO：韩国 DART 公告，需要 OPENDART_API_KEY
+      enabled: true              # 韩国 DART 公告：需要 OPENDART_API_KEY（没有就跳过）；只对首尔代码（.KS / .KQ）起作用
 
 # ───────────────────────── 大模型 ─────────────────────────
 # 默认全部用本机 LM Studio 里的模型（不花钱、数据不出本机）。云端档案留好了，改 tasks 就能切换。

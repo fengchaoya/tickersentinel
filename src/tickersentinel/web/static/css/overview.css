@@ -32,7 +32,7 @@
 .fc-attribution .fc-icon { background: var(--purple-soft); color: var(--purple); }
 .fc-brief .fc-icon { background: var(--accent-soft); color: var(--accent); }
 .fc-events .fc-icon { background: var(--teal-soft); color: var(--teal); }
-.fc-macro .fc-icon { background: var(--amber-soft); color: var(--amber); }
+.fc-macro .fc-icon { background: var(--amber-soft); color: var(--amber-text); }
 .fc-error .fc-icon { background: var(--red-soft); color: var(--red); }
 .fc-alert.fc-up::before, .fc-alert.fc-down::before { content: ""; position: absolute; left: 0; top: 14px; bottom: 14px; width: 3px;
   border-radius: 0 3px 3px 0; background: var(--up); }
@@ -115,15 +115,18 @@ td.mq-lbl { text-align: right; font-size: 10.5px; color: var(--muted); padding-r
 td.mq-chg { text-align: right; font-weight: 500; }
 td.mq-1h { text-align: right; font-size: 11.5px; opacity: 0.75; }
 .mq-curve { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 13px; }
+.mq-fed { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 4px; font-size: 13px; color: var(--text); }
+.mq-fed:hover { text-decoration: none; background: var(--panel-2); border-radius: var(--radius-sm); }
 .mq-theme { padding-top: 6px; border-top: 1px solid var(--border); }
 .mq-foot { font-size: 11.5px; color: var(--muted); line-height: 1.6; margin-top: 4px; }
 .mq-retry { margin-top: 10px; }
-/* 整行点进 /macro：名称上的链接铺满整行；小走势线跟着涨跌配色（currentColor = .up / .down） */
+/* 整行点进 /macro：名称上的链接用 ::after 铺满它所在的表格行（tr.mq-row 是定位的祖先）。
+   选择器限定在 tr.mq-row 里：放到别处时 ::after 会一路找到 body、铺满整页，盖住页面上别的按钮（2026-11-07“对话”跳到宏观页的 bug） */
 table.mq tr.mq-row { position: relative; }
 table.mq tr.mq-row:hover td { background: var(--panel-2); }
 .mq-link { color: inherit; }
 .mq-link:hover { text-decoration: none; }
-.mq-link::after { content: ""; position: absolute; inset: 0; }
+table.mq tr.mq-row .mq-link::after { content: ""; position: absolute; inset: 0; }
 td.mq-spark { padding: 0 6px !important; line-height: 0; vertical-align: middle; }
 /* 走势线用中性色：线是最近 24 小时，旁边的涨跌是较昨收 / 较美股收盘，两者方向可能相反，同色会误导 */
 td.mq-spark svg { display: block; color: var(--muted); }
@@ -164,7 +167,7 @@ a.ev-title:hover { color: var(--accent); }
 .ov-tabs .actions { margin-left: auto; }
 .ov-unread { display: inline-block; min-width: 18px; height: 18px; padding: 0 5px; margin-left: 6px; border-radius: 9px;
   font-size: 11px; line-height: 18px; text-align: center; font-weight: 600; color: var(--text-2); background: var(--panel-2); }
-.ov-unread.alert { color: #fff; background: var(--accent); }
+.ov-unread.alert { color: var(--on-accent); background: var(--accent); }
 .ov-unread[hidden] { display: none; }
 .ov-pane { flex: 1; min-height: 0; }
 .ov-pane[hidden] { display: none; }

@@ -1,0 +1,46 @@
+{# 议息预期（web/pages/fed.py）：接下来几次会议当次决议的概率，期货（ZQ，按 CME FedWatch 的方法算）和 Kalshi 并排。
+   每格一条横条（各档按颜色分段，和下面小图的线同一套颜色）。 #}
+{%- macro bar(cells) -%}
+<div class="fd-bar" role="img" aria-label="{% for c in cells %}{{ c.label }} {{ '%.0f'|format(c.pct) }}%{% if not loop.last %}，{% endif %}{% endfor %}">
+  {%- for c in cells %}<span class="fd-seg {{ c.cls }}" style="width: {{ '%.2f'|format(c.pct) }}%" title="{{ c.label }} {{ '%.1f'|format(c.pct) }}%"></span>{% endfor -%}
+</div>
+{%- endmacro -%}
+{%- if f.state == "disabled" %}
+<div class="empty small">议息概率没有打开（settings.yaml 的 macro.fed_odds.enabled）。</div>
+{%- elif f.state == "error" %}
+<div class="empty small">议息概率暂时取不到<br><span class="muted">{{ f.reason }}</span></div>
+{%- else %}
+{%- set s = f.snap %}
+<div class="fd-head small">
+  {%- if s.lower is not none %}<span>目标区间 <strong class="num">{{ s.range_label() }}</strong>{% if s.inferred is not none %} <span class="badge badge-amber" title="决议刚公布，纽约联储次日上午才更新区间：按生效月期货反推">按期货推断</span>{% endif %}</span>{% endif %}
+  {%- if s.rate %}<span class="muted">EFFR <span class="num">{{ '%.2f'|format(s.rate.effr) }}%</span>（{{ s.rate.day.strftime('%m-%d') }}，纽约联储）</span>{% endif %}
+  {%- if s.prices_at %}<span class="muted">期货截至 <span class="num">{{ s.prices_at|local('%m-%d %H:%M') }}</span> {{ s.prices_at|tzabbr }}</span>{% endif %}
+  {%- if s.lagging %} <span class="badge badge-amber" title="Yahoo 的联邦基金期货约延迟 10 分钟：决议刚公布时期货还没反映，几分钟后再看">{{ s.lag_note() }}</span>{% endif %}
+</div>
+<div class="table-wrap">
+<table class="data fd-table">
+  <thead><tr>
+    <th>会议</th><th>期货（ZQ）当次决议</th><th class="num" title="概率最大那一档较 24 小时前的变化">24h</th>
+    {%- if f.kalshi_on %}<th>Kalshi</th>{% endif %}<th>会后最可能的区间</th>
+  </tr></thead>
+  <tbody>
+  {%- for r in f.rows %}
+  <tr>
+    <td class="nowrap"><strong class="num">{{ r.day.strftime('%m-%d') }}</strong> <span class="muted small">{{ r.day.strftime('%Y') }}</span></td>
+    <td class="fd-cell">{% if r.zq %}{{ bar(r.zq) }}<div class="fd-txt">{{ r.zq_text }}</div>{% else %}<span class="muted">—</span>{% endif %}</td>
+    <td class="num nowrap" title="{{ r.change_label }}">{% if r.change is none %}<span class="muted">—</span>{% elif (r.change|abs) < 0.5 %}<span class="muted">0</span>{% else %}{{ '%+.0f'|format(r.change) }}{% endif %}</td>
+    {%- if f.kalshi_on %}
+    <td class="fd-cell">{% if r.kalshi %}{{ bar(r.kalshi) }}<div class="fd-txt">{{ r.kalshi_text }}</div>{% else %}<span class="muted">—</span>{% endif %}</td>
+    {%- endif %}
+    <td class="nowrap">{% if r.level %}<span class="num">{{ r.level.label }}</span> <span class="muted num">{{ r.level.pct }}%</span>{% else %}<span class="muted">—</span>{% endif %}</td>
+  </tr>
+  {%- endfor %}
+  </tbody>
+</table>
+</div>
+<div class="fd-legend small">
+  <span><i class="fd-key b-c2"></i>降 ≥50bp</span><span><i class="fd-key b-c1"></i>降 25bp</span><span><i class="fd-key b-hold"></i>不变</span>
+  <span><i class="fd-key b-h1"></i>加 25bp</span><span><i class="fd-key b-h2"></i>加 ≥50bp</span>
+</div>
+{%- if s.errors %}<div class="muted small" title="{% for k, v in s.errors.items() %}{{ k }}：{{ v }}&#10;{% endfor %}">有 {{ s.errors|length }} 项没取到（{{ s.errors|join('、') }}）</div>{% endif %}
+{%- endif %}

@@ -8,6 +8,9 @@
 - bars：1 分钟线，(symbol, ts) 主键，ts = K 线开始时刻的 UTC 秒。同一分钟再写一次就覆盖（Yahoo 会修正最近几根，当前这一根也还没走完）。
 - bars_5m：超过 keep_minute_days 的 1 分钟线压成 5 分钟线（compact），长期保留；读取时两张表自动拼起来。
 - treasury_curve：财政部每日收益率曲线（2Y / 5Y / 10Y / 30Y），画日线用。
+- splits：查到过的拆股（apply_split，累计换算了多少行）。Yahoo 拆股后会把历史分钟线、日线全部换成新价格，库里早先存下的还是旧价格
+  （2026-11-07：SOXX 11-05 一拆三，宏观页 1 个月窗口算出 −76%，实际 −29%）；采集器定期查拆股、按 Yahoo 的日收盘逐根把旧价格换算掉。
+  split_factor 给入库时记下的旧价格（alerts.prev_close）换算用。
 """
 
 from __future__ import annotations
@@ -42,6 +45,14 @@ CREATE TABLE IF NOT EXISTS bars_5m (
     source TEXT,
     PRIMARY KEY (symbol, ts)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS splits (
+    symbol TEXT NOT NULL,
+    day TEXT NOT NULL,
+    ratio REAL NOT NULL,
+    rows INTEGER NOT NULL,
+    applied_at TEXT NOT NULL,
+    PRIMARY KEY (symbol, day)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS treasury_curve (
     day TEXT NOT NULL,
     tenor TEXT NOT NULL,
@@ -52,6 +63,7 @@ CREATE TABLE IF NOT EXISTS treasury_curve (
 
 COLUMNS = ("open", "high", "low", "close", "volume")
 FIVE_MIN = 300
+MIN_SPLIT_LOG = 0.1  # |ln(比例)| 小于这个（约 0.9–1.1 之间）的“拆股”不换算：和相邻两根的正常波动分不开
 
 
 @dataclass
@@ -81,6 +93,66 @@ def _num(x) -> float | None:
     return v if math.isfinite(v) else None
 
 
+REF_DAYS = 5  # 拆股换算：K 线和前后多少天以内的日收盘比
+RUN_GAP = 3600  # 秒：同一来源相邻两根隔得更久就分成两段（美股盘后 → 第二天盘前、首尔 NXT 盘后 → 盘前都隔了几个小时）
+RUN_SPAN = 4 * 3600  # 一段最长 4 小时：段内的正常波动小，和拆股比例分得开
+
+
+def _old_scale(rows, refs: list[tuple[date, float]], lr: float) -> list[tuple[str, int]]:
+    """rows = [(表, ts, close, 来源)]，refs = 新价格口径的日收盘 [(日期, 价)]（升序）。返回还是旧价格的 (表, ts)。
+
+    先按来源和时间切成一段段（同一来源、相邻不超过 RUN_GAP、一段不超过 RUN_SPAN），每段用中位数和前后最近的两个日收盘比
+    （“原值”和“÷ 比例”哪个近就是哪种）——一根一根比时，波动大的那天（开盘 −13%、收盘拉回）离日收盘远的那一截会判错，
+    小比例（5:4）尤其容易（第二轮审查发现）。段内再看有没有哪一根跟这段的中位数差了一个比例（换口径的那一刻落在段内）。"""
+    if not rows:
+        return []
+    import numpy as np
+
+    rows = sorted(rows, key=lambda r: (str(r[3] or ""), r[1]))
+    ts = np.array([r[1] for r in rows], dtype=np.int64)
+    close = np.array([r[2] if r[2] is not None else np.nan for r in rows], dtype=float)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        lc = np.log(close)
+    src = [str(r[3] or "") for r in rows]
+    epoch = date(1970, 1, 1)
+    days = np.array([(d - epoch).days for d, _ in refs], dtype=np.int64)
+    lv = np.log(np.array([v for _, v in refs], dtype=float))
+
+    def judge(v: float, t: int) -> bool | None:
+        """中位数 v（对数）在 t 时刻是不是旧价格；附近没有日收盘：None（不动）。"""
+        day = t // 86400
+        i = int(np.searchsorted(days, day, side="right")) - 1
+        best_new = best_old = np.inf
+        for k in (i - 1, i, i + 1):  # 前一天的收盘也比：盘前那一截对的是它（审查 S-2：5:4 拆股前一天财报高开 13%）
+            if 0 <= k < len(days) and abs(day - days[k]) <= REF_DAYS:
+                best_new = min(best_new, abs(v - lv[k]))
+                best_old = min(best_old, abs(v - lr - lv[k]))
+        if not np.isfinite(best_new):
+            return None
+        return bool(best_old < best_new)
+
+    out: list[tuple[str, int]] = []
+    start = 0
+    n = len(rows)
+    for k in range(1, n + 1):
+        if k < n and src[k] == src[start] and ts[k] - ts[k - 1] <= RUN_GAP and ts[k] - ts[start] <= RUN_SPAN:
+            continue
+        seg = np.arange(start, k)
+        ok = seg[np.isfinite(lc[seg])]
+        if len(ok):
+            m = float(np.median(lc[ok]))
+            is_old = judge(m, int(np.median(ts[ok])))
+            if is_old is not None:
+                # 段内换口径的那几根：跟这段的中位数差了一个比例（旧段里的新价格低 lr，新段里的旧价格高 lr）
+                other = m - lr if is_old else m + lr
+                flip = np.abs(lc[ok] - other) < np.abs(lc[ok] - m)
+                for j, f in zip(ok, flip):
+                    if is_old != bool(f):
+                        out.append((rows[j][0], int(rows[j][1])))
+        start = k
+    return out
+
+
 class BarStore:
     def __init__(self, path: str | Path, *, readonly: bool = False):
         """path=":memory:" 用于测试；readonly=True 只读打开（预览：看得到正式库的数据，写入会报错）。"""
@@ -88,7 +160,7 @@ class BarStore:
         self.readonly = readonly
         self._lock = threading.Lock()
         if readonly:
-            self.conn = sqlite3.connect(f"file:{Path(path).resolve()}?mode=ro", uri=True, check_same_thread=False)
+            self.conn = sqlite3.connect(f"{Path(path).resolve().as_uri()}?mode=ro", uri=True, check_same_thread=False)
         else:
             if self.path != ":memory:":
                 Path(path).parent.mkdir(parents=True, exist_ok=True)
@@ -163,6 +235,73 @@ class BarStore:
             self.conn.commit()
         return total
 
+    def split_applied(self, symbol: str, day: date) -> bool:
+        with self._lock:
+            return self.conn.execute("SELECT 1 FROM splits WHERE symbol = ? AND day = ?",
+                                     (symbol, day.isoformat())).fetchone() is not None
+
+    def apply_split(self, symbol: str, day: date, ratio: float, closes, *, now: datetime | None = None) -> int:
+        """day（除权日）一拆 ratio（3.0 = 一股拆三；合股小于 1）：把库里还按旧价格记的 K 线换算成新价格（价 ÷ ratio，量 × ratio）。
+        closes：Yahoo 换算过拆股的日收盘 {日期: 价}（全是新价格口径，hist 从库里最早一根起）。返回这次换算的行数。
+
+        不按时刻一刀切，也不一根接一根往前推：按来源和时间切成几小时一段，每段的中位数和前后最近的两个日收盘比（REF_DAYS 天以内），
+        “原值”和“÷ ratio”哪个近就是哪种（_old_scale）。参照是每天独立的，中间有财报跳空、周末、库里的空档也不会一错到底（审查发现：
+        一根接一根往前推时，两根之间跳得比 √ratio 还多，再往前就全判反了）；除权日盘前已经是新价的不会再除（SOXX 11-05 美东 04:00 起就是新价，
+        Yahoo 记的拆股时刻却是 09:30）；拆股以后才补的历史（Yahoo 给的已经换算过）也不会再除。所以可以反复调用：
+        近期的拆股采集器每次查都重扫一遍（RESCAN_DAYS），补数据时混进来的旧价格（夜盘的成交历史不会换算）也能换掉。
+        splits 表记下换算过哪些拆股（累计行数）；|ln 比例| < MIN_SPLIT_LOG 的只记不换（和一天里的正常波动分不开）。"""
+        if ratio <= 0 or not math.isfinite(ratio):
+            return 0
+        lr = math.log(ratio)
+        stamp = (now or datetime.now(UTC)).isoformat()
+        refs = sorted((d if isinstance(d, date) else pd.Timestamp(d).date(), float(v))
+                      for d, v in dict(closes or {}).items() if v is not None and math.isfinite(float(v)) and float(v) > 0)
+        cutoff = _ts(datetime(day.year, day.month, day.day, tzinfo=UTC) + timedelta(days=1))
+        with self._lock:
+            row = self.conn.execute("SELECT rows FROM splits WHERE symbol = ? AND day = ?", (symbol, day.isoformat())).fetchone()
+            done = int(row[0]) if row else 0
+            n = 0
+            if abs(lr) >= MIN_SPLIT_LOG:
+                if not refs:
+                    return 0  # 没有日收盘可比：判断不了，不记，下次再试
+                rows = self.conn.execute(
+                    "SELECT 'bars', ts, close, source FROM bars WHERE symbol = ? AND ts < ? "
+                    "UNION ALL SELECT 'bars_5m', ts, close, source FROM bars_5m WHERE symbol = ? AND ts < ?",
+                    (symbol, cutoff, symbol, cutoff)).fetchall()
+                fix = _old_scale(rows, refs, lr)
+                for table in ("bars", "bars_5m"):
+                    keys = [(ratio, ratio, ratio, ratio, ratio, symbol, ts) for tb, ts in fix if tb == table]
+                    if keys:
+                        self.conn.executemany(
+                            f"UPDATE {table} SET open = open / ?, high = high / ?, low = low / ?, close = close / ?, "
+                            "volume = volume * ? WHERE symbol = ? AND ts = ?", keys)
+                n = len(fix)
+            self.conn.execute("INSERT OR REPLACE INTO splits VALUES (?, ?, ?, ?, ?)",
+                              (symbol, day.isoformat(), ratio, done + n, stamp))
+            self.conn.commit()
+        if n:
+            log.info("分钟线库：%s %s 一拆 %g，%d 根拆股前的 K 线换算成了新价格", symbol, day, ratio, n)
+        return n
+
+    def split_factor(self, symbol: str, after: datetime) -> float:
+        """除权日（当天 00:00 UTC）在 after 以后的拆股合起来的比例。入库时记下的价格（alerts.prev_close）是不是旧口径，
+        要看当时的数据，光看时刻定不准（美股除权日前一晚的夜盘、首尔除权日的 NXT 盘前都卡在边界上）：调用方传一个提前一点的 after，
+        再按实际的 K 线挑“原价”还是“÷ 比例”（alerts_chart）。"""
+        with self._lock:
+            rows = self.conn.execute("SELECT day, ratio FROM splits WHERE symbol = ?", (symbol,)).fetchall()
+        f = 1.0
+        for d, r in rows:
+            dd = date.fromisoformat(d)
+            if datetime(dd.year, dd.month, dd.day, tzinfo=UTC) > after and r and r > 0 and abs(math.log(r)) >= MIN_SPLIT_LOG:
+                f *= r
+        return f
+
+    def first_ts(self) -> datetime | None:
+        """整个库最早的一根（查拆股从这里查起）。"""
+        with self._lock:
+            row = self.conn.execute("SELECT min(t) FROM (SELECT min(ts) t FROM bars UNION ALL SELECT min(ts) FROM bars_5m)").fetchone()
+        return _dt(row[0]) if row else None
+
     def upsert_curve(self, rows: Iterable[tuple[date, dict[str, float]]]) -> int:
         data = [(d.isoformat(), tenor, float(v)) for d, ylds in rows for tenor, v in ylds.items() if _num(v) is not None]
         if not data:
@@ -180,14 +319,14 @@ class BarStore:
         lo = _ts(start)
         hi = _ts(end) if end is not None else 2**62
         out: dict[str, pd.DataFrame] = {}
-        with self._lock:
-            for sym in dict.fromkeys(symbols):
+        for sym in dict.fromkeys(symbols):
+            # 锁只包住查询：建 DataFrame 放在锁外，长窗口、多代码时别的线程（采集、事件循环里的 last_ts）不用一直等
+            with self._lock:
                 rows = self.conn.execute(
                     "SELECT ts, open, high, low, close, volume FROM bars_5m WHERE symbol = ? AND ts BETWEEN ? AND ? "
                     "UNION ALL SELECT ts, open, high, low, close, volume FROM bars WHERE symbol = ? AND ts BETWEEN ? AND ? "
                     "ORDER BY ts", (sym, lo, hi, sym, lo, hi)).fetchall()
-                if not rows:
-                    continue
+            if rows:
                 df = pd.DataFrame(rows, columns=["ts", *COLUMNS])
                 df.index = pd.to_datetime(df.pop("ts"), unit="s", utc=True)
                 df.index.name = None
@@ -195,12 +334,19 @@ class BarStore:
                 out[sym] = df.astype(float)
         return out
 
-    def last_ts(self, symbol: str) -> datetime | None:
+    def last_ts(self, symbol: str, *, source: str | None = None) -> datetime | None:
+        """库里这个代码最后一根 K 线的时刻（1 分钟线、5 分钟线都算）。source 只看这个来源的（夜盘游标重启后从库里最后一根
+        hyperliquid 接上，jobs/collect._night_start）：从最新往回找到第一根就停，不扫全表。"""
         with self._lock:
-            row = self.conn.execute(
-                "SELECT max(t) FROM (SELECT max(ts) AS t FROM bars WHERE symbol = ? UNION ALL "
-                "SELECT max(ts) FROM bars_5m WHERE symbol = ?)", (symbol, symbol)).fetchone()
-        return _dt(row[0]) if row else None
+            if source is None:
+                row = self.conn.execute(
+                    "SELECT max(t) FROM (SELECT max(ts) AS t FROM bars WHERE symbol = ? UNION ALL "
+                    "SELECT max(ts) FROM bars_5m WHERE symbol = ?)", (symbol, symbol)).fetchone()
+                return _dt(row[0]) if row else None
+            found = [r[0] for table in ("bars", "bars_5m") if (r := self.conn.execute(
+                f"SELECT ts FROM {table} WHERE symbol = ? AND source = ? ORDER BY ts DESC LIMIT 1",
+                (symbol, source)).fetchone())]
+        return _dt(max(found)) if found else None
 
     def covers(self, symbol: str, start: datetime, end: datetime, *, slack: timedelta = timedelta(minutes=15)) -> bool:
         """库里这个代码的数据是否盖住了 [start, end]（两头各留 slack：开头可能刚好不在交易、最后几分钟还没采到）。"""

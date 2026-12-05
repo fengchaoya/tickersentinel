@@ -85,6 +85,8 @@ events:
     jpx: true                    # 东京交易所官方财报日程（铠侠，已确认）
     sec_6k: true                 # SKHY 用 6-K 公布的业绩发布时间（已确认）
     sec_144: true                # 持仓的内部人拟减持通知 Form 144（MU / SNDK；SKHY 是外国发行人，不提交 144）
+    dart_ir: true                # 首尔代码在 DART 申报的业绩说明会时间（已确认）；需要 OPENDART_API_KEY 和 sources.filings.dart.enabled
+    dart_insider: true           # 首尔持仓的内部人交易计划（D005）里的卖出，相关公司不看；同上
   insider_sale_min_usd: 1000000  # 拟减持金额低于 100 万美元的不收录
   digest:
     enabled: true
@@ -153,7 +155,7 @@ sources:
       # 各类型的 /A 修订自动包含；SC 13D/G 同时匹配 2024 年底改名后的 SCHEDULE 13D/G
       forms: ["8-K", "6-K", "4", "10-Q", "10-K", "SC 13D", "SC 13G", "424B5"]
     dart:
-      enabled: false             # TODO：韩国 DART 公告，需要 OPENDART_API_KEY
+      enabled: true              # 韩国 DART 公告：需要 OPENDART_API_KEY（没有就跳过）；只对首尔代码（.KS / .KQ）起作用
 
 # ───────────────────────── 大模型 ─────────────────────────
 # 默认全部用本机 LM Studio 里的模型（不花钱、数据不出本机）。云端档案留好了，改 tasks 就能切换。

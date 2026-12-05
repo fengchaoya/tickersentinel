@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss xmlns:dc="http://purl.org/dc/elements/1.1/" version="2.0">
+  <channel>
+    <title>DART : (유가)SK하이닉스의 공시</title>
+    <link>https://dart.fss.or.kr</link>
+    <description>DART : (유가)SK하이닉스의 공시 정보를 확인할 수 있습니다.</description>
+    <language>ko</language>
+    <copyright>DART</copyright>
+    <pubDate>Sat, 21 Nov 2026 15:01:58 GMT</pubDate>
+    <dc:creator>DART</dc:creator>
+    <dc:date>2026-11-21T15:01:58Z</dc:date>
+    <dc:language>ko</dc:language>
+    <dc:rights>DART</dc:rights>
+    <item>
+      <title>(유가)SK하이닉스 - [기재정정]타법인주식및출자증권취득결정</title>
+      <link>https://dart.fss.or.kr/api/link.jsp?rcpNo=20261120800721</link>
+      <pubDate>Fri, 20 Nov 2026 07:03:00 GMT</pubDate>
+      <guid>https://dart.fss.or.kr/api/link.jsp?rcpNo=20261120800721</guid>
+      <dc:creator>SK하이닉스</dc:creator>
+      <dc:date>2026-11-20T07:03:00Z</dc:date>
+    </item>
+    <item>
+      <title>(유가)SK하이닉스 - 분기보고서 (2026.09)</title>
+      <link>https://dart.fss.or.kr/api/link.jsp?rcpNo=20261116001715</link>
+      <pubDate>Mon, 16 Nov 2026 07:38:00 GMT</pubDate>
+      <guid>https://dart.fss.or.kr/api/link.jsp?rcpNo=20261116001715</guid>
+      <dc:creator>SK하이닉스</dc:creator>
+      <dc:date>2026-11-16T07:38:00Z</dc:date>
+    </item>
+  </channel>
+</rss>
+

@@ -44,8 +44,10 @@ def port_free(host: str, port: int) -> bool:
 
 def probe(host: str, port: int, timeout: float = 1.5) -> dict | None:
     """端口上是不是我们自己的网页：是就返回 /api/ping 的内容。"""
+    # 不走环境变量里的代理：http_proxy 没配 no_proxy 时回环地址的请求也会交给代理，代理拒绝转发或没开，就误判成“端口被别的程序占用”
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        with urllib.request.urlopen(url_for(host, port) + "/api/ping", timeout=timeout) as resp:  # noqa: S310 - 本机地址
+        with opener.open(url_for(host, port) + "/api/ping", timeout=timeout) as resp:  # noqa: S310 - 本机地址
             data = json.loads(resp.read().decode("utf-8"))
     except Exception:
         return None

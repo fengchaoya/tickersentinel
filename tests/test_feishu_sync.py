@@ -77,6 +77,8 @@ class FakeFeishu:
         self.senders: list[dict] = fixture("message_senders.json")["senders"]
         self.chat_member_list: list[str] = []
         self.fail: dict[str, list[dict]] = {}
+        self.lose_response: dict[str, int] = {}  # 接口名 → 次数：请求在“飞书”这边照常执行，响应却丢了（超时）
+        self.btokens: dict[str, list[dict]] = {}  # 多维表格插入的 client_token → 第一次的结果（飞书按它去重）
         self.calls: list[tuple[str, str, dict, dict | None]] = []
         self._n = 0
 
@@ -94,7 +96,7 @@ class FakeFeishu:
         query = dict(req.queries)
         body = json.loads(JSON.marshal(req.body)) if req.body is not None else None
         method = req.http_method.name
-        for m, pattern, name in self.ROUTES:
+        for m, pattern, name in self.ROUTES:  # noqa: B007 - break 之后用的就是匹配到的这一项
             match = re.fullmatch(pattern, path)
             if m == method and match:
                 break
@@ -104,6 +106,9 @@ class FakeFeishu:
             self.calls.append((name, path, query, body))
         queued = self.fail.get(name)
         payload = queued.pop(0) if queued else getattr(self, f"_{name}")(query, body, **match.groupdict())
+        if self.lose_response.get(name):
+            self.lose_response[name] -= 1
+            raise TimeoutError("read timed out")
         raw = RawResponse()
         raw.status_code, raw.headers = 200, {}
         raw.content = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -206,6 +211,8 @@ class FakeFeishu:
 
     def _batch_create(self, query, body, app, tid):
         assert uuid.UUID(query["client_token"]).version == 4  # 文档要求 UUIDv4 格式
+        if query["client_token"] in self.btokens:  # 同一个 client_token：原样返回第一次插入的行
+            return ok({"records": self.btokens[query["client_token"]]})
         t = self._table(app, tid)
         names = {f["field_name"] for f in t["fields"]}
         out = []
@@ -216,6 +223,7 @@ class FakeFeishu:
             rid = self._id("rec")
             t["records"][rid] = dict(rec["fields"])
             out.append({"record_id": rid, "id": rid, "fields": rec["fields"]})
+        self.btokens[query["client_token"]] = list(reversed(out))
         return ok({"records": list(reversed(out))})  # 文档不保证顺序：故意打乱
 
     def _batch_update(self, query, body, app, tid):
@@ -699,3 +707,162 @@ def test_calendar_only_syncs_events_in_the_monitoring_scope(fs_settings, storage
                                key="macro:FED:fomc:2026-7"), now)
     keys = {e.symbol for e in CalendarSync(fs_settings, storage, api()).events_to_sync(now)}
     assert "MU" in keys and "FED" in keys and "INTC" not in keys
+
+
+# ───────────────────────── 第五轮审查（feishu-2～5） ─────────────────────────
+
+
+async def test_open_id_lookup_error_is_retried_later(fs_settings, storage, fake):
+    """审查 feishu-2：第一次找 open_id 时网络不通 / 限流，不能整个进程都不再找（否则日历、表格建好了却不共享给你）。"""
+    busy = {"code": 99991400, "msg": "request trigger frequency limit"}
+    fake.fail["list_messages"] = [busy] * 3
+    fake.fail["chat_members"] = [busy] * 3
+    fs = FeishuSync.from_settings(fs_settings, storage)
+    with pytest.raises(FeishuError):
+        await fs.user_open_id()
+    assert await fs.user_open_id() == "ou_user_test"  # 恢复后再查一次就找到了
+    assert storage.kv_get("feishu:user_open_id") == "ou_user_test"
+
+
+async def test_owner_open_id_secret_wins(fs_settings, storage, fake):
+    fs_settings.secrets = Secrets(feishu_app_id="cli_test", feishu_app_secret="secret", feishu_chat_id="oc_me",
+                                  feishu_owner_open_id="ou_owner")
+    storage.kv_set("feishu:user_open_id", "ou_old")
+    fs = FeishuSync.from_settings(fs_settings, storage)
+    assert await fs.user_open_id() == "ou_owner" and fake.calls == []
+    assert await fs.user_open_id(override="ou_cli") == "ou_cli"  # 命令行 --open-id 仍然最优先
+
+
+async def test_single_sender_without_member_list_is_not_trusted(fake):
+    """审查 feishu-4：读不到成员列表时，群里唯一发过言的人不一定是你（会把表格的完全访问权限共享给别人）。"""
+    fake.senders = [{"sender_type": "app", "id_type": "app_id", "id": "cli_test"}] * 49 + [
+        {"sender_type": "user", "id_type": "open_id", "id": "ou_colleague"}]
+    fake.fail["chat_members"] = [fixture("error_no_scope_chat_members.json")]
+    assert await find_user_open_id(api(), "oc_me") is None
+
+
+async def test_alert_sync_runs_while_calendar_sync_is_in_progress(fs_settings, storage, fake):
+    """审查 feishu-5：日历同步（几百个日程可能要几分钟）期间，盘中的异动照样在后台写进表格。"""
+    import asyncio
+
+    fs = FeishuSync.from_settings(fs_settings, storage, api=api())
+    release = asyncio.Event()
+
+    async def slow_calendar():
+        await release.wait()
+
+    cal = asyncio.create_task(fs._guarded("calendar", slow_calendar, NOW))
+    await asyncio.sleep(0)
+    record_alert(storage)
+    fs.spawn_alerts()
+    for _ in range(200):
+        if fs._alerts_task is not None and fs._alerts_task.done():
+            break
+        await asyncio.sleep(0.01)
+    assert fs._alerts_task is not None and fs._alerts_task.done()
+    assert sum(len(t["records"]) for a in fake.apps.values() for t in a["tables"].values()) == 1
+    fs.spawn_alerts()  # 上一轮已结束：可以再起一轮；还在跑时跳过
+    second = fs._alerts_task
+    fs.spawn_alerts()
+    assert fs._alerts_task is second
+    release.set()
+    await cal
+    await fs.drain()
+
+
+async def test_recent_success_does_not_clear_full_sync_failure(fs_settings, storage, fake):
+    """审查 feishu-5：看门狗的全量对账一直失败时，近几天的同步成功一次不能清掉“已提醒”，否则每 30 分钟又推一条。"""
+    sent = []
+
+    async def capture(text):
+        sent.append(text)
+
+    fs = FeishuSync.from_settings(fs_settings, storage, api=api(), on_error=capture)
+    calls = []
+
+    async def full_fails():
+        calls.append("full")
+        raise FeishuError(1254060, "TextFieldConvFail", "插入记录", area="bitable")
+
+    async def recent_ok():
+        calls.append("recent")
+        return None
+
+    await fs._guarded("bitable", full_fails, NOW)
+    await fs._guarded("bitable", recent_ok, NOW + timedelta(minutes=31), full=False)
+    await fs._guarded("bitable", full_fails, NOW + timedelta(minutes=32))
+    assert calls == ["full", "recent", "full"] and len(sent) == 1
+    await fs._guarded("bitable", recent_ok, NOW + timedelta(minutes=63))  # 全量成功一次：重新计
+    await fs._guarded("bitable", full_fails, NOW + timedelta(minutes=64))
+    assert len(sent) == 2
+
+
+async def test_lost_insert_response_does_not_leave_stale_or_duplicate_rows(fs_settings, storage, fake):
+    """审查 feishu-3：插入请求在飞书成功了、响应丢了（超时）。之后内容变了（归因完成）再同步：
+    不能按同一个 client_token 拿回旧行就记下新内容的哈希（这一行永远没有归因），也不能插出第二行。"""
+    a1 = record_alert(storage)
+    bt = BitableSync(fs_settings, storage, api())
+    fake.lose_response["batch_create"] = 1
+    res = await bt.sync_alerts()
+    assert res.created == 0 and res.errors
+    app, table = bt.ids
+    rows = fake.apps[app]["tables"][table]["records"]
+    assert len(rows) == 1  # 飞书那边已经写进去了
+    storage.save_attribution(a1, "**结论**：板块拖累", {"summary": "板块拖累为主", "driver": "板块", "causes": [],
+                                                    "watch": ""})
+    res = await bt.sync_alerts()
+    assert len(rows) == 1 and res.errors == []
+    (row,) = rows.values()
+    assert row[F_SUMMARY] == "板块拖累为主"
+    assert (await bt.sync_alerts()).unchanged == 1
+
+    # 换一批（多了一条新异动）也不重复插入第一条
+    a2 = record_alert(storage, "SNDK", minutes=1)
+    fake.lose_response["batch_create"] = 1
+    await bt.sync_alerts()
+    record_alert(storage, "MU", minutes=2)
+    await bt.sync_alerts()
+    ids = sorted(r[F_ID] for r in rows.values())
+    assert ids == sorted({a1, a2, ids[-1]}) and len(ids) == 3
+
+
+async def test_pull_labels_adopts_rows_missing_from_the_mapping(fs_settings, storage, fake):
+    """响应丢了、进程又重启（不知道上次失败过）：每小时拉回标注时把表里有、映射里没有的行收养过来。"""
+    a1 = record_alert(storage)
+    bt = BitableSync(fs_settings, storage, api())
+    fake.lose_response["batch_create"] = 1
+    await bt.sync_alerts()
+    bt = BitableSync(fs_settings, storage, api())  # 新进程
+    pulled = await bt.pull_labels()
+    assert pulled.adopted == 1
+    app, table = bt.ids
+    assert a1 in storage.feishu_bitable_map(app, table)
+    res = await bt.sync_alerts()
+    assert (res.created, res.updated) == (0, 1) and len(fake.apps[app]["tables"][table]["records"]) == 1
+
+
+async def test_lost_event_create_response_reuses_the_key(fs_settings, storage, fake):
+    """审查 feishu-3（日历）：建日程超时（飞书已经建好），之后事件内容变了：沿用上次的幂等键，不多建一个孤儿日程。"""
+    storage.upsert_event(earnings("MU"), NOW)
+    cs = CalendarSync(fs_settings, storage, api())
+    fake.lose_response["create_event"] = 1
+    res = await cs.sync(NOW)
+    assert res.errors and len(fake.events) == 1
+    storage.upsert_event(earnings("MU", at=utc(2026, 10, 28, 20, 30), confirmed=True, source="sec_6k"), NOW)
+    res = await cs.sync(NOW)
+    assert res.errors == [] and len(fake.events) == 1  # 飞书按上次的键原样返回旧日程：哈希留空
+    res = await cs.sync(NOW)
+    assert res.updated == 1 and len(fake.events) == 1
+    (body,) = fake.events.values()
+    assert body == {**body, **event_body(storage.events_between(date(2026, 10, 1), date(2026, 12, 1))[0],
+                                         fs_settings)}  # 按现在的内容更新了
+    assert (await cs.sync(NOW)).unchanged == 1
+
+
+def test_cli_setup_remembers_owner_from_single_chat(fs_settings, storage, capsys):
+    """tsen feishu setup 在单聊里收到你的消息时记下 open_id（读不到成员列表时 calendar-setup 不再猜，靠它）。"""
+    from tickersentinel.cli import _remember_feishu_owner
+
+    _remember_feishu_owner(fs_settings, "ou_me")
+    _remember_feishu_owner(fs_settings, "ou_other")  # 已有的不覆盖
+    assert storage.kv_get("feishu:user_open_id") == "ou_me" and "已记下你的 open_id" in capsys.readouterr().out

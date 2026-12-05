@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 
-from tickersentinel.models import NewsItem
+from tickersentinel.models import NewsItem, is_sector
 from tickersentinel.textutil import canonical_url, normalize_title, title_similarity
 
 DEFAULT_THRESHOLD = 0.72
@@ -26,7 +26,8 @@ def dedupe(items: list[NewsItem], threshold: float = DEFAULT_THRESHOLD) -> list[
             nt = normalize_title(item.title)
             idx = next((i for i, t in enumerate(titles) if title_similarity(nt, t) >= threshold), None)
         if idx is not None:
-            merged = tuple(sorted(set(kept[idx].symbols) | set(item.symbols)))
+            # 公司代码在前、SECTOR:主题 在后：简报的配额 / 分组按第一个代码，按字母排时 SNDK 会排在 SECTOR 后面被算成“行业”
+            merged = tuple(sorted(set(kept[idx].symbols) | set(item.symbols), key=lambda x: (is_sector(x), x)))
             if merged != kept[idx].symbols:
                 kept[idx] = replace(kept[idx], symbols=merged)
             url_index.setdefault(cu, idx)

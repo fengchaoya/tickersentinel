@@ -4,6 +4,7 @@
   休市（周末、节假日）时预设窗口截到最近收盘（macro_data.market_end），live=1 截到现在
 - GET  /api/macro/series?（同上）    趋势小图：每个变量“较窗口起点的变化”，附窗口里的异动（画竖线）
 - GET  /api/macro/movers?（同上）    “谁动了”：变化 ÷ 平常的波动（z 值），从大到小
+- GET  /api/macro/pair?a=&b=&（同上） 双轴对比图：两个变量 5 分钟变化的同期相关、领先滞后
 - GET  /api/macro/curve?days=180     财政部收益率曲线（日线）
 - POST /api/bars/refresh             现在补抓一轮（写请求：要带 token；预览模式下 409）
 start / end：ISO 时间；不带时区的按本地时区（settings.timezone）理解（页面上的日期时间输入框就是本地时间）。
@@ -45,10 +46,14 @@ def parse_time(s: str | None, tz) -> datetime | None:
     return t.replace(tzinfo=tz) if t.tzinfo is None else t
 
 
+_UNSET: Any = object()
+
+
 def window_of(ctx, window: str | None, start: str | None, end: str | None, alert: str | None,
-              live: bool = False) -> dict[str, Any]:
+              live: bool = False, *, anchor: Any = _UNSET) -> dict[str, Any]:
     """解析时间窗口：{start, end, name, window, alert, anchored}。参数写错返回 400（不认识的预设窗口退回 24 小时）。
-    预设窗口在休市时截到最近收盘（anchored = 截到的时刻），live 时截到现在。"""
+    预设窗口在休市时截到最近收盘（anchored = 截到的时刻），live 时截到现在。
+    anchor：调用方已在线程里算好的 market_end（window_async）；不传时这里现算（要拿 BarStore 的线程锁，路由里别直接用）。"""
     tz = ctx.settings.tz
     now = ctx.clock()
     alert_row = None
@@ -62,8 +67,9 @@ def window_of(ctx, window: str | None, start: str | None, end: str | None, alert
             raise HTTPException(404, f"没有这条异动：{alert}")
         alert_ts = _from_iso(alert_row["ts"])
     s, e = parse_time(start, tz), parse_time(end, tz)
-    anchor = None
-    if alert_ts is None and s is None and not live and ctx.bars is not None:
+    if alert_ts is not None or s is not None or live or ctx.bars is None:
+        anchor = None
+    elif anchor is _UNSET:
         anchor = md.market_end(ctx.bars, ctx.settings, now)
     try:
         a, b, name = md.resolve_window(window, now, tz, start=s, end=e, alert_ts=alert_ts, anchor=anchor)
@@ -73,6 +79,21 @@ def window_of(ctx, window: str | None, start: str | None, end: str | None, alert
         a = b - MAX_CUSTOM_SPAN
     return {"start": a, "end": b, "name": name, "window": window if window in md.WINDOWS else None,
             "alert": alert_row, "anchored": anchor}
+
+
+async def market_end_async(ctx) -> datetime | None:
+    """md.market_end 放到线程里：它对每个代码调 BarStore.last_ts，要拿库的线程锁；别的请求线程或采集正持锁时，
+    在事件循环里等锁会拖住内嵌在 tsen run 里的盯盘、SSE、飞书回调。"""
+    if ctx.bars is None:
+        return None
+    return await asyncio.to_thread(md.market_end, ctx.bars, ctx.settings, ctx.clock())
+
+
+async def window_async(ctx, window: str | None, start: str | None, end: str | None, alert: str | None,
+                       live: bool = False) -> dict[str, Any]:
+    """路由里用的 window_of：要截到最近收盘时，market_end 在线程里算（见 market_end_async）。"""
+    anchor = await market_end_async(ctx) if not alert and not start and not live else None
+    return window_of(ctx, window, start, end, alert, live, anchor=anchor)
 
 
 def anchored_info(ctx, anchor: datetime | None, live: bool) -> dict[str, Any] | None:
@@ -123,7 +144,7 @@ async def page(request: Request, window: str | None = None, start: str | None = 
     warnings: list[str] = []
     if alert:
         try:
-            w = window_of(ctx, None, None, None, alert)
+            w = await window_async(ctx, None, None, None, alert)
         except HTTPException:
             warnings.append(f"没有这条异动（#{alert}），下面显示的是最近 24 小时。")
             alert = None
@@ -131,12 +152,12 @@ async def page(request: Request, window: str | None = None, start: str | None = 
         try:
             if not start:
                 raise HTTPException(400, "只给了结束时间，没给开始时间")
-            w = window_of(ctx, None, start, end, None)
+            w = await window_async(ctx, None, start, end, None)
         except HTTPException as exc:
             warnings.append(f"自定义时间段不对（{exc.detail}），下面显示的是最近 24 小时。")
             start = end = None
     if not alert and not start:
-        w = window_of(ctx, window, None, None, None, live)
+        w = await window_async(ctx, window, None, None, None, live)
     # 接口参数：和页面一样的口径（异动 > 自定义 > 预设窗口）
     if alert:
         params = {"alert": str(w["alert"]["id"])}
@@ -153,13 +174,13 @@ async def page(request: Request, window: str | None = None, start: str | None = 
     fmt = "%Y-%m-%dT%H:%M"
     cand = w["anchored"]  # 截到现在时也要知道“最近收盘”在哪，页面上才能给“回到最近收盘”
     if live and ctx.bars is not None:
-        cand = md.market_end(ctx.bars, ctx.settings, ctx.clock())
+        cand = await market_end_async(ctx)
     return render(
         request, "macro/index.html", nav="macro",
         windows=md.WINDOWS, current=params.get("window"), live=bool(params.get("live")), custom="start" in params, alert_info=alert_info,
         win_name=w["name"], win_start=w["start"], win_end=w["end"], warnings=warnings, query=urlencode(params),
         start_input=fmt_local(w["start"], tz, fmt), end_input=fmt_local(w["end"], tz, fmt),
-        tzname=str(tz), has_store=ctx.bars is not None,
+        tzname=str(tz), has_store=ctx.bars is not None, has_fed=getattr(ctx, "fed", None) is not None,
         anchored=anchored_info(ctx, cand, live) if not alert and not start else None,
         can_refresh=ctx.collector is not None and not ctx.readonly,
     )
@@ -169,7 +190,7 @@ async def page(request: Request, window: str | None = None, start: str | None = 
 async def api_series(request: Request, window: str | None = None, start: str | None = None, end: str | None = None,
                      alert: str | None = None, live: bool = False):
     ctx = request.app.state.ctx
-    w = window_of(ctx, window, start, end, alert, live)
+    w = await window_async(ctx, window, start, end, alert, live)
     store = _store(ctx)
     payload = await asyncio.to_thread(md.series_payload, store, ctx.settings, ctx.calendar, w["start"], w["end"])
     payload.update(name=w["name"], window=w["window"], alerts=alert_marks(ctx, w["start"], w["end"]),
@@ -182,11 +203,27 @@ async def api_series(request: Request, window: str | None = None, start: str | N
 async def api_movers(request: Request, window: str | None = None, start: str | None = None, end: str | None = None,
                      alert: str | None = None, live: bool = False):
     ctx = request.app.state.ctx
-    w = window_of(ctx, window, start, end, alert, live)
+    w = await window_async(ctx, window, start, end, alert, live)
     store = _store(ctx)
     payload = await asyncio.to_thread(md.movers, store, ctx.settings, ctx.calendar, w["start"], w["end"])
     payload["name"] = w["name"]
     return payload
+
+
+@router.get("/api/macro/pair")
+async def api_pair(request: Request, a: str, b: str, window: str | None = None, start: str | None = None,
+                   end: str | None = None, alert: str | None = None, live: bool = False,
+                   sa: str | None = None, sb: str | None = None):
+    """双轴对比图的统计：两个变量 5 分钟变化的同期相关、领先滞后（时间参数同 /api/macro/series，拖选一段时传那一段）。
+    sa / sb：图上那条线的代码（股指休市时是期货），只认这个变量自己的两个代码，别的忽略。"""
+    ctx = request.app.state.ctx
+    w = await window_async(ctx, window, start, end, alert, live)
+    store = _store(ctx)
+    try:
+        return await asyncio.to_thread(md.pair_payload, store, ctx.settings, ctx.calendar, w["start"], w["end"], a, b,
+                                       a_symbol=sa, b_symbol=sb)
+    except KeyError as exc:
+        raise HTTPException(404, f"没有这个变量：{exc.args[0]}") from exc
 
 
 @router.get("/api/macro/curve")

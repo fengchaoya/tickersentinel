@@ -68,6 +68,9 @@
     <details class="fc-fold">
       <summary><span class="fc-title">{{ it.clean_title }}</span><span class="fc-preview">{{ it.preview }}</span></summary>
       <div class="prose fc-body">{{ it.body|md }}</div>
+      {%- if it.kind == 'brief' %}
+      <div class="fc-links"><a class="fc-link" href="/briefs/{{ it.key }}">在简报存档里打开 →</a></div>
+      {%- endif %}
     </details>
     {%- else %}
     <div class="fc-title">{{ it.clean_title }}</div>

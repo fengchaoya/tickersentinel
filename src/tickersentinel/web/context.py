@@ -6,7 +6,7 @@ import json
 import secrets
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from typing import TYPE_CHECKING, Any, Callable, Literal
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Literal
 
 from tickersentinel.timeutil import utcnow
 
@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     from tickersentinel.events.hub import EventHub
     from tickersentinel.market_calendar import MarketCalendar
     from tickersentinel.sources.base import PriceSource
+    from tickersentinel.sources.fed_odds import FedOddsSource
     from tickersentinel.sources.macro import MacroSource
     from tickersentinel.storage import Storage
 
@@ -40,6 +41,14 @@ class WebContext:
     bars: "BarStore | None" = None  # 分钟线库（宏观趋势图、走势图先查这里）
     collector: "BarCollector | None" = None  # 网页上“现在补抓”用；预览模式没有
     chat: "ChatAgent | None" = None  # 网页上提问（和飞书里同一套对话，会话 web）
+    # 灵敏度页写入配置之后换上新的监控范围（App.apply_scope：热更新、返回范围的变化）；没有时只换 settings.universe
+    apply_scope: "Callable[[Settings], Awaitable[list[str]]] | None" = None
+    # 配置文件（assets.yaml / themes/）被别处改了就重读、热更新（App.maybe_reload_scope）：单独运行的 tsen web 没有检测任务
+    # 每分钟替它查，灵敏度页显示阈值、出方案、写入、撤销前先调一次；测试里没有时不查
+    refresh_scope: "Callable[[], Awaitable[None]] | None" = None
+    # 灵敏度页的回放对比在单独的线程 / 事件循环里跑，要一个新的行情源（默认 build_price_source）；测试里换成假的
+    replay_prices: "Callable[[], PriceSource] | None" = None
+    fed: "FedOddsSource | None" = None  # 议息概率（宏观页的表格与小图；macro.fed_odds 关着时没有）
     mode: Mode = "standalone"
     token: str = field(default_factory=lambda: secrets.token_urlsafe(24))  # 写请求要带上它（security.py）
     clock: Callable[[], datetime] = utcnow

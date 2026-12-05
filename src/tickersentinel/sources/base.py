@@ -96,6 +96,19 @@ class EventSource(ABC):
 
     name: str = "events"
     scope: set[str] | None = None  # 只看这些代码（None 表示全部），由 EventHub 过滤后传入
+    # 用 Universe 的哪个属性当 scope（如 "filing_symbols"、"holding_listings"：内部人减持只看持仓）；None = 不限定。
+    # 构造时（sources.build_event_sources）和监控范围变化时（EventHub.update_scope）由 rescope 设好
+    scope_from: str | None = None
+    # 每次成功都返回窗口内的完整清单（宏观官方日程、按规则推算）：本轮没报告的未来宏观事件由 EventHub 从库里删掉（对账）
+    authoritative: bool = False
+
+    def complete(self) -> bool:
+        """上一次 collect 返回的是不是完整清单；部分失败（例如美联储 calendar.json 没取到）时为 False，这一轮不对账。"""
+        return True
+
+    def rescope(self, universe) -> None:
+        if self.scope_from:
+            self.scope = set(getattr(universe, self.scope_from))
 
     @abstractmethod
     async def collect(self, symbols: list[str], start: date, end: date) -> list[Event]:

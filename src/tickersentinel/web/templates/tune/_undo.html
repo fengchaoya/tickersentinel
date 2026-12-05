@@ -1,0 +1,15 @@
+<div class="card-b tn-undo">
+  {% if last %}
+  <div>
+    <span class="muted small">最近一次监控范围的改动（{{ last.at|local('%m-%d %H:%M') }}）</span>
+    <div><strong>{{ last.summary }}</strong> <span class="muted small">{{ last.files|join('、') }}</span></div>
+    {% if last.foreign %}<div class="note">{{ last.blocked }}：不能在这里撤销。</div>
+    {% elif last.blocked %}<div class="note">{{ last.blocked }}：撤销会把之后的改动一起丢掉，所以网页上不撤销；确定要整份还原就在终端用 <code>tsen scope undo --force</code>。</div>{% endif %}
+  </div>
+  <div class="spacer"></div>
+  {% if readonly %}<span class="small muted">预览模式不写配置</span>
+  {% elif not last.blocked %}<button type="button" class="btn btn-sm" data-tune="undo" data-id="{{ last.id }}" data-summary="{{ last.summary }}">撤销这次改动</button>{% endif %}
+  {% else %}
+  <span class="muted small">还没有用 tsen scope / 这个页面改过监控范围（改过之后可以在这里撤销最近一次）。</span>
+  {% endif %}
+</div>

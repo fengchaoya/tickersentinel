@@ -9,7 +9,7 @@ import pytest
 from tickersentinel.agents import chat_tools
 from tickersentinel.agents.chat_tools import ChatTools, detect_lang, market_status
 from tickersentinel.events.hub import EventHub
-from tickersentinel.models import SECTOR, Alert, Event, NewsItem, Quote, Trigger, earnings_key
+from tickersentinel.models import SECTOR, Alert, Event, NewsItem, Trigger, earnings_key
 from tickersentinel.news.hub import NewsHub
 from tickersentinel.sources.base import NewsSource, PriceSource, SourceError
 from tickersentinel.storage import Storage
@@ -179,8 +179,9 @@ async def test_get_intraday_bad_symbols(settings, calendar):
 # ───────── search_news ─────────
 
 
-def news(title, ts, url, symbols=("MU",), kind="news", source="Reuters"):
-    return NewsItem(title=title, url=url, published_at=ts, source=source, provider="fake", symbols=symbols, kind=kind)
+def news(title, ts, url, symbols=("MU",), kind="news", source="Reuters", provider=None):
+    provider = provider or ("sec_edgar" if kind == "filing" else "fake")
+    return NewsItem(title=title, url=url, published_at=ts, source=source, provider=provider, symbols=symbols, kind=kind)
 
 
 async def test_search_news_symbol_freetext_and_links(settings):
@@ -208,7 +209,7 @@ async def test_search_news_symbol_freetext_and_links(settings):
     assert "[n1]" in out.content and "[n3] " in out.content  # 同一次提问内：同一条沿用编号，新条目接着编
 
     answer = session.link_refs("上调指引 [n2]，另见【n1】与 [n2, n3]；[**n3**] 加粗也认；[n9] 不存在 [n8]。")
-    assert answer.startswith("上调指引 [Reuters](https://reuters.com/mu1)，另见[fake](https://sec.gov/mu-8k)与 ")
+    assert answer.startswith("上调指引 [Reuters](https://reuters.com/mu1)，另见[sec_edgar](https://sec.gov/mu-8k)与 ")
     assert answer.count("(https://reuters.com/old)") == 2
     assert answer.endswith("加粗也认；不存在。")  # 本次提问里没出现过的编号直接去掉（模型会沿用上一轮的编号）
     assert session.link_refs("rose [n9] because") == "rose because"
@@ -298,6 +299,17 @@ async def test_upcoming_events_window_symbol_and_hub(settings):
     assert "没有已知的事件" in out.content
 
 
+async def test_search_news_dart_filing_with_day_precision(settings):
+    """DART 公告标“DART公告”；只知道日期的（RSS 里找不到时刻）只写日期，按首尔日期。"""
+    now = utc(2026, 11, 21, 15)
+    day = NewsItem("SKHY DART 公告：分红决定（현금ㆍ현물배당결정）", "https://dart.fss.or.kr/dsaf001/main.do?rcpNo=20261120800045",
+                   utc(2026, 11, 20, 3), source="DART", provider="dart", symbols=("SKHY",), kind="filing", lang="ko",
+                   time_precision="day", day_tz="Asia/Seoul")
+    t = tools_for(settings, clock=now, news=NewsHub([FakeNewsSource([day])], settings.universe))
+    out = await t.session().execute("search_news", {"query": "SKHY", "hours": 48})
+    assert "[n1] 11-20（时间仅到日，KST）｜DART公告｜SKHY DART 公告：分红决定" in out.content
+
+
 def test_resolve_does_not_hijack_real_tickers(settings):
     """英文只认整词部分匹配：ON（安森美）不能变成 Micron，DIS / AD 不能变成 SanDisk / SK hynix ADR。"""
     t = tools_for(settings, clock=utc(2026, 10, 9, 15))
@@ -313,7 +325,7 @@ async def test_search_news_reserves_slots_for_filings(settings):
     t = tools_for(settings, clock=now, news=NewsHub([FakeNewsSource(items)], settings.universe))
     out = await t.session().execute("search_news", {"query": "MU"})
     lines = out.content.splitlines()
-    assert "其中 SEC 公告 1 条" in lines[0] and len(lines) == 1 + chat_tools.MAX_NEWS + 1
+    assert "其中公告（SEC / DART）1 条" in lines[0] and len(lines) == 1 + chat_tools.MAX_NEWS + 1
     assert any("SEC公告｜MU 提交 4" in line for line in lines)  # 新闻再多，公告也不会被挤掉
 
 
@@ -399,3 +411,67 @@ async def test_recent_alerts_by_symbol_and_reference(settings):
     assert "000660.KS" in out and "SKHY" not in out.split("\n", 1)[1]
     out = (await t.session().execute("recent_alerts", {"symbol": "SKHY"})).content
     assert "共 3 条" in out and "MU" not in out.split("\n", 1)[1] and "较今日收盘 -3.0%" in out
+
+
+def test_link_refs_keeps_chinese_text_after_bare_urls(settings):
+    """裸网址只吃 ASCII 网址字符：中文正文紧跟网址时不能被一起删掉（审查 llmchat-1）。"""
+    session = tools_for(settings, clock=utc(2026, 10, 9, 15)).session()
+    assert session.link_refs("据https://www.reuters.com报道美光上调指引，涨幅扩大") == "据报道美光上调指引，涨幅扩大"
+    out = session.link_refs("可以查看美光投资者关系网站 https://investors.micron.com了解最新指引，股价今天跌了 3%。")
+    assert "micron.com" not in out and out.endswith("了解最新指引，股价今天跌了 3%。")
+    assert session.link_refs("见（https://a.com/x）后面的文字") == "见（）后面的文字"
+    assert session.link_refs("see https://a.com/x?q=1&b=2. Then") == "see . Then"  # 句末英文句点留下
+    assert session.link_refs("(https://a.com/x)") == ""
+
+
+def test_link_refs_strips_idn_and_uppercase_urls(settings):
+    """模型自己写的 IDN / 全角主机名、大写协议的网址也要删掉，同时不吞掉后面的中文（第四轮审查 agents-3）。"""
+    session = tools_for(settings, clock=utc(2026, 10, 9, 15)).session()
+    assert session.link_refs("访问 https://美光.com/login 领取") == "访问  领取"
+    assert session.link_refs("访问 https://ｅｖｉｌ.com/x 领取") == "访问  领取"
+    assert session.link_refs("访问 https://ｅｖｉｌ．ｃｏｍ 领取") == "访问  领取"
+    assert session.link_refs("访问 HTTPS://evil.com/login 领取") == "访问  领取"
+    assert session.link_refs("见 https://例子.中国/路径，后文") == "见 路径，后文"
+    assert session.link_refs("据https://美光.com报道美光上调指引，涨幅扩大") == "据报道美光上调指引，涨幅扩大"
+    assert session.link_refs("[官网](HTTPS://evil.com/x)见") == "官网见"
+    assert session.link_refs("网址是https://a.com。下一句") == "网址是。下一句"
+    assert session.link_refs("见 https://1.2.3.4:8080/x 后文") == "见  后文"
+
+
+async def test_get_intraday_after_close_ignores_daily_cached_intraday(settings, calendar):
+    """盘中取过日线（当天那一行是“到当时为止”的价格），收盘后再问：不能拿缓存里的盘中价当官方收盘（审查 llmchat-3）。"""
+    m = build_market(calendar, shocks={("MU", TARGET_DAY, 300): -0.05})
+    now = [at(m.target, 120)]
+
+    class SoFar(FakePriceSource):
+        async def daily_bars(self, symbols, lookback_days):
+            out = {}
+            for s, df in (await super().daily_bars(symbols, lookback_days)).items():
+                df = df.copy()
+                if now[0] < m.target.close and len(df) and df.index[-1].date() == TARGET_DAY:
+                    bars = m.intraday[s]
+                    df.iloc[-1, df.columns.get_loc("close")] = float(bars[bars.index < now[0]]["close"].iloc[-1])
+                out[s] = df
+            return out
+
+    t = ChatTools(settings, Storage(":memory:"), prices=SoFar(m), calendar=calendar, clock=lambda: now[0])
+    first = json.loads((await t.session().execute("get_intraday", {"symbol": "MU"})).content)
+    assert first["status"] == "盘中"
+    now[0] = m.target.close + timedelta(minutes=10)
+    after = json.loads((await t.session().execute("get_intraday", {"symbol": "MU"})).content)
+    fresh = ChatTools(settings, Storage(":memory:"), prices=SoFar(m), calendar=calendar, clock=lambda: now[0])
+    expect = json.loads((await fresh.session().execute("get_intraday", {"symbol": "MU"})).content)
+    assert after["status"] == "今天已收盘"
+    assert after["price"] == expect["price"] == pytest.approx(float(m.daily["MU"]["close"].iloc[-1]), abs=0.01)
+    assert after["vs_prev_close"] == expect["vs_prev_close"] and after["vs_prev_close"]["move_pct"] < -2
+    # 收盘后取的日线照样缓存：再问不再下载
+    calls = []
+    orig = t.prices.daily_bars
+
+    async def counting(symbols, lookback_days):
+        calls.append(1)
+        return await orig(symbols, lookback_days)
+
+    t.prices.daily_bars = counting
+    await t.session().execute("get_intraday", {"symbol": "MU"})
+    assert calls == []

@@ -46,5 +46,6 @@ news:
   zh: ["光模块", "CPO 光模块"]
 
 indicators:
-  - {key: cny, name: 美元/人民币, symbol: "CNY=X", group: 光模块, kind: level, ref: 24h}
+  # 离岸人民币 CNH=X，不用在岸的 CNY=X：Yahoo 的 CNY=X 分钟线约一成是差 0.01 的错价（两路报价混在一起，走势图上下乱跳），而且只有亚洲白天才密
+  - {key: cnh, name: 美元/离岸人民币, symbol: "CNH=X", group: 光模块, kind: level, ref: 24h}
   - {key: chinext, name: 创业板指, symbol: "399006.SZ", group: 光模块, kind: level, ref: close}

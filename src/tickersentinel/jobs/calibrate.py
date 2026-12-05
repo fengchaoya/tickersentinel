@@ -66,7 +66,10 @@ async def asset_report(settings: Settings, calendar: MarketCalendar, prices: Pri
             cls = ASSET_CLASS_NAMES.get(inst.asset_class if inst else "us_equity", "")
             hours = ""
             if g.key == "us":
-                hours = "，盘前 + 盘中 + 盘后" if g.hours.get(sym) == "extended" else "，只盯常规时段"
+                hours = {"extended": "，盘前 + 盘中 + 盘后", "24x5": "，24 小时（含夜盘，周末不盯）"}.get(g.hours.get(sym, ""),
+                                                                                         "，只盯常规时段")
+            elif g.hours.get(sym) == "extended":  # 首尔：NXT 盘前盘后
+                hours = "，盘前 + 正规时段 + 盘后（当地 08:00–20:00）"
             role = "" if inst is None or inst.holding else f"，只盯盘（{'、'.join(inst.related_to) or '无关联持仓'}）"
             lines.append(f"**{u.display(sym)}** {inst.name if inst and not is_pseudo(sym) else ''}（{cls}{hours}{role}）")
             base = ctx.baselines.get(sym) if ctx else None

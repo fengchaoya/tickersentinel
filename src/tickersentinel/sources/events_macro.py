@@ -119,10 +119,25 @@ def macro_event(group: str, key: str, title: str, day: date | None = None, at: d
                  confirmed=confirmed, source=source, url=url, details={"group": group, **details})
 
 
+def unique_keys(name: str, events: list[Event]) -> list[Event]:
+    """同一来源一轮里的 key 必须唯一（同 key 的两条在入库前会被 merge 吞掉一条，过后再推一次假“改期”）：
+    重复时记警告、只留第一条。"""
+    seen: dict[str, Event] = {}
+    for e in events:
+        if e.key in seen:
+            log.warning("%s：日程里有重复的 key %s（%s %s 与 %s %s），只留第一条", name, e.key,
+                        seen[e.key].day, seen[e.key].title, e.day, e.title)
+            continue
+        seen[e.key] = e
+    return list(seen.values())
+
+
 class _CachedSource(EventSource):
-    """下载 → 解析 → 缓存。更新失败时沿用旧结果；从来没成功过才抛 SourceError。宏观事件与代码无关，symbols 不用。"""
+    """下载 → 解析 → 缓存。更新失败（含解析抛 KeyError / ValueError 这类异常、上次有结果这次却一条都没有）时沿用旧结果；
+    从来没成功过才抛 SourceError。宏观事件与代码无关，symbols 不用。"""
 
     cache_ttl = CACHE_TTL
+    authoritative = True  # 官方日程：每次都是完整清单，EventHub 据此删掉已经从日程里消失的未来事件
 
     def __init__(self, timeout: float = 20.0, client: httpx.AsyncClient | None = None, user_agent: str = BROWSER_UA):
         self._own_client = client is None
@@ -130,6 +145,11 @@ class _CachedSource(EventSource):
         self._cache: list[Event] | None = None
         self._cached_at = 0.0
         self._lock = asyncio.Lock()
+        self._complete = True  # 缓存里的那份是不是完整清单（fetch 里部分失败时置 False）
+        self._fetch_complete = True
+
+    def complete(self) -> bool:
+        return self._complete
 
     async def aclose(self) -> None:
         if self._own_client:
@@ -142,15 +162,22 @@ class _CachedSource(EventSource):
         async with self._lock:
             if self._cache is not None and time.monotonic() - self._cached_at < self.cache_ttl:
                 return self._cache
+            self._fetch_complete = True
             try:
-                fresh = await self.fetch()
+                try:
+                    fresh = unique_keys(self.name, await self.fetch())
+                except (KeyError, TypeError, ValueError, AttributeError) as exc:  # 页面 / 接口改版，解析器没接住
+                    raise SourceError(f"[{self.name}] 日程解析失败（格式变了？）：{type(exc).__name__}: {exc}") from exc
+                if not fresh and self._cache:
+                    # 官方日程不会突然一条都没有：多半是维护页、接口返回空或字段改名，不拿空结果覆盖缓存
+                    raise SourceError(f"[{self.name}] 这次一条日程都没有解析出来（格式变了？）")
             except SourceError as exc:
                 if self._cache is None:
                     raise
                 log.warning("%s 日程更新失败，沿用 %.1f 小时前的数据：%s", self.name,
                             (time.monotonic() - self._cached_at) / 3600, exc)
                 return self._cache
-            self._cache, self._cached_at = fresh, time.monotonic()
+            self._cache, self._cached_at, self._complete = fresh, time.monotonic(), self._fetch_complete
             return fresh
 
     async def fetch(self) -> list[Event]:
@@ -329,6 +356,7 @@ class FedEvents(_CachedSource):
         except (SourceError, ValueError) as exc:  # 只影响纪要的确认日期、主席讲话和褐皮书，例会照常
             log.warning("美联储日历 calendar.json 读取失败（纪要按会后 21 天估计，主席讲话暂缺）：%s", exc)
             items = []
+            self._fetch_complete = False  # 讲话、褐皮书这一轮缺着：不能据此对账删掉库里的
         return fed_events(meetings, items, self.wanted)
 
 
@@ -340,6 +368,10 @@ class DataRelease:
     name: str  # 中文名
     lag_months: int = 1  # 数据所属期间比发布月早几个月
     quarterly: bool = False
+    # 发布日在当月这一天及以后时，所属期间晚一个月（lag_months − 1）。JOLTS 的发布日在“参考月后第一个月的月底”和
+    # “第二个月的月初”之间浮动：04-01 发 2 月、04-29 发 3 月（2024–2026 年的发布日都在 1–11 日或 25 日以后）。
+    # 只看这一条自己的发布日，不看 ics 里还有没有更早的那条（ics 掉了已发布的条目时 key 也不变）
+    late_from_day: int = 0
 
 
 # BLS 发布名（SUMMARY 原文，精确匹配；注意 “State Job Openings and Labor Turnover” 是另一份）
@@ -347,19 +379,28 @@ BLS_RELEASES = {
     "Consumer Price Index": DataRelease("cpi", "美国 CPI"),
     "Producer Price Index": DataRelease("ppi", "美国 PPI"),
     "Employment Situation": DataRelease("jobs", "美国非农就业与失业率"),
-    "Job Openings and Labor Turnover Survey": DataRelease("jolts", "美国 JOLTS 职位空缺", lag_months=2),
+    "Job Openings and Labor Turnover Survey": DataRelease("jolts", "美国 JOLTS 职位空缺", lag_months=2, late_from_day=20),
     "Employment Cost Index": DataRelease("eci", "美国就业成本指数", quarterly=True),
 }
 
 
-def _period_label(rel: DataRelease, released: date) -> tuple[str, str]:
-    """(key 用的期间, 标题用的期间)。季度数据取发布前的那个季度。"""
+def _period_index(rel: DataRelease, released: date) -> int:
+    """按发布月推算的数据所属期间（月度：年 × 12 + 月 − 1；季度：年 × 4 + 季度 − 1）。季度数据取发布前的那个季度。"""
     if rel.quarterly:
         y, m = _prev_month(released.year, released.month, 1)
-        q = (m - 1) // 3 + 1
-        return f"{y}Q{q}", f"{'一二三四'[q - 1]}季度"
-    y, m = _prev_month(released.year, released.month, rel.lag_months)
-    return f"{y}-{m:02d}", f"{m} 月"
+        return y * 4 + (m - 1) // 3
+    lag = rel.lag_months - (1 if rel.late_from_day and released.day >= rel.late_from_day else 0)
+    y, m = _prev_month(released.year, released.month, lag)
+    return y * 12 + m - 1
+
+
+def _period_label(rel: DataRelease, index: int) -> tuple[str, str]:
+    """(key 用的期间, 标题用的期间)。"""
+    if rel.quarterly:
+        y, q = divmod(index, 4)
+        return f"{y}Q{q + 1}", f"{'一二三四'[q]}季度"
+    y, m = divmod(index, 12)
+    return f"{y}-{m + 1:02d}", f"{m + 1} 月"
 
 
 def parse_ics(text: str) -> list[tuple[datetime, str]]:
@@ -387,16 +428,32 @@ def parse_ics(text: str) -> list[tuple[datetime, str]]:
 
 
 def bls_events(entries: list[tuple[datetime, str]], wanted: set[str]) -> list[Event]:
-    out: list[Event] = []
-    for at, summary in entries:
+    """ics 条目 → 事件。数据所属期间只按这一条自己的发布日推算（_period_index；JOLTS 同一个月发布两次见
+    DataRelease.late_from_day），不依赖 ics 里还列着哪些更早的发布——ics 掉了已发布的条目时 key 不会变，
+    不会报一次假“改期”、再把下一期当成“已从官方日程移除”。
+    同一发布名同一天列了几遍（时间不同）的只算最早那条；万一两次发布推算出同一期间（同一次发布列在两天、发布日异常），
+    只留前一次、记警告——不顺延：顺延会让后面每一期都错一个月、整串换 key。"""
+    by_rel: dict[str, dict[date, tuple[datetime, DataRelease]]] = {}
+    for at, summary in sorted(entries, key=lambda x: x[0]):
         rel = BLS_RELEASES.get(summary)
         if rel is None or rel.key not in wanted:
             continue
-        released = at.astimezone(ET).date()
-        pkey, plabel = _period_label(rel, released)
-        out.append(macro_event("US", f"{rel.key}:{pkey}", f"{rel.name}（{plabel}）", at=at, source="bls",
-                               url="https://www.bls.gov/schedule/news_release/", period=pkey))
-    return out
+        by_rel.setdefault(rel.key, {}).setdefault(at.astimezone(ET).date(), (at, rel))
+    out: list[Event] = []
+    for items in by_rel.values():
+        seen: set[int] = set()
+        for at, rel in sorted(items.values(), key=lambda x: x[0]):
+            index = _period_index(rel, at.astimezone(ET).date())
+            if index in seen:
+                log.warning("BLS 日程：%s %s 推算的所属期间和更早的一次发布相同，跳过", rel.name, at.astimezone(ET).date())
+                continue
+            seen.add(index)
+            pkey, plabel = _period_label(rel, index)
+            out.append(macro_event("US", f"{rel.key}:{pkey}", f"{rel.name}（{plabel}）", at=at, source="bls",
+                                   url="https://www.bls.gov/schedule/news_release/", period=pkey))
+    if len({e.key for e in out}) != len(out):  # 上面按期间去重了，不会发生；真发生了宁可整轮算失败（沿用缓存、进 errors）
+        raise SourceError("[bls] 发布日程推算出重复的 key")
+    return sorted(out, key=lambda e: (e.at or datetime.min.replace(tzinfo=UTC), e.key))
 
 
 class BLSEvents(_CachedSource):
@@ -500,16 +557,29 @@ class CensusEvents(_CachedSource):
         super().__init__(timeout, client)
         self.wanted = set(wanted)
         self._today = today
+        self._years_seen: set[int] = set()  # 成功取到过日程的年份
 
     async def fetch(self) -> list[Event]:
         year = (self._today or datetime.now(ET).date()).year
         rows: list[tuple[str, datetime, str]] = []
         errors: list[str] = []
         for y in (year, year + 1):  # 下一年的日程通常在年底前就公布了；还没公布时 404，忽略
+            # 一页缺着（取不到、或者取到了却没解析出条目）就不是完整清单，不能据此对账删掉库里那一年的发布；
+            # 只有“下一年还没公布”（从来没取到过，404 或空页）才算完整
+            unpublished_ok = y == year + 1 and y not in self._years_seen
             try:
-                rows += parse_census_listview((await self._get(CENSUS_LIST_URL.format(year=y))).text)
+                got = parse_census_listview((await self._get(CENSUS_LIST_URL.format(year=y))).text)
             except SourceError as exc:
                 errors.append(str(exc))
+                if not (unpublished_ok and exc.status == 404):
+                    self._fetch_complete = False
+                continue
+            if got:
+                self._years_seen.add(y)
+            elif not unpublished_ok:
+                errors.append(f"[census] {y} 年的日程页没有解析出条目")
+                self._fetch_complete = False
+            rows += got
         if not rows:
             raise SourceError("[census] 经济指标日程没有取到：" + "；".join(errors))
         return census_events(rows, self.wanted)
@@ -717,6 +787,7 @@ class CalendarRuleEvents(EventSource):
     """不联网：按交易所日历和惯例推算的日程。"""
 
     name = "calendar_rules"
+    authoritative = True  # 按规则推算，每次都是完整清单（配置关掉某一类后，库里未来的那些也跟着删掉）
 
     def __init__(self, *, us_market: bool = True, opex: bool = True, korea_exports: bool = True,
                  calendar: MarketCalendar | None = None, krx: MarketCalendar | None = None):

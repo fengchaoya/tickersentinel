@@ -1,5 +1,6 @@
 """本地分钟线库（barstore.py）：写入覆盖、读取格式、压缩成 5 分钟线、跨压缩边界读取、只读打开、财政部曲线。"""
 
+import sqlite3
 from datetime import date, datetime, timedelta
 
 import numpy as np
@@ -97,7 +98,7 @@ def test_readonly_open(tmp_path):
     ro = BarStore.open_readonly(path)
     assert ro.readonly
     assert len(ro.series(["MU"], T0, T0 + timedelta(minutes=5))["MU"]) == 3
-    with pytest.raises(Exception):
+    with pytest.raises(sqlite3.OperationalError):  # 只读打开：写入报错
         ro.upsert("MU", bars(1, start=T0 + timedelta(minutes=10)))
     ro.close()
     w.close()
@@ -123,3 +124,17 @@ def test_treasury_rows_and_curve_table():
     assert list(df.index) == [date(2026, 10, 28), date(2026, 10, 29)]
     assert df.loc[date(2026, 10, 29), "2Y"] == 3.60
     assert st.curve(date(2026, 11, 1)).empty
+
+
+def test_last_ts_by_source_reads_both_tables():
+    """按来源查最后一根（夜盘游标重启后从这里接上，jobs/collect._night_start）：1 分钟线和压缩后的 5 分钟线都算。"""
+    st = BarStore(":memory:")
+    df = bars(30)
+    st.upsert("MU", df, "hyperliquid")
+    st.compact(T0 + timedelta(days=1))  # 压成 5 分钟线
+    st.upsert("MU", bars(30, T0 + timedelta(days=2)), "yfinance")
+    assert st.last_ts("MU") == T0 + timedelta(days=2, minutes=29)
+    assert st.last_ts("MU", source="hyperliquid") == T0 + timedelta(minutes=25)  # 5 分钟线那一桶的起点
+    st.upsert("MU", bars(30, T0 + timedelta(days=1)), "hyperliquid")
+    assert st.last_ts("MU", source="hyperliquid") == T0 + timedelta(days=1, minutes=29)
+    assert st.last_ts("MU", source="naver") is None and st.last_ts("SNDK", source="hyperliquid") is None
