@@ -1,0 +1,39 @@
+{% extends "base.html" %}
+{#- 持仓页（第 3 段）：这里只是骨架——页头、提示条、“添加持仓”面板、持仓卡片 / 只盯盘列表、撤销卡、模态框容器。
+   内容全由 static/js/holdings.js 从 /api/holdings 等接口渲染（API 优先：首次向导“我的股票”那一步复用同一组接口）。
+   组件类来自 css/ui.css，页面布局在 css/holdings.css。 #}
+{% block title %}{{ _('持仓') }} · tickersentinel{% endblock %}
+{% block head %}<link rel="stylesheet" href="{{ static('css/holdings.css') }}">{% endblock %}
+{% block content %}
+<div id="holdings-root" class="hd-root ui-scope" data-readonly="{{ '1' if readonly else '0' }}" data-in-app="{{ '1' if in_app else '0' }}"
+     data-mode="{{ mode }}" data-replay-days="{{ replay_days }}" data-can-lookup="{{ '1' if can_lookup else '0' }}" data-own-errors>
+  <div class="page-head hd-head">
+    <div>
+      <h1>{{ _('持仓') }}</h1>
+      <div class="sub">{{ _('加持仓、删持仓：先出方案，确认后才写入配置；最近一次改动可以撤销。') }}</div>
+    </div>
+    <div class="hd-head-actions">
+      <button type="button" class="ui-btn ui-btn-primary" id="hd-add-open" hidden>{{ _('＋ 添加持仓') }}</button>
+    </div>
+  </div>
+
+  <div id="hd-notice" class="hd-stack"></div>
+  <section id="hd-add" class="hd-add" aria-label="{{ _('添加持仓') }}" hidden></section>
+
+  <div id="hd-body" class="hd-body" aria-live="polite">
+    <div class="hd-grid">
+      {% for _i in range(3) %}
+      <div class="ui-card"><div class="ui-card-b">
+        <span class="ui-skeleton" style="width: 35%; height: 18px"></span>
+        <span class="ui-skeleton" style="width: 80%"></span>
+        <span class="ui-skeleton" style="width: 65%"></span>
+      </div></div>
+      {% endfor %}
+    </div>
+  </div>
+  <div id="hd-undo" class="hd-stack"></div>
+  <noscript><div class="ui-banner ui-banner-warn">{{ _('持仓页要用到 JavaScript。') }}</div></noscript>
+</div>
+<div id="hd-modal-root" class="ui-scope"></div>
+{% endblock %}
+{% block scripts %}<script src="{{ static('js/holdings.js') }}"></script>{% endblock %}

@@ -1,0 +1,125 @@
+# 发布 macOS app（docs/macos-app.md §6、packaging/README.md「发布流程」）：
+# - 推 v* 标签：核对标签 == src/tickersentinel/__init__.py 的 __version__ → 在 GitHub 的 Apple Silicon Mac 上打 DMG 并跑冒烟 →
+#   上传构件 → 建 GitHub Release、挂上 DMG（a / b / rc 版本标成预发布）。
+# - 手动触发（workflow_dispatch）：只打包、上传构件，不建 Release。
+# 标签由作者自己打、自己推。
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write  # gh release create
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  dmg:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 版本号
+        id: version
+        env:
+          IS_TAG: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          # 和 build.py 同一个函数读 __version__（版本号只有这一个来源）
+          version="$(python3 -c 'import importlib.util as u, sys
+          s = u.spec_from_file_location("build", "packaging/macos/build.py"); m = u.module_from_spec(s); s.loader.exec_module(m)
+          print(m.read_version())')"
+          echo "__version__ = $version"
+          if [ "$IS_TAG" = "true" ] && [ "${TAG#v}" != "$version" ]; then
+            echo "::error::标签 $TAG 和 src/tickersentinel/__init__.py 的 __version__ ($version) 对不上：删掉标签，改好版本号再打"
+            exit 1
+          fi
+          case "$version" in
+            *a*|*b*|*rc*) prerelease=true ;;
+            *) prerelease=false ;;
+          esac
+          {
+            echo "version=$version"
+            echo "prerelease=$prerelease"
+            echo "dmg=dist/TickerSentinel-$version-arm64.dmg"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: false  # 发布构建不读缓存，依赖一律按 requirements.lock 现装
+
+      - name: 工具链
+        run: |
+          xcodebuild -version
+          swift --version
+          sw_vers
+          uv --version
+
+      - name: 打包（DMG + 冒烟）
+        run: python3 packaging/macos/build.py --clean --dmg --smoke
+
+      - name: 校验和
+        env:
+          DMG: ${{ steps.version.outputs.dmg }}
+        # 文件里只写文件名：下载到同一个文件夹后 shasum -a 256 -c 就能核对
+        run: |
+          cd "$(dirname "$DMG")"
+          shasum -a 256 "$(basename "$DMG")" | tee "$(basename "$DMG").sha256"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TickerSentinel-${{ steps.version.outputs.version }}-arm64
+          path: |
+            ${{ steps.version.outputs.dmg }}
+            ${{ steps.version.outputs.dmg }}.sha256
+          if-no-files-found: error
+          compression-level: 0  # DMG 本身已压缩
+
+      - name: GitHub Release
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ steps.version.outputs.version }}
+          DMG: ${{ steps.version.outputs.dmg }}
+          PRERELEASE: ${{ steps.version.outputs.prerelease }}
+        run: |
+          notes="$RUNNER_TEMP/notes.md"
+          cat > "$notes" <<'EOF'
+          ## 安装 / Install（macOS 14+，Apple Silicon）
+
+          1. 下载下面的 `TickerSentinel-<版本>-arm64.dmg`，打开后把 **TickerSentinel** 拖进“应用程序”（Applications），从“应用程序”里打开（不要直接在 DMG 里运行）。
+          2. 这个 app 只做了临时签名、没有公证：第一次打开会被拦下。到“系统设置 → 隐私与安全性”，在下方点 **仍要打开**（Open Anyway），再确认一次。
+             也可以在终端里运行 `xattr -dr com.apple.quarantine /Applications/TickerSentinel.app`。
+          3. 初始化数据文件夹（或从已有的 tickersentinel 目录导入），接着跟着首次向导填时区、持仓、大模型、推送和数据源，最后一步点“启动盯盘”。之后在 app 的“设置”“持仓”页里改，不用手改配置文件。
+          4. 更新：先“停止盯盘并退出”，用新 DMG 里的 app 替换“应用程序”里的旧版，再打开、启动盯盘；数据文件夹不受影响。
+
+          详细说明见 README 的「macOS app」一节。
+
+          ---
+
+          1. Download `TickerSentinel-<version>-arm64.dmg` below, drag **TickerSentinel** into Applications, and launch it from there (not from the disk image).
+          2. The app is ad-hoc signed and not notarized, so macOS blocks the first launch. Go to **System Settings → Privacy & Security** and click **Open Anyway**,
+             or run `xattr -dr com.apple.quarantine /Applications/TickerSentinel.app`.
+          3. Initialize the data folder (or import an existing tickersentinel folder), then follow the first-run wizard (time zone, holdings, LLM, notifications, data sources) and click **Start Monitoring** on its last step. Later changes go through the app's Settings and Holdings pages; no config files to edit by hand.
+          4. To update, click **Stop Monitoring and Quit**, replace the app in Applications with the one from the new DMG, then open it and start monitoring again. Your data folder is left untouched.
+
+          See the "macOS app" section of the README for details.
+
+          `.sha256` 是 DMG 的 SHA-256 校验和 / SHA-256 checksum of the DMG.
+          EOF
+          flags=()
+          if [ "$PRERELEASE" = "true" ]; then flags+=(--prerelease); fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            # 重跑同一个标签：只换掉附件
+            gh release upload "$TAG" "$DMG" "$DMG.sha256" --clobber
+          else
+            gh release create "$TAG" "$DMG" "$DMG.sha256" --verify-tag --title "TickerSentinel $VERSION" \
+              --notes-file "$notes" --generate-notes "${flags[@]}"
+          fi

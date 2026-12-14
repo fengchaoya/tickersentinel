@@ -17,6 +17,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
 from tickersentinel.web.common import render
+from tickersentinel.web.i18n import t
 from tickersentinel.web.markdown import md_to_html
 
 log = logging.getLogger(__name__)
@@ -58,16 +59,16 @@ async def chat_partial(request: Request):
 async def chat_api(request: Request):
     ctx = request.app.state.ctx
     if ctx.chat is None:
-        return JSONResponse({"ok": False, "error": "这个网页没有接上对话功能（请用 tsen run 或 tsen web 打开）"}, status_code=503)
+        return JSONResponse({"ok": False, "error": t("这个网页没有接上对话功能（请用 tsen run 或 tsen web 打开）")}, status_code=503)
     try:
         body = await request.json()
     except ValueError:
         body = {}
     text = str((body or {}).get("text") or "").strip()
     if not text:
-        return JSONResponse({"ok": False, "error": "问题是空的"}, status_code=422)
+        return JSONResponse({"ok": False, "error": t("问题是空的")}, status_code=422)
     if len(text) > MAX_TEXT:
-        return JSONResponse({"ok": False, "error": f"问题太长：最多 {MAX_TEXT} 字"}, status_code=422)
+        return JSONResponse({"ok": False, "error": t("问题太长：最多 {n} 字", n=MAX_TEXT)}, status_code=422)
     from tickersentinel.agents.chat import IncomingMessage
 
     cid = chat_id(ctx)
@@ -76,15 +77,15 @@ async def chat_api(request: Request):
         msg = IncomingMessage(text=text, chat_id=cid, reply_to_text=ref)
         answer = await asyncio.wait_for(ctx.chat.handle(msg), ANSWER_TIMEOUT)
     except TimeoutError:
-        error = f"等了 {ANSWER_TIMEOUT / 60:.0f} 分钟还没有回答，大模型可能没在运行"
+        error = t("等了 {n} 分钟还没有回答，大模型可能没在运行", n=f"{ANSWER_TIMEOUT / 60:.0f}")
         _keep(ctx, cid, text, error)
         return JSONResponse({"ok": False, "error": error})
     except Exception as exc:  # 和飞书一样：出错只回一句，详情在日志
         log.exception("网页提问处理失败")
-        error = f"处理这个问题时出错了：{type(exc).__name__}: {exc}"[:300]
+        error = t("处理这个问题时出错了：{e}", e=f"{type(exc).__name__}: {exc}")[:300]
         _keep(ctx, cid, text, error)
         return JSONResponse({"ok": False, "error": error})
-    answer = answer or "（没有回答）"
+    answer = answer or t("（没有回答）")
     _keep(ctx, cid, text, answer)
     return JSONResponse({"ok": True, "answer_html": str(md_to_html(answer))})
 

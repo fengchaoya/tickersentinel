@@ -258,9 +258,14 @@ bars:
   enabled: true
   collect_seconds: 120
   backfill_days: 29
-  keep_minute_days: 120          # 更早的 1 分钟线压成 5 分钟线，长期保留
+  # 超过多少天的 1 分钟线压成 5 分钟线（省约 3/4 的空间）；null = 不压缩。1 分钟线过后大多补不回来，要做回放、研究就别压
+  keep_minute_days: null
   treasury_years: 2              # 财政部收益率曲线（日线）存几年
   alert_after_failures: 15       # 连续失败多少轮推一条提醒（15 轮 ≈ 30 分钟；每段连续失败只推一次；0 = 不推）
+  # 美股收盘后用 Alpaca SIP 整天替换当天的分钟线：Yahoo 的盘前盘后没有成交量、盘中也会缺（要 Alpaca key；没有 key 时不修）
+  sip_repair: true
+  sip_repair_days: 5             # tsen run 每次查最近几个已经收完的美股交易日里还没修过的；更早的历史用 tsen bars --repair-volume
+  extra_symbols: []              # 额外要存的代码（只存分钟线，不检测、不显示），例如研究要用的指数 ETF：[QQQ]
 
 # ───────────────────────── 本机网页 ─────────────────────────
 # tsen run 顺带启动；浏览器打开 http://127.0.0.1:8765。当独立应用用：Chrome 菜单“投放、保存和分享 → 将页面作为应用安装”，

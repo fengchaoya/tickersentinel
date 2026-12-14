@@ -3,5 +3,5 @@
 <div class="chat-msg chat-{{ t.role }}">{{ t.html }}</div>
 {%- endfor %}
 {%- if not chat_ready %}
-<div class="chat-note muted small">这个网页没有接上对话功能。</div>
+<div class="chat-note muted small">{{ _('这个网页没有接上对话功能。') }}</div>
 {%- endif %}

@@ -42,7 +42,9 @@ from tickersentinel.web.alerts_data import (
     to_csv,
     to_view,
 )
+from tickersentinel.web import i18n
 from tickersentinel.web.common import render
+from tickersentinel.web.i18n import t
 from tickersentinel.web.context import WebContext
 
 router = APIRouter()
@@ -62,7 +64,7 @@ def _ctx(request: Request) -> WebContext:
 def _id(raw: str) -> int:
     """路径里的 id：不是正整数就当不存在（404，而不是 422）。"""
     if not raw.isdigit() or len(raw) > 12:
-        raise HTTPException(404, "这条异动不存在")
+        raise HTTPException(404, t("这条异动不存在"))
     return int(raw)
 
 
@@ -128,7 +130,7 @@ async def detail(request: Request, alert_id: str):
     alert_id = _id(alert_id)
     row = ctx.storage.alert_row(alert_id)
     if row is None:
-        raise HTTPException(404, "这条异动不存在")
+        raise HTTPException(404, t("这条异动不存在"))
     v = to_view(row, s)
     rows = ctx.storage.alert_rows()
     prev, nxt, follows = _neighbors(rows, alert_id)
@@ -191,10 +193,10 @@ async def macro_moves(ctx: WebContext, alert, ts: datetime | None) -> dict[str, 
     for it in rows[:MACRO_MOVE_TOP]:
         z = it.get("z")
         tag = it.get("sub_tag") or ("期货" if it.get("futures") else None)
-        name = it["name"] + (f"（{tag}）" if tag and tag not in it["name"] else "")
+        name = t(it["name"]) + (t("（{x}）", x=t(tag)) if tag and tag not in it["name"] else "")
         if it.get("holding"):
-            name += "（持仓）"
-        items.append({"name": name, "symbol": it.get("symbol"), "group": it.get("group"), "change": it["change"],
+            name += t("（持仓）")
+        items.append({"name": name, "symbol": it.get("symbol"), "group": t(it.get("group")), "change": it["change"],
                       "change_text": _fmt_move(it), "z": z, "z_text": f"{z:+.1f}" if z is not None else "—",
                       "strong": z is not None and abs(z) >= MACRO_Z_STRONG,
                       "bar": round(min(abs(z), MACRO_Z_BAR) / MACRO_Z_BAR * 100, 1) if z is not None else 0.0})
@@ -209,21 +211,22 @@ async def bars(request: Request, alert_id: str) -> Any:
     alert_id = _id(alert_id)
     row = ctx.storage.alert_row(alert_id)
     if row is None:
-        raise HTTPException(404, "这条异动不存在")
+        raise HTTPException(404, t("这条异动不存在"))
     cache = getattr(request.app.state, "alerts_chart_cache", None)
     if cache is None:
         cache = request.app.state.alerts_chart_cache = alerts_chart.ChartCache()
-    if (hit := cache.get(alert_id)) is not None:
+    key = (alert_id, i18n.current())  # 图上的说明文字随界面语言
+    if (hit := cache.get(key)) is not None:
         return JSONResponse(hit)
     v = to_view(row, ctx.settings)
     if v.get("alert") is None:
-        return JSONResponse({"available": False, "reason": "这条记录不完整，画不了走势", "series": []})
+        return JSONResponse({"available": False, "reason": t("这条记录不完整，画不了走势"), "series": []})
     try:
         payload = await alerts_chart.build(ctx.settings, ctx.calendar, ctx.prices, v["alert"], ctx.clock(),
                                            store=ctx.bars)
     except Exception as exc:  # 兜底：图画不出来不能让详情页报错
-        payload = {"available": False, "reason": f"整理走势数据出错：{type(exc).__name__}", "series": []}
-    cache.put(alert_id, payload)
+        payload = {"available": False, "reason": t("整理走势数据出错：{e}", e=type(exc).__name__), "series": []}
+    cache.put(key, payload)
     return JSONResponse(payload)
 
 
@@ -233,23 +236,23 @@ async def _read_label_body(request: Request) -> dict[str, Any]:
     不能把读不懂的请求当成“两项都清空”，否则会悄悄抹掉已有的标注。"""
     ctype = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
     if ctype not in ("application/json", "application/x-www-form-urlencoded"):
-        raise HTTPException(415, "只接受表单（application/x-www-form-urlencoded）或 JSON")
+        raise HTTPException(415, t("只接受表单（application/x-www-form-urlencoded）或 JSON"))
     raw = await request.body()
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError:
-        raise HTTPException(400, "请求内容不是 UTF-8") from None
+        raise HTTPException(400, t("请求内容不是 UTF-8")) from None
     if ctype == "application/json":
         try:
             data = json.loads(text)
         except ValueError:
-            raise HTTPException(400, "请求内容不是有效的 JSON") from None
+            raise HTTPException(400, t("请求内容不是有效的 JSON")) from None
         if not isinstance(data, dict):
-            raise HTTPException(400, "请求内容应当是 JSON 对象")
+            raise HTTPException(400, t("请求内容应当是 JSON 对象"))
     else:
         data = {k: v[-1] for k, v in parse_qs(text, keep_blank_values=True).items()}
     if "label" not in data and "notes" not in data:
-        raise HTTPException(400, "请求里没有 label 或 notes")
+        raise HTTPException(400, t("请求里没有 label 或 notes"))
     return data
 
 
@@ -257,10 +260,10 @@ def _clean(v: Any, field: str) -> str | None:
     if v is None:
         return None
     if not isinstance(v, str):
-        raise HTTPException(422, f"{field}应当是文字")
+        raise HTTPException(422, t("{f}应当是文字", f=t(field)))
     v = v.replace("\r\n", "\n").strip()
     if len(v) > MAX_TEXT:
-        raise HTTPException(422, f"{field}太长：最多 {MAX_TEXT} 字（现在 {len(v)} 字）")
+        raise HTTPException(422, t("{f}太长：最多 {n} 字（现在 {m} 字）", f=t(field), n=MAX_TEXT, m=len(v)))
     return v or None
 
 
@@ -271,7 +274,7 @@ async def save_label(request: Request, alert_id: str):
         alert_id = _id(alert_id)
         current = ctx.storage.alert_row(alert_id)
         if current is None:
-            raise HTTPException(404, "这条异动不存在")
+            raise HTTPException(404, t("这条异动不存在"))
         data = await _read_label_body(request)
         # 没带的那一项保持原样；明确给了空字符串或 null 才清空
         label = _clean(data["label"], "真实原因") if "label" in data else current.get("label")

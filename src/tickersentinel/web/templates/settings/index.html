@@ -1,0 +1,61 @@
+{% extends "base.html" %}
+{#- 设置页（第 2 段）：这里只是骨架——侧栏、内容区、底部保存条、模态框容器。内容全由 static/js/settings.js 从 /api/settings 渲染
+   （API 优先：以后换外观 / 原生界面，接口原样复用）。组件类来自 css/ui.css，页面布局在 css/settings.css。 #}
+{% block title %}{{ _('设置') }} · tickersentinel{% endblock %}
+{% block head %}<link rel="stylesheet" href="{{ static('css/settings.css') }}">
+<link rel="stylesheet" href="{{ static('css/feishu-bind.css') }}">{% endblock %}
+{% block content %}
+<div id="settings-root" class="st-root ui-scope" data-readonly="{{ '1' if readonly else '0' }}" data-in-app="{{ '1' if in_app else '0' }}"
+     data-own-errors>
+  <div class="page-head st-head">
+    <div>
+      <h1>{{ _('设置') }}</h1>
+      <div class="sub" id="st-sub">{{ _('改完点底部的“保存”：先列出改前 → 改后，确认后才写入。能立即生效的马上生效，其余重启盯盘后生效。') }}</div>
+    </div>
+  </div>
+
+  <div class="st-layout">
+    <aside class="st-side">
+      <nav class="ui-sidenav" id="st-nav" aria-label="{{ _('设置分组') }}">
+        <span class="ui-skeleton st-skel-nav"></span>
+        <span class="ui-skeleton st-skel-nav"></span>
+        <span class="ui-skeleton st-skel-nav"></span>
+        <span class="ui-skeleton st-skel-nav"></span>
+      </nav>
+    </aside>
+
+    <section class="st-main" id="st-main">
+      <div id="st-top" class="st-top"></div>
+      <div id="st-body" class="st-body" aria-live="polite">
+        <div class="ui-card"><div class="ui-card-b">
+          <span class="ui-skeleton" style="width: 40%; height: 18px"></span>
+          <span class="ui-skeleton" style="width: 85%"></span>
+          <span class="ui-skeleton" style="width: 70%"></span>
+        </div></div>
+        <div class="ui-card"><div class="ui-card-b">
+          <span class="ui-skeleton" style="width: 30%; height: 18px"></span>
+          <span class="ui-skeleton" style="width: 90%"></span>
+          <span class="ui-skeleton" style="width: 60%"></span>
+        </div></div>
+      </div>
+      <noscript><div class="ui-banner ui-banner-warn">{{ _('设置页要用到 JavaScript。') }}</div></noscript>
+    </section>
+  </div>
+
+  <div class="st-savebar" id="st-savebar" role="region" aria-label="{{ _('未保存的改动') }}" hidden>
+    <div class="st-savebar-inner">
+      <span class="ui-dot ui-dot-accent"></span>
+      <span class="st-savebar-text" id="st-savebar-text"></span>
+      <span class="st-savebar-actions">
+        <button type="button" class="ui-btn" id="st-discard">{{ _('放弃') }}</button>
+        <button type="button" class="ui-btn ui-btn-primary" id="st-save">{{ _('保存') }}</button>
+      </span>
+    </div>
+  </div>
+</div>
+<div id="st-modal-root" class="ui-scope"></div>
+{% endblock %}
+{% block scripts %}
+<script src="{{ static('js/feishu-bind.js') }}"></script>
+<script src="{{ static('js/settings.js') }}"></script>
+{% endblock %}

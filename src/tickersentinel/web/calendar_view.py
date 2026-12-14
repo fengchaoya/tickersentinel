@@ -21,6 +21,8 @@ from tickersentinel.feishu.calendar_sync import KIND_TAGS, SOURCE_NAMES
 from tickersentinel.models import Event
 from tickersentinel.sources.events_macro import MACRO_GROUPS
 from tickersentinel.timeutil import ET, UTC, fmt_local, tz_abbr
+from tickersentinel.web import i18n
+from tickersentinel.web.event_text import event_title
 
 CATEGORIES = {"all": "全部", "macro": "宏观", "company": "公司", "holdings": "持仓"}
 VIEWS = {"month": "月历", "list": "列表"}
@@ -39,6 +41,11 @@ LEGEND = [
     ("fed", "美联储"), ("us", "美国数据"), ("ust", "美债拍卖"), ("boj", "日本央行"), ("kr", "韩国数据"), ("mkt", "美股市场"),
     ("hold", "持仓"), ("co", "相关公司"), ("insider", "拟减持"), ("lockup", "解禁"),
 ]
+
+def _wd(d: date) -> str:
+    """“周一” / “Mon”。"""
+    return i18n.weekday(d.weekday())
+
 
 _MONTH_RE = re.compile(r"^(\d{4})-(\d{1,2})$")
 
@@ -67,7 +74,8 @@ class CalEvent:
 
     @property
     def title(self) -> str:
-        return self.event.title
+        """界面上的标题（英文界面按模板换成英文，event_text.py）；接口 /api/events 给的是原文。"""
+        return event_title(self.event)
 
     @property
     def confirmed(self) -> bool:
@@ -116,19 +124,19 @@ def classify(e: Event, settings, tz: ZoneInfo, holdings: set[str] | None = None,
     details = e.details if isinstance(e.details, dict) else {}  # 旧数据 / 坏数据可能不是字典
     if e.kind == "macro":
         group = str(details.get("group") or e.symbol)
-        category, tone, tag, holding, company = "macro", MACRO_TONES.get(group, "macro"), MACRO_GROUPS.get(group, "宏观"), False, ""
+        category, tone, tag, holding, company = "macro", MACRO_TONES.get(group, "macro"), i18n.t(MACRO_GROUPS.get(group, "宏观")), False, ""
     else:
         holding = e.symbol in holdings
         category = "company"
-        tag = KIND_TAGS.get(e.kind, "日程")
+        tag = i18n.t(KIND_TAGS.get(e.kind, "日程"))
         tone = {"insider_sale": "insider", "lockup_expiry": "lockup"}.get(e.kind, "hold" if holding else "co")
-        name = names.get(e.symbol, "")
+        name = i18n.t(names.get(e.symbol, ""))
         company = f"{e.symbol} {name}" if name and name != e.symbol else e.symbol
     if at is not None:
         loc = at.astimezone(tz)
         time_label, minutes = loc.strftime("%H:%M"), loc.hour * 60 + loc.minute
     elif e.time_hint:
-        time_label = e.time_hint
+        time_label = i18n.t(e.time_hint)
         t = HINT_ET.get(e.time_hint.strip())
         if t is not None:
             loc = datetime.combine(e.day, t, tzinfo=ET).astimezone(tz)
@@ -137,12 +145,12 @@ def classify(e: Event, settings, tz: ZoneInfo, holdings: set[str] | None = None,
             minutes = 0
     else:
         time_label, minutes = "", -1
-    when = f"{day:%m-%d} 周{WEEKDAYS[day.weekday()]}"
+    when = f"{day:%m-%d} {_wd(day)}"
     if at is not None:
         when += f" {time_label} {tz_abbr(at, tz)}"
     elif time_label:
         when += f" {time_label}"
-    tooltip = f"{when}｜{e.title}" + ("" if e.confirmed else "（预计）")
+    tooltip = f"{when}{i18n.t('｜')}{event_title(e)}" + ("" if e.confirmed else i18n.t("（预计）"))
     return CalEvent(e, day, category, tone, tag, holding, time_label, minutes, company, tooltip)
 
 
@@ -247,6 +255,17 @@ def parse_view(raw: str | None) -> str:
     return raw if raw in VIEWS else "month"
 
 
+MONTH_NAMES_EN = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
+                  "November", "December"]
+
+
+def month_title(month: date) -> str:
+    """月历标题：“2026 年 12 月” / “December 2026”。"""
+    if i18n.is_en():
+        return f"{MONTH_NAMES_EN[month.month - 1]} {month.year}"
+    return f"{month.year} 年 {month.month} 月"
+
+
 def add_months(d: date, n: int) -> date:
     idx = d.year * 12 + d.month - 1 + n
     return date(idx // 12, idx % 12 + 1, 1)
@@ -254,6 +273,9 @@ def add_months(d: date, n: int) -> date:
 
 def relative_label(day: date, today: date) -> str:
     diff = (day - today).days
+    if i18n.is_en():
+        named = {0: "Today", 1: "Tomorrow", -1: "Yesterday"}
+        return named.get(diff, f"in {diff} days" if diff > 0 else f"{-diff} days ago")
     return {0: "今天", 1: "明天", 2: "后天", -1: "昨天"}.get(diff, f"{diff} 天后" if diff > 0 else f"{-diff} 天前")
 
 
@@ -333,7 +355,7 @@ class DayGroup:
 
     @property
     def weekday(self) -> str:
-        return "周" + WEEKDAYS[self.day.weekday()]
+        return _wd(self.day)
 
 
 def group_by_day(events: list[CalEvent], today: date) -> list[DayGroup]:
@@ -354,6 +376,12 @@ def _money(v: Any) -> str:
         x = float(v)
     except (TypeError, ValueError):
         return str(v)
+    if i18n.is_en():
+        if abs(x) >= 1e9:
+            return f"${x / 1e9:,.2f}B"
+        if abs(x) >= 1e6:
+            return f"${x / 1e6:,.1f}M"
+        return f"${x:,.0f}"
     if abs(x) >= 1e8:
         return f"{x / 1e8:,.1f} 亿美元"
     if abs(x) >= 1e4:
@@ -366,9 +394,12 @@ def _krw(v: Any) -> str:
     from tickersentinel.sources.dart import format_krw
 
     try:
-        return format_krw(float(v))
+        x = float(v)
     except (TypeError, ValueError):
         return str(v)
+    if i18n.is_en():
+        return f"₩{x / 1e12:,.2f}T" if abs(x) >= 1e12 else f"₩{x / 1e9:,.1f}B" if abs(x) >= 1e9 else f"₩{x:,.0f}"
+    return format_krw(x)
 
 
 def _num(v: Any, digits: int = 2) -> str:
@@ -384,6 +415,8 @@ def _shares(v: Any) -> str:
         x = float(v)
     except (TypeError, ValueError):
         return str(v)
+    if i18n.is_en():
+        return f"{x / 1e6:,.2f}M shares" if abs(x) >= 1e6 else f"{x:,.0f} shares"
     if abs(x) >= 1e8:
         return f"{x / 1e8:.2f} 亿股"
     if abs(x) >= 1e4:
@@ -400,12 +433,14 @@ def period_cn(p: str) -> str:
     认不出的原样返回。"""
     t = p.strip().upper()
     m = _PERIOD_RES[0].match(t)
-    if m:
-        return f"{m.group(2)} 财年{PERIOD_CN[m.group(1)]}"
-    m = _PERIOD_RES[1].match(t)
-    if m:
-        return f"{m.group(1)} 财年{PERIOD_CN[m.group(2)]}"
-    return p
+    year, part = (m.group(2), m.group(1)) if m else (None, None)
+    if m is None and (m := _PERIOD_RES[1].match(t)):
+        year, part = m.group(1), m.group(2)
+    if year is None:
+        return p
+    if i18n.is_en():
+        return f"FY{year}" if part == "FY" else f"FY{year} {part}"
+    return f"{year} 财年{PERIOD_CN[part]}"
 
 
 def detail_rows(c: CalEvent, settings) -> list[tuple[str, str]]:
@@ -414,85 +449,85 @@ def detail_rows(c: CalEvent, settings) -> list[tuple[str, str]]:
     d = e.details if isinstance(e.details, dict) else {}
     rows: list[tuple[str, str]] = []
     if e.at:
-        rows.append(("时间", f"{fmt_local(e.at, tz, '%Y-%m-%d')} 周{WEEKDAYS[c.local_day.weekday()]} "
+        rows.append((i18n.t("时间"), f"{fmt_local(e.at, tz, '%Y-%m-%d')} {_wd(c.local_day)} "
                              f"{fmt_local(e.at, tz, '%H:%M')} {tz_abbr(e.at, tz)}"))
         if str(tz) != str(ET):
-            rows.append(("美东", f"{fmt_local(e.at, ET, '%m-%d %H:%M')} {tz_abbr(e.at, ET)}"))
+            rows.append((i18n.t("美东"), f"{fmt_local(e.at, ET, '%m-%d %H:%M')} {tz_abbr(e.at, ET)}"))
         if d.get("local_time"):
-            rows.append(("当地时间", str(d["local_time"])))
+            rows.append((i18n.t("当地时间"), str(d["local_time"])))
     else:
-        rows.append(("日期", f"{e.day:%Y-%m-%d} 周{WEEKDAYS[e.day.weekday()]}"))
+        rows.append((i18n.t("日期"), f"{e.day:%Y-%m-%d} {_wd(e.day)}"))
         if e.time_hint:
-            rows.append(("时段", e.time_hint))
+            rows.append((i18n.t("时段"), i18n.t(e.time_hint)))
         elif e.kind != "insider_sale":  # 拟减持是“提交了通知”，没有时段可言
-            rows.append(("时段", "全天（没有具体时间）"))
-    src = SOURCE_NAMES.get(e.source, e.source or "未知")
+            rows.append((i18n.t("时段"), i18n.t("全天（没有具体时间）")))
+    src = i18n.t(SOURCE_NAMES.get(e.source, e.source or "未知"))
     if e.confirmed:
-        rows.append(("状态", f"已确认（来源：{src}）"))
+        rows.append((i18n.t("状态"), i18n.t("已确认（来源：{s}）", s=src)))
     else:
-        who = "官方公布" if e.kind == "macro" else "公司公告"
-        rows.append(("状态", f"预计日期（来源：{src}），以{who}为准"))
+        who = i18n.t("官方公布") if e.kind == "macro" else i18n.t("公司公告")
+        rows.append((i18n.t("状态"), i18n.t("预计日期（来源：{s}），以{w}为准", s=src, w=who)))
     if c.category == "company":
-        rows.append(("公司", c.company + ("（持仓）" if c.holding else "")))
+        rows.append((i18n.t("公司"), c.company + (i18n.t("（持仓）") if c.holding else "")))
     if e.kind == "earnings":
         if d.get("period"):
-            rows.append(("报告期", period_cn(str(d["period"]))))
+            rows.append((i18n.t("报告期"), period_cn(str(d["period"]))))
         if d.get("eps_actual") is not None:
-            rows.append(("EPS 实际", _num(d["eps_actual"])))
+            rows.append((i18n.t("EPS 实际"), _num(d["eps_actual"])))
         if d.get("eps_avg") is not None:
             eps = f"{_num(d['eps_avg'])}"
             if d.get("eps_low") is not None and d.get("eps_high") is not None:
-                eps += f"（区间 {_num(d['eps_low'])} ~ {_num(d['eps_high'])}）"
-            rows.append(("EPS 一致预期", eps))
+                eps += i18n.t("（区间 {a} ~ {b}）", a=_num(d['eps_low']), b=_num(d['eps_high']))
+            rows.append((i18n.t("EPS 一致预期"), eps))
         if d.get("revenue_avg") is not None:
             rev = _money(d["revenue_avg"])
             if d.get("revenue_low") is not None and d.get("revenue_high") is not None:
-                rev += f"（区间 {_money(d['revenue_low'])} ~ {_money(d['revenue_high'])}）"
-            rows.append(("营收一致预期", rev))
+                rev += i18n.t("（区间 {a} ~ {b}）", a=_money(d['revenue_low']), b=_money(d['revenue_high']))
+            rows.append((i18n.t("营收一致预期"), rev))
         if isinstance(d.get("day_range"), list) and d["day_range"]:
-            rows.append(("估计区间", " ~ ".join(str(x) for x in d["day_range"])))
+            rows.append((i18n.t("估计区间"), " ~ ".join(str(x) for x in d["day_range"])))
         if d.get("conference_call"):
-            rows.append(("电话会", "有"))
+            rows.append((i18n.t("电话会"), i18n.t("有")))
     elif e.kind == "insider_sale":
-        who = str(d.get("person") or "内部人")
+        who = str(d.get("person") or i18n.t("内部人"))
         if d.get("relationship"):
-            who += f"（{d['relationship']}）"
-        rows.append(("申报人", who))
+            who += i18n.t("（{x}）", x=i18n.t(str(d['relationship'])))
+        rows.append((i18n.t("申报人"), who))
         if d.get("shares") is not None:
             amt = _shares(d["shares"])
             if d.get("market_value_usd") is not None:
-                amt += f"，约 {_money(d['market_value_usd'])}"
+                amt += i18n.t("，约 {x}", x=_money(d['market_value_usd']))
             elif d.get("market_value_krw") is not None:  # DART 交易计划：韩元
-                amt += f"，约 {_krw(d['market_value_krw'])}"
-            rows.append(("拟减持（转让 / 赠与）" if d.get("market_sale") is False else "拟出售", amt))
+                amt += i18n.t("，约 {x}", x=_krw(d['market_value_krw']))
+            rows.append((i18n.t("拟减持（转让 / 赠与）") if d.get("market_sale") is False else i18n.t("拟出售"), amt))
         if d.get("pct_outstanding") is not None:
             try:
-                rows.append(("占流通股", f"{float(d['pct_outstanding']):.3f}%"))
+                rows.append((i18n.t("占流通股"), f"{float(d['pct_outstanding']):.3f}%"))
             except (TypeError, ValueError):
                 pass
         if d.get("withdrawn"):
-            rows.append(("状态说明", "这份计划已撤回"))
+            rows.append((i18n.t("状态说明"), i18n.t("这份计划已撤回")))
         for k, name in (("approx_sale_date", "计划开始日" if d.get("market_sale") is False else "预计出售日"),
                         ("plan_end", "计划截止日"), ("method", "方式"),
                         ("notice_date", "通知日期"), ("first_filed", "最初提交日期"), ("filed", "提交日期"),
                         ("broker", "经纪商"), ("form", "表格")):
             if d.get(k):
-                rows.append((name, str(d[k])))
+                rows.append((i18n.t(name), i18n.t(str(d[k]))))
         if d.get("remarks"):
-            rows.append(("说明", str(d["remarks"])))
+            rows.append((i18n.t("说明"), str(d["remarks"])))
     elif e.kind == "macro":
         if d.get("meeting"):
-            rows.append(("会议", str(d["meeting"])))
+            rows.append((i18n.t("会议"), str(d["meeting"])))
         if d.get("sep"):
-            rows.append(("经济预测", "含点阵图与经济预测摘要（SEP）"))
+            rows.append((i18n.t("经济预测"), i18n.t("含点阵图与经济预测摘要（SEP）")))
         if d.get("outlook"):
-            rows.append(("展望报告", "含《经济与物价展望》"))
+            rows.append((i18n.t("展望报告"), i18n.t("含《经济与物价展望》")))
         if d.get("term"):
-            rows.append(("期限", str(d["term"])))
+            rows.append((i18n.t("期限"), str(d["term"])))
         if d.get("quarterly"):
-            rows.append(("类型", "季度到期（四巫日）"))
+            rows.append((i18n.t("类型"), i18n.t("季度到期（四巫日）")))
     if d.get("note"):
-        rows.append(("备注", str(d["note"])))
+        rows.append((i18n.t("备注"), str(d["note"])))
     return rows
 
 

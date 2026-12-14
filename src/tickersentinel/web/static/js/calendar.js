@@ -45,7 +45,7 @@
     var url = "/partials/calendar/event?key=" + encodeURIComponent(key);
     if (window.htmx && typeof window.htmx.ajax === "function") {
       window.htmx.ajax("GET", url, { source: body, target: body, swap: "innerHTML" }).catch(function () {
-        showError("加载失败，请稍后再试。");
+        showError(window.tsen.t("加载失败，请稍后再试。"));
       });
     } else {
       // 没有 htmx 时退回 fetch（片段来自我们自己的模板）
@@ -53,7 +53,7 @@
         if (!r.ok && r.status !== 404) throw new Error("HTTP " + r.status);
         return r.text();
       }).then(function (html) { body.innerHTML = html; }).catch(function (e) {
-        showError("加载失败：" + (e && e.message ? e.message : "网络错误"));
+        showError(window.tsen.t("加载失败：") + (e && e.message ? e.message : window.tsen.t("网络错误")));
       });
     }
   }
@@ -68,11 +68,11 @@
     } else if (st >= 400) {
       e.detail.shouldSwap = false;
       e.detail.isError = false;  // 对话框里已经写了提示，不再弹全局的“请求失败”
-      showError("加载失败（HTTP " + st + "），请稍后再试。");
+      showError(window.tsen.t("加载失败（HTTP {s}），请稍后再试。", { s: st }));
     }
   });
   document.addEventListener("htmx:sendError", function (e) {
-    if (e.detail && e.detail.target === body) showError("连不上 tickersentinel：网页服务可能已经停了。");
+    if (e.detail && e.detail.target === body) showError(window.tsen.t("连不上 tickersentinel：网页服务可能已经停了。"));
   });
 
   document.addEventListener("click", function (e) {
@@ -87,7 +87,7 @@
       var cell = more.closest(".cal-cell");
       if (!cell) return;
       var on = cell.classList.toggle("expanded");
-      more.textContent = on ? "收起" : more.getAttribute("data-more-text");
+      more.textContent = on ? window.tsen.t("收起") : more.getAttribute("data-more-text");
       more.setAttribute("aria-expanded", on ? "true" : "false");
       return;
     }

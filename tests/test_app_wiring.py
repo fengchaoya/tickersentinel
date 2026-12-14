@@ -5,6 +5,7 @@ from datetime import date, timedelta
 
 from tickersentinel.app import App
 from tickersentinel.config import LLMTasks
+from tickersentinel.events.digest import LAST_DIGEST_KEY
 from tickersentinel.models import Event, earnings_key
 from tickersentinel.sources.base import EventSource
 
@@ -76,6 +77,9 @@ async def test_watchdog_during_running_digest_does_not_send_a_second_one(setting
     await asyncio.gather(app.send_event_digest(sched), watchdog(sched + timedelta(seconds=20)),
                          watchdog(sched + timedelta(minutes=15)))
     assert len(digests(app)) == 1
+    await app.send_event_digest(sched + timedelta(hours=1))  # 今天已经发过（例如生成中途把时间改晚、新排的 cron 又触发）：不再发
+    assert len(digests(app)) == 1
+    app.storage.kv_set(LAST_DIGEST_KEY, "2000-01-01T00:00:00+00:00")  # 当成今天还没发
     await asyncio.gather(app.send_event_digest(sched), app.send_event_digest(sched))  # 两次调用撞在一起：只有一次真的生成
     assert len(digests(app)) == 2
     await app.aclose()

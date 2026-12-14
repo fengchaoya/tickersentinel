@@ -1,6 +1,11 @@
 """命令行入口：tsen <命令>（或 python -m tickersentinel <命令>；tsen 是 tickersentinel 的简写）。
 
-  run                       常驻运行：定时简报 + 全天候异动监控 + 事件日历 + 飞书对话 + 本机网页 + 分钟线库采集
+  init [--home DIR]         建好数据目录：config/（从示例拷）、.env（从模板生成，权限 600）、data/、logs/；从不覆盖已有文件
+  migrate --from DIR [--home DIR] [--force]
+                            把旧的源码目录（或别的数据目录）的 .env、config.local/、config/、data/ 搬到数据目录（只读源目录；数据库按快照拷）
+  run [--log-file PATH]     常驻运行：定时简报 + 全天候异动监控 + 事件日历 + 飞书对话 + 本机网页 + 分钟线库采集
+                            （--log-file 或环境变量 TICKERSENTINEL_LOG_FILE：另写一份滚动日志，5 MB × 5；
+                            这时控制台不是终端的话只留 WARNING 以上）
   brief premarket|close|weekly [--send]
                             立即生成一份简报（默认只打印，加 --send 才走推送渠道）
   tick [--send]             立即检测一次（各资产按自己的交易时段：美股盘前 / 盘中 / 盘后、海外交易所、期货）
@@ -23,14 +28,26 @@
   feishu calendar-setup | bitable-setup [--open-id ou_xxx]
                             飞书：一次性建好事件日历 / 异动多维表格并共享给你，打印链接
   feishu sync               飞书：同步事件日历、补齐多维表格、拉回你填的 label / notes
-  web [--preview] [--no-open] [--port 8765]
+  web [--preview | --setup] [--no-open] [--port 8765]
                             本机网页（总览、异动、简报、日历、宏观）：tsen run 已经在提供就直接打开浏览器；否则单独起一个网页
                             （不检测、不跑定时任务，网页里的提问、标注、“现在补抓”照常写入正式库）；
-                            --preview 用正式库的内存副本（网页里的改动不保存）
-  bars [--backfill] [--days 29] [--symbols A,B] [--compact]
-                            本地分钟线库：每个代码存到了哪天；--backfill 补历史（不开 tsen run 也能补），--compact 压成 5 分钟线
+                            --preview 用正式库的内存副本（网页里的改动不保存）；--setup 设置模式（不盯盘，只有设置 / 持仓 / 首次向导，
+                            配置读不通也能打开；默认随机端口，见 setup_server.py）
+  bars [--backfill] [--days 29] [--symbols A,B] [--compact] [--repair-volume [--force]]
+                            本地分钟线库：每个代码存到了哪天；--backfill 补历史（不开 tsen run 也能补），--compact 压成 5 分钟线（要设 bars.keep_minute_days）；
+                            --repair-volume 用 Alpaca SIP 整天替换美股分钟线（补上 Yahoo 缺的成交量；默认库里全部历史，--days 只修最近几天）
   ask "问题"                在终端里向大模型提问（和在飞书里给机器人发消息是同一套逻辑），测试对话效果
-  sandbox [--refresh]       开发用：在 git worktree 里拷一份主目录的 .env、config.local/、data/（见 worktree.py）
+  export events|bars|daily|alerts|messages [--out DIR] [--days N] [--since YYYY-MM-DD] [--symbols A,B]
+                            给外部研究项目导出数据（CSV + manifest，格式见 docs/data-interface.md；只读，tsen run 开着也行）：
+                            events 在分钟线库上重跑检测、每次会推送的异动一行（默认顺带导出用到的 bars 和 daily）
+  probe [--minutes 30] [--every 10] [--symbols MU,SPY] [--no-ws]
+                            开发用：同时盯 Yahoo / Alpaca / Naver 几路行情，量成交到拿到的延迟（开盘时跑；见 latency_probe.py）
+  sandbox [--refresh] [--from DIR]
+                            开发用：在 git worktree 里拷一份正式数据的快照（.env、配置、data/）：默认从 app 的数据目录拷（正式运行的那一份），
+                            它没有主库时退回项目文件夹；--from 指定别的目录，--refresh 重拷（见 worktree.py）
+
+数据目录（HOME）：环境变量 TICKERSENTINEL_HOME > 代码所在的源码检出 > 平台默认目录（macOS 是 ~/Library/Application Support/TickerSentinel），
+见 paths.py。
 """
 
 from __future__ import annotations
@@ -43,8 +60,8 @@ import sys
 from datetime import timedelta
 from pathlib import Path
 
-from tickersentinel import worktree
-from tickersentinel.config import PROJECT_ROOT, Settings, is_pseudo, load_settings
+from tickersentinel import paths, production_guard, worktree
+from tickersentinel.config import Settings, is_pseudo, load_settings
 
 FEISHU_SYNC_ACTIONS = ("calendar-setup", "bitable-setup", "sync")
 # 退出码（脚本 / Claude Code 据此判断成败）：0 成功（含“只预览、没写入”）；1 命令失败（SystemExit("说明")）；
@@ -53,15 +70,86 @@ EXIT_CONFIG = 2
 EXIT_INTERRUPTED = 130
 
 
-def setup_logging(level: str) -> None:
+LOG_FORMAT = "%(asctime)s %(levelname)-7s %(name)s: %(message)s"
+LOG_MAX_BYTES = 5 * 1024 * 1024  # 滚动日志：每个文件 5 MB，留 5 个旧文件（tsen.log.1 … .5）
+LOG_BACKUPS = 5
+
+
+def setup_logging(level: str, log_file: Path | None = None) -> None:
     logging.basicConfig(
         level=getattr(logging, level.upper(), logging.INFO),
-        format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
+        format=LOG_FORMAT,
         datefmt="%m-%d %H:%M:%S",
     )
+    if log_file is not None:  # 另加一份滚动日志（macOS app 的后台服务看这个）
+        add_log_file(log_file)
+        if not _stderr_is_tty():
+            # 控制台不是终端（launchd 把 stderr 接进不滚动的 logs/launchd.log、nohup 重定向到文件）：控制台只留 WARNING 以上，
+            # 否则每条日志在那里再存一份、无限增长，滚动形同虚设。完整的日志在滚动文件里；未捕获的异常回溯照样写 stderr。
+            for h in _console_handlers():
+                h.setLevel(logging.WARNING)
     for noisy in ("httpx", "httpcore", "peewee", "apscheduler", "anthropic"):
         logging.getLogger(noisy).setLevel(logging.WARNING)
     logging.getLogger("yfinance").setLevel(logging.CRITICAL)  # 失败由我们自己的 SourceError 汇总报告
+    executor_log = logging.getLogger(APSCHEDULER_EXECUTOR_LOGGER)
+    if not any(isinstance(f, JobCancelledFilter) for f in executor_log.filters):
+        executor_log.addFilter(JobCancelledFilter())
+
+
+APSCHEDULER_EXECUTOR_LOGGER = "apscheduler.executors.default"
+
+
+class JobCancelledFilter(logging.Filter):
+    """退出 / 重启（SIGTERM，app 的停止和重启都是）时 sched.shutdown 取消正在跑的协程任务（看门狗刚启动时的补刷新、检测、采集……），
+    apscheduler 把 CancelledError 当作任务出错，记一条 ERROR 和整段回溯。这是正常收尾：改成一行 INFO、不带回溯。"""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        exc = record.exc_info[1] if record.exc_info else None
+        if isinstance(exc, asyncio.CancelledError):
+            record.levelno, record.levelname = logging.INFO, logging.getLevelName(logging.INFO)
+            record.msg = "任务 %s 在退出时被取消（正常收尾）"
+            record.exc_info, record.exc_text, record.stack_info = None, None, None
+        return True
+
+
+def _stderr_is_tty() -> bool:
+    try:
+        return sys.stderr.isatty()
+    except (AttributeError, ValueError):
+        return False
+
+
+def _console_handlers() -> list[logging.Handler]:
+    """basicConfig 加在根 logger 上、写 stderr 的那个处理器（不含日志文件，也不含 pytest 之类加的子类）。"""
+    return [h for h in logging.getLogger().handlers
+            if type(h) is logging.StreamHandler and getattr(h, "stream", None) in (sys.stderr, sys.__stderr__)]
+
+
+def add_log_file(path: Path) -> logging.Handler:
+    """给根 logger 加一个滚动日志文件（5 MB × 5，UTF-8），目录不存在就建；同一个文件不重复加。"""
+    from logging.handlers import RotatingFileHandler
+
+    path = Path(path).expanduser().absolute()
+    root = logging.getLogger()
+    for h in root.handlers:
+        if isinstance(h, RotatingFileHandler) and Path(h.baseFilename) == path:
+            return h
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handler = RotatingFileHandler(path, maxBytes=LOG_MAX_BYTES, backupCount=LOG_BACKUPS, encoding="utf-8")
+    handler.setFormatter(logging.Formatter(LOG_FORMAT, datefmt="%Y-%m-%d %H:%M:%S"))  # 文件里留年份：日志会留很久
+    root.addHandler(handler)
+    return handler
+
+
+def run_log_file(settings: Settings, cli_value: str | None) -> Path | None:
+    """tsen run 的滚动日志：--log-file（相对路径按当前目录）> 环境变量 TICKERSENTINEL_LOG_FILE（可写在 .env；相对路径按数据目录）> 不写。"""
+    import os
+
+    if cli_value:
+        return Path(cli_value).expanduser().absolute()
+    if env := os.getenv(paths.LOG_FILE_ENV):
+        return settings.resolve_path(Path(env).expanduser())
+    return None
 
 
 def raise_open_file_limit(target: int = 10240) -> None:
@@ -91,7 +179,16 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--config", help="settings.yaml 路径（默认：.env 的 TICKERSENTINEL_SETTINGS，没写就是 config/settings.yaml）")
     parser.add_argument("-v", "--verbose", action="store_true", help="输出调试日志")
     sub = parser.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("run", help="常驻运行：定时简报 + 全天候异动监控 + 事件日历 + 飞书对话，并启动本机网页和分钟线库采集")
+    p = sub.add_parser("init", help="建好数据目录：config/（从示例拷）、.env（从模板生成，权限 600）、data/、logs/；从不覆盖已有文件")
+    p.add_argument("--home", help="数据目录（等于设环境变量 TICKERSENTINEL_HOME；默认按 TICKERSENTINEL_HOME > 源码检出 > 平台默认目录）")
+    p = sub.add_parser("migrate", help="把旧的源码目录（或别的数据目录）的 .env、config.local/、config/、data/ 搬到数据目录（只读源目录）")
+    p.add_argument("--from", dest="source", required=True, help="旧目录，例如源码检出的根目录")
+    p.add_argument("--home", help="搬到哪个数据目录（默认同 tsen init）")
+    p.add_argument("--force", action="store_true",
+                   help="数据目录里已有、改过的 .env / config/ / config.local/ 改名备份后照样拷（数据库任何时候都不覆盖）")
+    p = sub.add_parser("run", help="常驻运行：定时简报 + 全天候异动监控 + 事件日历 + 飞书对话，并启动本机网页和分钟线库采集")
+    p.add_argument("--log-file", help="另写一份滚动日志（5 MB × 5，UTF-8；也可用环境变量 TICKERSENTINEL_LOG_FILE）；"
+                        "控制台输出照旧（控制台不是终端时，例如 launchd 接住的 stderr，只留 WARNING 以上）")
     p = sub.add_parser("brief", help="立即生成一份简报")
     p.add_argument("kind", choices=["premarket", "close", "weekly"])
     p.add_argument("--send", action="store_true", help="通过配置的推送渠道发送，并记录已读新闻")
@@ -124,12 +221,17 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--backfill", action="store_true", help="补最近 --days 天（默认 bars.backfill_days，29 天）并刷新财政部收益率曲线")
     p.add_argument("--days", type=int, default=None, help="补多少天（Yahoo 的 1 分钟线最多约 30 天）")
     p.add_argument("--symbols", help="只补这些代码，逗号分隔（默认全部：宏观变量 + 持仓、基准、同业、夜间信号）")
-    p.add_argument("--compact", action="store_true", help="把超过 bars.keep_minute_days 天的 1 分钟线压成 5 分钟线")
+    p.add_argument("--compact", action="store_true", help="把超过 bars.keep_minute_days 天的 1 分钟线压成 5 分钟线（没设时不压）")
+    p.add_argument("--repair-volume", action="store_true",
+                   help="用 Alpaca SIP 整天替换美股分钟线（Yahoo 盘前盘后没有成交量、盘中也会缺）；默认修库里全部历史，--days 只修最近几个交易日")
+    p.add_argument("--force", action="store_true", help="--repair-volume：已经修过的交易日也重修")
     p = sub.add_parser("web", help="打开本机网页（总览、异动、简报、日历、宏观）；tsen run 会顺带启动，这里也能单独运行"
                                    "（不检测、不跑定时任务）")
     p.add_argument("--preview", action="store_true", help="用正式库的内存副本：网页里的改动不保存（试用、调试用）")
     p.add_argument("--no-open", action="store_true", help="不自动打开浏览器")
-    p.add_argument("--port", type=int, help="端口（默认 settings.yaml 的 web.port，8765）")
+    p.add_argument("--port", type=int, help="端口（默认 settings.yaml 的 web.port，8765；--setup 时默认随机空闲端口）")
+    p.add_argument("--setup", action="store_true",
+                   help="设置模式：不盯盘，只开放设置 / 持仓 / 首次向导三页；配置读不通也能打开（先到配置修复页改好）")
     p = sub.add_parser("ask", help="在终端里向大模型提问，测试对话效果")
     p.add_argument("question", help="问题（带空格时用引号括起来）")
     p.add_argument("--keep", action="store_true", help="记住这次问答（与终端会话共享记忆，发 /new 清空）")
@@ -138,31 +240,82 @@ def main(argv: list[str] | None = None) -> None:
                    help="setup：建立长连接，打印发给机器人的消息所在会话的 chat_id；test：向 FEISHU_CHAT_ID 发测试消息；"
                         "calendar-setup / bitable-setup：建好飞书日历 / 多维表格并共享给你；sync：立即同步一次")
     p.add_argument("--open-id", help="你的飞书 open_id（ou_ 开头）。一般不用填：会从和机器人的会话里自动找出来")
-    p = sub.add_parser("sandbox", help="开发用：在 git worktree 里拷一份主目录的 .env、config.local/、data/（数据库按快照拷贝），"
-                                       "之后 worktree 里的 tsen 只用这份副本")
-    p.add_argument("--refresh", action="store_true", help="worktree 里已有副本时，用主目录的最新数据重新拷（副本里的改动会丢掉）")
+    p = sub.add_parser("export", help="给外部研究项目导出数据（CSV + manifest；只读）：events / bars / daily / alerts / messages")
+    p.add_argument("kind", choices=["events", "bars", "daily", "alerts", "messages"])
+    p.add_argument("--out", help="输出目录（默认 data/export/）；文件名固定为 <kind>.csv（bars 是 .csv.gz），同名覆盖")
+    p.add_argument("--days", type=int, default=None,
+                   help="events：回放最近几个交易日（默认库里能覆盖的全部）；daily：取多少个交易日（默认 250）")
+    p.add_argument("--since", help="bars / alerts / messages：从这一天起（YYYY-MM-DD，UTC；bars 默认库里最早，alerts / messages 默认全部）")
+    p.add_argument("--symbols", help="events：只回放这些（默认所有盯盘资产，夜间篮子写伪代码）；bars / daily：要哪些代码（必填）")
+    p.add_argument("--no-prices", action="store_true", help="events：不顺带导出 bars 和 daily")
+    p = sub.add_parser("probe", help="开发用：量各路行情的延迟（Yahoo 1 分钟线 / 推流、Alpaca IEX 最新成交 / 推流、Naver 首尔），开盘时跑")
+    p.add_argument("--minutes", type=float, default=30, help="跑多久（分钟，默认 30）")
+    p.add_argument("--every", type=float, default=10, help="轮询类的几路每隔几秒取一次（默认 10；tsen run 自己是 60 秒一次）")
+    p.add_argument("--symbols", help="代码，逗号分隔（默认：持仓 + SPY）；首尔代码（.KS）走 Naver")
+    p.add_argument("--no-ws", action="store_true", help="不连推流（只测轮询的几路）")
+    p.add_argument("--no-naver", action="store_true", help="首尔代码不测 Naver")
+    sandbox_help = ("开发用：在 git worktree 里拷一份正式数据的 .env、配置、data/（数据库按快照拷贝），"
+                    "之后 worktree 里的 tsen 只用这份副本。默认从 app 的数据目录拷（正式运行的那一份），"
+                    "它没有主库时退回项目文件夹")
+    p = sub.add_parser("sandbox", help=sandbox_help, description=sandbox_help)  # description：tsen sandbox --help 也看得到默认来源
+    p.add_argument("--refresh", action="store_true", help="worktree 里已有副本时，用来源的最新数据重新拷（副本里的改动会丢掉）")
+    p.add_argument("--from", dest="source", metavar="DIR", help="从这个目录拷（优先于默认来源）；默认 app 的数据目录"
+                                                 "（正式 LaunchAgent 的 TICKERSENTINEL_HOME，没有时 ~/Library/Application Support/TickerSentinel）")
     args = parser.parse_args(argv)
 
     try:  # 在 git worktree 里运行时的保护（worktree.py）；在主目录运行时什么都不做
         worktree.check_code_location(Path.cwd())
         if args.cmd == "sandbox":
-            print("\n".join(worktree.make_sandbox(refresh=args.refresh)))
+            source = Path(args.source) if args.source else None
+            print("\n".join(worktree.make_sandbox(refresh=args.refresh, source=source)))
+            return
+        if args.cmd in ("init", "migrate"):  # 不读配置：数据目录可能还是空的
+            cmd_home(args)
+            return
+        if args.cmd == "web" and args.setup:  # 设置模式：配置读不通也要能起来，所以在读配置之前分流（保护在 setup_server.guard 里照旧）
+            cmd_web_setup(args)
             return
         try:
             settings = load_settings(args.config)
         except (ValueError, FileNotFoundError) as e:  # 含 pydantic 的 ValidationError：一行说明，不是整段回溯
             print(f"tsen：配置错误：{e}", file=sys.stderr)
             raise SystemExit(EXIT_CONFIG) from None
-        note = worktree.protect(settings, cmd=args.cmd)
+        log_file = run_log_file(settings, args.log_file) if args.cmd == "run" else None
+        # 滚动日志也要查：sandbox 拷来的 .env 里可能写着主目录 / app 数据目录的绝对路径，两个 tsen run 会往同一个文件写、各自滚动
+        note = worktree.protect(settings, cmd=args.cmd, extra_paths=[log_file] if log_file else None)
+        # 项目文件夹里启动 run / web、app 的正式服务又在跑：run 拒绝（会重复推送）、web 提醒（production_guard.py）
+        duplicate = production_guard.check(settings, cmd=args.cmd)
     except worktree.WorktreeGuardError as e:
         raise SystemExit(f"tsen：{e}") from None
-    setup_logging("DEBUG" if args.verbose else settings.log_level)
+    except production_guard.DuplicateRunError as e:
+        raise SystemExit(f"tsen：{e}") from None
+    if duplicate:
+        print(duplicate, file=sys.stderr)
+    setup_logging("DEBUG" if args.verbose else settings.log_level, log_file)
     if note:
         print(note, file=sys.stderr)
     try:
         asyncio.run(dispatch(args, settings))
     except KeyboardInterrupt:
         raise SystemExit(EXIT_INTERRUPTED) from None
+
+
+def cmd_home(args: argparse.Namespace) -> None:
+    """tsen init / tsen migrate：--home 优先，否则用解析出的数据目录（paths.HOME）。worktree 里不许写主目录和 app 的正式数据目录。"""
+    import sqlite3
+
+    from tickersentinel.home import HomeError, init_home, migrate_home
+
+    home = Path(args.home).expanduser().absolute() if args.home else paths.HOME
+    worktree.check_target(home)
+    try:
+        if args.cmd == "init":
+            lines = init_home(home)
+        else:
+            lines = migrate_home(Path(args.source), home, force=args.force)
+    except (HomeError, FileNotFoundError, OSError, sqlite3.Error) as e:
+        raise SystemExit(f"tsen {args.cmd}：{e}") from None
+    print("\n".join(lines))
 
 
 async def dispatch(args: argparse.Namespace, settings: Settings) -> None:
@@ -193,7 +346,8 @@ async def dispatch(args: argparse.Namespace, settings: Settings) -> None:
     elif args.cmd == "macro":
         await cmd_macro(settings)
     elif args.cmd == "bars":
-        await cmd_bars(settings, backfill=args.backfill, days=args.days, symbols=args.symbols, compact=args.compact)
+        await cmd_bars(settings, backfill=args.backfill, days=args.days, symbols=args.symbols, compact=args.compact,
+                       repair_volume=args.repair_volume, force=args.force)
     elif args.cmd == "scope":
         await cmd_scope(settings, args)
     elif args.cmd == "assets":
@@ -204,8 +358,124 @@ async def dispatch(args: argparse.Namespace, settings: Settings) -> None:
         await cmd_feishu(settings, args.action)
     elif args.cmd == "ask":
         await cmd_ask(settings, args.question, keep=args.keep)
+    elif args.cmd == "export":
+        await cmd_export(settings, args)
+    elif args.cmd == "probe":
+        await cmd_probe(settings, args)
     elif args.cmd == "web":
         await cmd_web(settings, preview=args.preview, open_browser=not args.no_open, port=args.port)
+
+
+async def cmd_export(settings: Settings, args) -> None:
+    from datetime import UTC, datetime
+
+    from tickersentinel.barstore import BarStore
+    from tickersentinel.jobs import export as ex
+    from tickersentinel.sources import build_price_source
+    from tickersentinel.sources.base import SourceError
+
+    out = Path(args.out).expanduser() if args.out else settings.resolve_path("data/export")
+    syms = ([s.strip() if is_pseudo(s.strip()) else s.strip().upper() for s in args.symbols.split(",") if s.strip()]
+            if args.symbols else None)
+    try:
+        since = datetime.fromisoformat(args.since).replace(tzinfo=UTC) if args.since else None
+    except ValueError:
+        raise SystemExit(f"tsen export：--since 要写成 YYYY-MM-DD，现在是 {args.since!r}") from None
+    if args.days is not None and args.days <= 0:
+        raise SystemExit("tsen export：--days 要大于 0")
+    params = {k: v for k, v in {"days": args.days, "since": args.since, "symbols": syms}.items() if v is not None}
+
+    if args.kind in ("alerts", "messages"):
+        df = ex.main_table(settings.resolve_path(settings.storage.sqlite_path), args.kind, since)
+        path = ex.write_table(df, out / f"{args.kind}.csv", args.kind, settings, params)
+        print(f"{args.kind}：{len(df)} 行 → {path}")
+        return
+    if args.kind in ("bars", "daily") and not syms:
+        raise SystemExit(f"tsen export {args.kind}：要用 --symbols 指定代码（events 会自动带上它用到的）")
+
+    store = BarStore.open_readonly(settings.resolve_path(settings.storage.bars_path))
+    prices = build_price_source(settings)
+    try:
+        written: list[str] = []
+        if args.kind == "events":
+            shown = {"pct": -1}
+
+            def progress(done: int, total: int) -> None:
+                pct = done * 100 // max(total, 1)
+                if pct // 10 != shown["pct"] // 10:
+                    shown["pct"] = pct
+                    print(f"  回放 {done}/{total} 段（{pct}%）", file=sys.stderr, flush=True)
+
+            _, events, days = await ex.replay_events(settings, store, prices, days=args.days, symbols=syms, progress=progress)
+            if days == 0:
+                raise SystemExit("tsen export：分钟线库是空的（tsen run 会每 2 分钟采集；也可以先 tsen bars --backfill）")
+            params["days"] = days
+            ex.write_table(events, out / "events.csv", "events", settings, params)
+            written.append(f"events：{len(events)} 次异动（{days} 个交易日）")
+            if not events.empty and not args.no_prices:
+                need = ex.event_symbols(events)
+                start = ex.bars_start(events)
+                bars = await asyncio.to_thread(ex.bars_frame, store, need, start)
+                ex.write_table(bars, out / "bars.csv.gz", "bars", settings, {"symbols": need, "since": start.isoformat()})
+                daily = await ex.daily_frame(prices, need, days + 40)
+                ex.write_table(daily, out / "daily.csv", "daily", settings, {"symbols": need, "days": days + 40})
+                written += [f"bars：{len(bars)} 根 K 线（{len(need)} 个代码）", f"daily：{len(daily)} 个日收盘"]
+        elif args.kind == "bars":
+            first = store.first_ts()
+            start = since or first or datetime.now(UTC)
+            bars = await asyncio.to_thread(ex.bars_frame, store, syms, start)
+            ex.write_table(bars, out / "bars.csv.gz", "bars", settings, params)
+            written.append(f"bars：{len(bars)} 根 K 线")
+        else:
+            daily = await ex.daily_frame(prices, syms, args.days or 250)
+            ex.write_table(daily, out / "daily.csv", "daily", settings, params)
+            written.append(f"daily：{len(daily)} 个日收盘")
+    except SourceError as exc:
+        raise SystemExit(f"tsen export：取不到日线（β、参照价、日收盘要用）：{exc}") from None
+    finally:
+        await prices.aclose()
+        store.close()
+    print("\n".join(written) + f"\n→ {out}（每个文件旁边有 .manifest.json；格式见 docs/data-interface.md）")
+
+
+async def cmd_probe(settings: Settings, args) -> None:
+    from tickersentinel.latency_probe import LatencyProbe
+
+    if args.minutes <= 0 or args.every <= 0:
+        raise SystemExit("tsen probe：--minutes 和 --every 要大于 0")
+    if args.symbols:
+        symbols = [s.strip().upper() for s in args.symbols.split(",") if s.strip()]
+    else:
+        symbols = list(dict.fromkeys([*(s for s in settings.universe.symbols if not is_pseudo(s)), "SPY"]))
+    sec = settings.secrets
+    alpaca = None
+    if sec.alpaca_api_key_id and sec.alpaca_api_secret_key:
+        alpaca = (sec.alpaca_api_key_id.get_secret_value(), sec.alpaca_api_secret_key.get_secret_value())
+    probe = LatencyProbe(symbols, every=args.every, out_dir=settings.resolve_path("data/latency_probe"), alpaca=alpaca,
+                         ws=not args.no_ws, naver=not args.no_naver)
+    print(f"延迟探针：{', '.join(symbols)}，跑 {args.minutes:g} 分钟，轮询每 {args.every:g} 秒"
+          f"{'' if alpaca else '（没有 Alpaca key：跳过 Alpaca 两路）'}；样本写到 {probe.csv_path}")
+    print(await probe.run(args.minutes))
+    print(f"\n明细：{probe.csv_path}\n汇总：{probe.csv_path.with_suffix('.txt')}")
+
+
+def cmd_web_setup(args: argparse.Namespace) -> None:
+    """tsen web --setup（setup_server.py）：worktree 里只许用副本、app 的正式数据目录照样拒绝；项目文件夹里正式服务在跑时提醒。"""
+    from tickersentinel import setup_server
+    from tickersentinel.web import available, missing_deps
+
+    if args.preview:
+        raise SystemExit("tsen web：--setup 和 --preview 不能一起用")
+    if not available():
+        raise SystemExit(f"网页需要额外的依赖（缺 {'、'.join(missing_deps())}）：pip install -e \".[web]\"")
+    setup_logging("DEBUG" if args.verbose else "WARNING")
+    try:
+        setup_server.run(paths.HOME, port=args.port or 0, config=args.config, ready_json=False,
+                         open_browser=not args.no_open)
+    except setup_server.SetupServerError as e:
+        raise SystemExit(f"tsen web --setup：{e}") from None
+    except KeyboardInterrupt:
+        raise SystemExit(EXIT_INTERRUPTED) from None
 
 
 async def cmd_web(settings: Settings, *, preview: bool, open_browser: bool, port: int | None) -> None:
@@ -452,9 +722,11 @@ async def cmd_macro(settings: Settings) -> None:
             bars.close()
 
 
-async def cmd_bars(settings: Settings, *, backfill: bool, days: int | None, symbols: str | None, compact: bool) -> None:
+async def cmd_bars(settings: Settings, *, backfill: bool, days: int | None, symbols: str | None, compact: bool,
+                   repair_volume: bool = False, force: bool = False) -> None:
     from tickersentinel.barstore import BarStore
     from tickersentinel.jobs.collect import BarCollector
+    from tickersentinel.jobs.sip_repair import due_days, sip_source
     from tickersentinel.market_calendar import MarketCalendar
     from tickersentinel.sources import build_price_source, korea_source
     from tickersentinel.sources.macro import MacroSource
@@ -465,7 +737,13 @@ async def cmd_bars(settings: Settings, *, backfill: bool, days: int | None, symb
     store = BarStore(path)
     prices = build_price_source(settings)
     macro = MacroSource(settings, calendar) if settings.macro.enabled else None
-    collector = BarCollector(settings, calendar, store, night=prices, macro=macro, korea=korea_source(prices))
+    sip = sip_source(settings) if repair_volume else None
+    if repair_volume and sip is None:
+        store.close()
+        await prices.aclose()
+        raise SystemExit("tsen bars --repair-volume：要 Alpaca key（.env 的 ALPACA_API_KEY_ID / ALPACA_API_SECRET_KEY），"
+                         "并且 settings.yaml 的 bars.sip_repair 没关")
+    collector = BarCollector(settings, calendar, store, night=prices, macro=macro, korea=korea_source(prices), sip=sip)
     try:
         targets = collector.targets()
         if backfill:
@@ -480,9 +758,24 @@ async def cmd_bars(settings: Settings, *, backfill: bool, days: int | None, symb
                     print(f"财政部收益率曲线：{await collector.collect_curve()} 个数")
                 except Exception as exc:
                     print(f"财政部收益率曲线没取到：{exc}")
+        if repair_volume:
+            now = utcnow()
+            first = store.first_ts()
+            n_days = days if days is not None else (
+                len(calendar.sessions_between(first.astimezone(calendar.tz).date(), now.astimezone(calendar.tz).date())) if first else 0)
+            want_days = due_days(calendar, now, n_days) if n_days else []
+            wanted = [s.strip().upper() for s in symbols.split(",") if s.strip()] if symbols else None
+            print(f"用 Alpaca SIP 修补美股分钟线：最近 {len(want_days)} 个交易日" + ("（已经修过的也重修）" if force else "（已经修过的跳过）") + "……")
+            res = await collector.repair_volume(now, days=want_days, symbols=wanted, force=force)
+            print(f"修了 {res.pairs} 个（代码 × 交易日），写入 {res.rows} 行"
+                  + (f"；SIP 没有数据的 {len(res.missing)} 个（{'、'.join(sorted({s for s, _ in res.missing}))}）" if res.missing else "")
+                  + (f"；取数失败 {len(res.errors)} 处（再运行一次会补）：{res.errors[0]}" if res.errors else ""))
         if compact:
-            moved = store.compact(utcnow() - timedelta(days=settings.bars.keep_minute_days))
-            print(f"压缩：{moved} 行超过 {settings.bars.keep_minute_days} 天的 1 分钟线压成了 5 分钟线")
+            if (keep := settings.bars.keep_minute_days) is None:
+                print("压缩：bars.keep_minute_days 没设（默认不压缩），什么都不做")
+            else:
+                moved = store.compact(utcnow() - timedelta(days=keep))
+                print(f"压缩：{moved} 行超过 {keep} 天的 1 分钟线压成了 5 分钟线")
         tz = settings.tz
         print(f"分钟线库：{path}")
         listed = list(dict.fromkeys([*targets, *store.symbols()]))
@@ -500,6 +793,8 @@ async def cmd_bars(settings: Settings, *, backfill: bool, days: int | None, symb
         await prices.aclose()
         if macro is not None:
             await macro.aclose()
+        if sip is not None:
+            await sip.aclose()
         store.close()
 
 
@@ -585,228 +880,95 @@ async def cmd_check(settings: Settings) -> None:
 
 
 async def _check(settings: Settings) -> None:
+    """跑结构化体检（checks.run_checks），按原来的样式随出随打（每跑完一组打一组：大模型、事件刷新可能要几分钟，
+    中途 Ctrl-C 时已经出来的结果还在屏幕上）；退出码由 cmd_check 数 ❌ 决定。"""
+    from tickersentinel import checks as checks_mod
     from tickersentinel.app import App
-    from tickersentinel.timeutil import fmt_local, utcnow
 
-    ok, bad, warn = "✅", "❌", "⚠️"
-    u = settings.universe
-    print(f"项目目录：{PROJECT_ROOT}")
-    # 主题自己的基准（basket → 整个主题的篮子）；不取第一只持仓的 benchmark_for：它可能是不含它自己的留一法篮子
-    themes = "；".join(f"{th.name}（基准 {u.label((th.basket_code if th.basket else th.benchmark.strip()) or '—')}"
-                      + (f"，同业 {', '.join(th.peers)}" if th.peers else "") + "）" for th in u.active_themes)
-    print(f"时区：{settings.timezone}｜标的：{', '.join(u.symbols)}｜主题：{themes}（tsen scope 看完整范围）")
-    pc = settings.sources.prices
-    has_alpaca = bool(settings.secrets.get("alpaca_api_key_id") and settings.secrets.get("alpaca_api_secret_key"))
-    extras = []
-    if pc.fallback != "none" and pc.fallback != pc.provider:
-        extras.append(f"兜底 {pc.fallback}" + ("" if pc.fallback != "alpaca" or has_alpaca else "（缺 key，未启用）"))
-    if pc.official_closes:
-        extras.append("日线收盘价用 Alpaca SIP" + ("" if has_alpaca else "（缺 key，未启用）"))
-    if pc.korea == "naver":
-        extras.append("首尔股票分钟线 Naver（兜底 yfinance）")
-    print(f"行情源：{pc.provider}" + (f"（{'，'.join(extras)}）" if extras else "") + f"｜推送渠道：{settings.notify.provider}")
-    print("密钥：" + "  ".join(f"{k.upper()}{ok if v else '—'}" for k, v in settings.secrets.present().items()))
-    print()
+    basics: list = []
+    head_done = False
+    streamed = False
+
+    def emit(lines: list[str]) -> None:
+        for line in lines:
+            print(line, flush=True)
+
+    def on_group(group: str, rows: list) -> None:
+        nonlocal head_done, streamed
+        streamed = True
+        if group == "basics":  # 开头几行要和密钥那一行排在一起：等 secrets 那一组（不联网，紧跟着）
+            basics[:] = rows
+            return
+        if not head_done:
+            head_done = True
+            emit(_render_head(basics, rows if group == "secrets" else []))
+        if group != "secrets":
+            emit(_render_body(rows))
 
     async with App(settings, dry_run=True) as app:
-        now = utcnow()
-        cal_warn = app.monitor.calendar_warnings(app.calendar.exchange_date(now))
-        for w in cal_warn:
-            print(f"{warn} {w}")
-        if cal_warn:
-            print()
-        # 所有会用到的代码都查一遍：监控标的、基准、同业、海外参照（主上市、汇率）
-        benches = [m for b in u.benchmarks for m in (u.basket_members(b) or [b])]
-        probe = list(dict.fromkeys([*u.symbols, *benches, *u.peers, *u.foreign_refs]))
-        try:
-            daily = await app.prices.daily_bars(probe, lookback_days=5)
-            dfail = getattr(daily, "failed", None) or {}  # 组合行情源一路出错时，另一路照样返回（审查 prices-4）
-            for sym in probe:
-                df = daily.get(sym)
-                if df is None or df.empty:
-                    print(f"{bad} 日线 {sym}：" + (f"取数失败（{dfail[sym][:150]}）" if sym in dfail else "无数据"))
-                else:
-                    print(f"{ok} 日线 {sym}：最新收盘 {df['close'].iloc[-1]:,.2f}（{df.index[-1]:%Y-%m-%d}）")
-        except Exception as exc:
-            print(f"{bad} 日线：{type(exc).__name__}: {exc}")
-        try:
-            bars = await app.prices.intraday_bars(u.intraday_symbols, start=now - timedelta(days=4))
-            ifail = getattr(bars, "failed", None) or {}
-            for sym in u.intraday_symbols:
-                n = len(bars.get(sym, []))
-                print(f"{ok if n else bad} 分钟线 {sym}：最近 4 天 {n} 根"
-                      + (f"（取数失败：{ifail[sym][:150]}）" if not n and sym in ifail else ""))
-        except Exception as exc:
-            print(f"{bad} 分钟线：{type(exc).__name__}: {exc}")
-        if has_alpaca and pc.provider != "alpaca" and (pc.fallback == "alpaca" or pc.official_closes):
-            # 平时走主源，兜底坏了不会被发现：单独探测一次
-            from tickersentinel.sources.prices_alpaca import AlpacaPriceSource
+        result = await checks_mod.run_checks(app, on_group=on_group)
+    if not head_done:  # 没有回调（只跑了 basics，或替身）：一次打出来
+        emit(_render_head(basics, []) if streamed else _render_checks(result))
 
-            syms = u.intraday_symbols
-            for feed, what in (("iex", "实时兜底"), ("sip", "历史兜底 / 官方收盘")):
-                src = AlpacaPriceSource(settings.secrets.get("alpaca_api_key_id"), settings.secrets.get("alpaca_api_secret_key"),
-                                        feed=feed, timeout=settings.sources.http_timeout_seconds)
-                try:
-                    got = await src.intraday_bars(syms, start=now - timedelta(days=4))
-                    print(f"{ok if got else warn} Alpaca {feed.upper()}（{what}）：最近 4 天 "
-                          + "、".join(f"{s} {len(got.get(s, []))} 根" for s in syms))
-                except Exception as exc:
-                    print(f"{bad} Alpaca {feed.upper()}（{what}）：{type(exc).__name__}: {exc}")
-                finally:
-                    await src.aclose()
 
-        night_syms = [s for s in u.symbols if settings.hours_for(s) == "24x5"]
-        if night_syms:  # 夜盘（hours: 24x5）：Hyperliquid 的股票合约，最近 4 天的夜盘 K 线
-            if settings.sources.night.provider == "none":
-                print(f"{warn} 夜盘行情：sources.night.provider 是 none，24x5 的资产只盯到美东 20:00")
+CHECK_MARKS = {"ok": "✅", "warn": "⚠️", "bad": "❌", "skip": "—"}
+# 说明性的几行：不带状态标记，按“标题：内容”打印（数据目录、范围、行情源、大模型路由）；未来 14 天、议息那一行缩进
+_PLAIN_CHECKS = {"basics.home", "basics.scope", "basics.sources", "llm.routes"}
+_INDENTED_CHECKS = {"events.upcoming", "fed.line"}
+
+
+def _check_line(c) -> str:
+    text = c.title + (f"：{c.detail}" if c.detail else "") + (f"（{c.hint}）" if c.hint else "")
+    return f"{CHECK_MARKS.get(c.status, '?')} {text}"
+
+
+def _render_checks(checks) -> list[str]:
+    """把 run_checks 的结果排成 tsen check 的输出：开头几行说明 + 一行密钥，空行，日历提醒（有的话再空一行），其余逐项。"""
+    return (_render_head([c for c in checks if c.group == "basics"], [c for c in checks if c.group == "secrets"])
+            + _render_body(checks))
+
+
+def _render_head(basics, secrets) -> list[str]:
+    """开头：数据目录、范围这几行说明 + 一行密钥，空行；日历快到期的提醒（有的话再空一行）。"""
+    lines: list[str] = []
+    head = [c for c in basics if c.id in _PLAIN_CHECKS]
+    for c in head:
+        lines.append(f"{c.title}：{c.detail}")
+    if secrets:
+        lines.append("密钥：" + "  ".join(f"{c.title}{'✅' if c.status == 'ok' else CHECK_MARKS.get(c.status, '?')}"
+                                          for c in secrets))
+    if head or secrets:
+        lines.append("")
+    cal = [c for c in basics if c.id not in _PLAIN_CHECKS]
+    lines += [_check_line(c) for c in cal]
+    if cal:
+        lines.append("")
+    return lines
+
+
+def _render_body(checks) -> list[str]:
+    """basics、secrets 以外的各项（逐项一行；说明性的不带标记；未来 14 天、议息缩进）。"""
+    lines: list[str] = []
+    for c in checks:
+        if c.group in ("basics", "secrets"):
+            continue
+        if c.id in _PLAIN_CHECKS:
+            lines.append(f"{c.title}：{c.detail}")
+        elif c.id in _INDENTED_CHECKS:
+            body = c.detail.split("\n")
+            if c.id == "events.upcoming":  # 原样式：“  未来 14 天：”一行，下面每条缩进两格
+                lines.append(f"  {c.title}：\n" + "\n".join(f"  {x}" for x in body))
             else:
-                try:
-                    got = await app.prices.overnight_bars(night_syms, start=now - timedelta(days=4))
-                    for sym in night_syms:
-                        df = got.get(sym)
-                        n = 0 if df is None else len(df)
-                        last = f"，最新 {df['close'].iloc[-1]:,.2f}（{fmt_local(df.index[-1], settings.tz, '%m-%d %H:%M')}）" if n else ""
-                        print(f"{ok if n else bad} 夜盘 {sym}：最近 4 天 {n} 根{last}"
-                              + ("" if n else "（Hyperliquid 上可能没有这只的合约：sources.night.aliases 可以指定合约名）"))
-                except Exception as exc:
-                    print(f"{bad} 夜盘行情（Hyperliquid）：{type(exc).__name__}: {exc}")
-
-        from tickersentinel.sources import korea_source
-        from tickersentinel.sources.prices_naver_kr import is_korean
-
-        kr_syms = [i.symbol for i in u.monitored if is_korean(i.symbol)]
-        naver = korea_source(app.prices)
-        if kr_syms and naver is not None:  # 首尔股票走 Naver（sources.prices.korea: naver）：直接探测，最近 4 天的 KRX + NXT
-            try:
-                got = await naver.intraday_bars(kr_syms, start=now - timedelta(days=4), prepost=True)
-                for sym in kr_syms:
-                    df = got.get(sym)
-                    n = 0 if df is None else len(df)
-                    venues = "、".join(f"{v} {c}" for v, c in df["venue"].value_counts().items()) if n else ""
-                    last = f"，最新 {df['close'].iloc[-1]:,.0f}（{fmt_local(df.index[-1], settings.tz, '%m-%d %H:%M')}）" if n else ""
-                    print(f"{ok if n else bad} 首尔分钟线（Naver）{sym}：最近 4 天 {n} 根（{venues}）{last}")
-            except Exception as exc:
-                print(f"{bad} 首尔分钟线（Naver）：{type(exc).__name__}: {exc}（取不到时整段退回 yfinance）")
-        elif kr_syms and any(settings.hours_for(s) == "extended" for s in kr_syms):
-            print(f"{warn} 首尔盘前盘后：hours: extended 的资产要 sources.prices.korea: naver 才有数据（yfinance 没有 NXT）")
-
-        q = app.news.build_query(u.symbols, now - timedelta(hours=48), now)
-        for src in app.news.sources:
-            try:
-                items = app.news.relabel(await src.fetch(q), u.symbols)  # 代查的 ADR（SKHY）归回持仓（000660.KS），和实盘一样
-                latest = max(items, key=lambda x: x.published_at).title[:50] if items else "—"
-                by_sym = "、".join(f"{sym} {sum(sym in i.symbols for i in items)}" for sym in u.symbols)
-                print(f"{ok if items else warn} 新闻源 {src.name}：48 小时内 {len(items)} 条（{by_sym}）｜最新：{latest}")
-            except Exception as exc:
-                print(f"{bad} 新闻源 {src.name}：{type(exc).__name__}: {exc}")
-        if not app.news.sources:
-            print(f"{warn} 没有启用任何新闻源")
-        from tickersentinel.sources import DART_DISABLED_HINT, dart_symbols
-
-        kr = dart_symbols(settings)
-        if not settings.sources.filings.dart.enabled:  # 填了 key 却关着（旧版示例的占位）：提示
-            if kr and settings.secrets.get("opendart_api_key"):
-                print(f"{warn} DART：{DART_DISABLED_HINT}")
-        else:  # 韩国 DART：代码表缓存的状态；开着却没 key 时提示（仿 BLS）
-            if app.dart is not None:
-                print(f"{ok if app.dart.codes.count and app.dart.available else warn} DART：{app.dart.status(settings.tz)}"
-                      f"｜首尔代码：{', '.join(kr) or '无'}")
-            elif kr:
-                print(f"{warn} DART：未配置 OPENDART_API_KEY，{', '.join(kr)} 的公告、业绩说明会、内部人交易计划没有收集"
-                      "（opendart.fss.or.kr 免费申请，见 README）")
-
-        if app.events.sources:
-            try:
-                res = await app.events.refresh()
-                for name in [s.name for s in app.events.sources]:
-                    if name in res.errors:
-                        print(f"{bad} 事件来源 {name}：{res.errors[name]}")
-                    else:
-                        print(f"{ok if res.per_source.get(name) else warn} 事件来源 {name}：{res.per_source.get(name, 0)} 条")
-                mcfg = settings.events.macro
-                if (mcfg.enabled and set(mcfg.us_data) & {"cpi", "ppi", "jobs", "jolts", "eci"}
-                        and not settings.secrets.get("bls_user_agent")):
-                    print(f"{warn} 事件来源 bls：未配置 BLS_USER_AGENT，CPI / PPI / 非农 / JOLTS 的发布日程没有收集"
-                          "（BLS 要求请求头带联系邮箱，见 README）")
-                today = now.astimezone(settings.tz).date()
-                nxt = app.digest.window(today, 14)
-                if nxt:
-                    from tickersentinel.events.digest import event_line
-
-                    print("  未来 14 天：\n" + "\n".join("  " + event_line(e, settings.tz) for e in nxt[:8]))
-            except Exception as exc:
-                print(f"{bad} 事件日历：{type(exc).__name__}: {exc}")
+                lines += [f"  {x}" for x in body]
         else:
-            print(f"{warn} 事件日历：没有启用任何来源")
-
-        if app.fed is not None:  # 议息概率：纽约联储、ZQ 期货、Kalshi 各自是否取得到
-            try:
-                fsnap = await app.fed.snapshot(use_cache=False)
-                parts = [f"目标区间 {fsnap.range_label() or '—'}",
-                         f"期货 {len(fsnap.meetings)} 次会议（{fsnap.source or '—'}）",
-                         f"Kalshi {len(fsnap.kalshi)} 次" if settings.macro.fed_odds.kalshi else "Kalshi 关闭"]
-                print(f"{warn if fsnap.errors else ok} 议息概率：" + "｜".join(parts)
-                      + (f"；取不到：{'；'.join(f'{k} {v}' for k, v in fsnap.errors.items())}" if fsnap.errors else ""))
-                if (line := fsnap.compact_line()) is not None:
-                    print(f"  {line}")
-            except Exception as exc:
-                print(f"{bad} 议息概率：{type(exc).__name__}: {exc}")
-
-        tasks = settings.llm.tasks.model_dump()
-        print("大模型路由：" + "｜".join(f"{t} {app.llm.describe(t)}" for t in tasks))
-        used = list(dict.fromkeys(n for names in tasks.values() for n in names))
-        for name in used:
-            provider = app.llm.providers.get(name)
-            if provider is None:
-                continue
-            if not provider.configured:
-                print(f"{warn} 大模型 {name}：缺少密钥 {settings.llm.providers[name].api_key_env}，用到它的任务会跳过")
-                continue
-            try:
-                print(f"{ok} 大模型 {name}（{provider.kind}）{await provider.health()}")
-            except Exception as exc:
-                print(f"{bad} 大模型 {name}：{type(exc).__name__}: {exc}（用到它的任务会换下一个供应商或降级）")
-
-    if settings.notify.provider == "feishu":
-        try:
-            from tickersentinel.notify import _build_remote
-
-            notifier = _build_remote(settings, "feishu")  # 不走退回终端的逻辑：缺密钥要在这里报出来
-            name = await notifier.bot_name()  # type: ignore[attr-defined]
-            if name is None:
-                print(f"{bad} 推送 feishu：拿不到机器人信息（检查 App ID / Secret，以及是否开通了机器人能力并发布版本）")
-            else:
-                print(f"{ok} 推送 feishu：机器人「{name or '（未返回名称）'}」，发往 {notifier.chat_id}"  # type: ignore[attr-defined]
-                      "（用 tsen feishu test 发一条测试消息）")
-        except Exception as exc:
-            print(f"{bad} 推送 feishu：{exc}")
-    elif settings.notify.provider != "console":
-        try:
-            from tickersentinel.notify import _build_remote
-
-            _build_remote(settings, settings.notify.provider)
-            print(f"{warn} 推送 {settings.notify.provider}：密钥已配置，但该渠道尚未实现（推送会失败，请改用 feishu 或 console）")
-        except Exception as exc:
-            print(f"{bad} 推送 {settings.notify.provider}：{exc}")
-    else:
-        print(f"{ok} 推送：console（打印到终端，并写入 {settings.notify.console_log_path}）")
-    fs = settings.notify.feishu_sync
-    if fs.calendar or fs.bitable:
-        on = "、".join(n for n, flag in (("日历", fs.calendar), ("多维表格", fs.bitable)) if flag)
-        if settings.secrets.get("feishu_app_id") and settings.secrets.get("feishu_app_secret"):
-            print(f"{ok} 飞书同步：已打开（{on}）；权限与资源用 tsen feishu sync 检查")
-        else:
-            print(f"{bad} 飞书同步：打开了（{on}），但 .env 缺 FEISHU_APP_ID / FEISHU_APP_SECRET，运行时不会同步")
-    else:
-        print(f"{ok} 飞书同步：关闭（notify.feishu_sync）")
+            lines.append(_check_line(c))
+    return lines
 
 
 async def cmd_feishu(settings: Settings, action: str) -> None:
-    from tickersentinel.models import Message
     from tickersentinel.notify.feishu import (
-        FeishuNotifier, make_channel, post, start_long_connection, stop_long_connection,
+        FeishuNotifier, make_channel, post, send_test_messages, start_long_connection, stop_long_connection,
     )
-    from tickersentinel.timeutil import fmt_local, utcnow
 
     sec = settings.secrets
     app_id, app_secret = sec.get("feishu_app_id"), sec.get("feishu_app_secret")
@@ -817,10 +979,7 @@ async def cmd_feishu(settings: Settings, action: str) -> None:
             notifier = FeishuNotifier(app_id, app_secret, sec.get("feishu_chat_id"), domain=settings.notify.feishu_domain)
         except ValueError as exc:
             raise SystemExit(str(exc)) from None
-        now = fmt_local(utcnow(), settings.tz, "%m-%d %H:%M")
-        mid = await notifier.send(Message(title="🧪 tickersentinel 测试消息", kind="info",
-                                          body=f"**连接成功**（{now}）\n- 这是一条列表\n- 链接：[SEC EDGAR](https://www.sec.gov)"))
-        await notifier.send(Message(title="", body="↳ 这是挂在上一条下面的回复（异动归因会这样显示）", reply_to=mid))
+        mid = await send_test_messages(notifier, settings.tz)
         print(f"已发送测试消息（message_id={mid}），请在飞书里查看。")
         return
 

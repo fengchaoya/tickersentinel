@@ -17,6 +17,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from tickersentinel.storage import Storage
+from tickersentinel.web import i18n
 from tickersentinel.web.common import to_dt
 
 log = logging.getLogger(__name__)
@@ -76,7 +77,7 @@ class FeedItem:
         for mark in ("🔺", "🔻", "🧭"):
             if t.startswith(mark):
                 t = t[len(mark):].strip()
-        return t or KIND_NAMES.get(self.kind, "消息")
+        return i18n.brief_title(t) if t else i18n.t(KIND_NAMES.get(self.kind, "消息"))
 
     @property
     def parts(self) -> tuple[str, str]:

@@ -1,0 +1,3 @@
+# sdist 里带上打 wheel 时要拷进包的示例配置（setup.py 的 build_py）
+include .env.example
+recursive-include config *.yaml

@@ -178,17 +178,30 @@ class BriefBuilder:
         return start
 
     def _select(self, items: list[NewsItem]) -> list[NewsItem]:
-        """每个标的（及行业）最多保留 max_news_per_symbol 条，公告全部保留；按时间倒序。"""
-        cap = self.settings.briefs.max_news_per_symbol
-        counts: dict[str, int] = {}
-        out = []
-        for it in sorted(items, key=lambda x: x.published_at, reverse=True):
-            key = primary_symbol(it) or SECTOR
-            if it.kind == "filing" or counts.get(key, 0) < cap:
-                out.append(it)
-                if it.kind != "filing":
-                    counts[key] = counts.get(key, 0) + 1
-        return out[: self.settings.llm.brief_max_items]
+        """交给模型的条目，按时间倒序。公告单独算名额（最多 llm.brief_max_items 条，平时远远不到）；新闻每个标的（及行业）
+        最多 max_news_per_symbol 条、合计不超过 llm.brief_max_items，按标的轮流取各自最新的一条（持仓先，其余按各自最新那条的时间）。
+        原来先挑好再整体按时间截断：新闻多的几个小时占满名额，更早的新闻和公告全被截掉——2026-12 实盘核查里每份盘前简报
+        只覆盖最近约 3 小时，首尔交易时段的新闻、交易所问询和公司答复一条都没进。"""
+        s = self.settings
+        cap, limit = s.briefs.max_news_per_symbol, s.llm.brief_max_items
+        newest = sorted(items, key=lambda x: x.published_at, reverse=True)
+        filings = [it for it in newest if it.kind == "filing"][:limit]
+        queues: dict[str, list[NewsItem]] = {}
+        for it in newest:
+            if it.kind != "filing":
+                q = queues.setdefault(primary_symbol(it) or SECTOR, [])
+                if len(q) < cap:
+                    q.append(it)
+        held = set(s.universe.symbols)
+        order = sorted(queues, key=lambda k: (k not in held, -queues[k][0].published_at.timestamp()))
+        news: list[NewsItem] = []
+        for rank in range(cap):
+            for k in order:
+                if len(news) >= limit:
+                    break
+                if rank < len(queues[k]):
+                    news.append(queues[k][rank])
+        return sorted([*filings, *news], key=lambda x: x.published_at, reverse=True)
 
     def _sector_name(self, tag: str) -> str:
         """SECTOR:memory → “行业·存储芯片”（只有一个主题时就写“行业”）。"""

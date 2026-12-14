@@ -150,3 +150,88 @@ def test_cooldown_does_not_carry_over_into_the_post_market():
     assert pass_through(gate, alert(rapid_at(-3.2, T0)), day="2026-10-09") is not None
     assert pass_through(gate, alert(rapid_at(-3.5, T0), ts=T0 + timedelta(minutes=5)), day="2026-10-09") is None
     assert pass_through(gate, alert(rapid_at(-4.5, T0), ts=T0 + timedelta(minutes=11)), day="2026-10-09:post") is not None
+
+
+# ───────── 正在形成的那根 K 线（2026-12-05，jobs/monitor._evaluate 先评估收完的、再带上正在形成的） ─────────
+
+
+def test_settle_replaces_a_forming_push_with_the_closed_values():
+    """实盘按正在形成的那根推了 -2.0%（ts = 那一分钟），收完是 -3.5%：同一时刻的冷却记录换成 -3.5%，不推第二次；
+    之后的“扩大”按 -3.5% 算（回放记的就是收完的值）。不同时刻的、没推过的规则不动。"""
+    gate = AlertGate(PriceRules(cooldown_minutes=15, escalation_factor=2.0))
+    assert pass_through(gate, alert(rapid(-2.0))) is not None
+    closed = alert(rapid(-3.5))
+    gate.settle(closed, DAY)
+    assert pass_through(gate, closed) is None  # 同一根 K 线：冷却里，-3.5 也不到 -3.5 的 2 倍
+    assert pass_through(gate, alert(rapid(-5.0, w=15), ts=T0 + timedelta(minutes=3))) is None  # 原来按 -2.0 算会是“扩大”
+    assert pass_through(gate, alert(rapid(-7.1, w=15), ts=T0 + timedelta(minutes=4))).is_escalation
+    later = AlertGate(PriceRules(escalation_factor=2.0))
+    pass_through(later, alert(rapid(-2.0)))
+    later.settle(alert(rapid(-3.5), ts=T0 + timedelta(minutes=1)), DAY)  # 另一根 K 线：不是同一条记录
+    assert later.filter(alert(rapid(-4.1, w=15), ts=T0 + timedelta(minutes=2)), DAY).is_escalation
+
+
+def test_rapid_on_the_same_bar_does_not_absorb_the_day_step():
+    """实盘先按正在形成的那根推了急跌，收完时同一根 K 线才越过全天 5%：回放里两者在同一次检测里一起推，这一档照样单推；
+    下一分钟及以后才越过的，照旧被这条急跌吸收。"""
+    h = T0 - timedelta(minutes=30)
+    gate = AlertGate(PriceRules())
+    assert pass_through(gate, alert(rapid_at(-4.4, h))) is not None
+    out = pass_through(gate, alert(rapid_at(-4.6, h), day(-5.1, 5, h, 1.0)))
+    assert out is not None and [t.rule for t in out.triggers] == ["day"]
+    gate = AlertGate(PriceRules())
+    pass_through(gate, alert(rapid_at(-4.4, h)))
+    assert pass_through(gate, alert(day(-5.1, 5, h, 1.0), ts=T0 + timedelta(minutes=1))) is None
+
+
+def test_settle_leaves_an_escalation_to_filter():
+    """形成时推了 -2.0%，收完是 -4.5%（≥ 2 倍）：不换记录，按“扩大”推出去（读者只见过 -2.0）；之后的记录是 -4.5（和回放一样）。"""
+    gate = AlertGate(PriceRules(cooldown_minutes=15, escalation_factor=2.0))
+    assert pass_through(gate, alert(rapid(-2.0))) is not None
+    closed = alert(rapid(-4.5))
+    assert gate.settle(closed, DAY) == []
+    out = pass_through(gate, closed)
+    assert out is not None and out.is_escalation
+    assert pass_through(gate, alert(rapid(-8.9, w=15), ts=T0 + timedelta(minutes=3))) is None  # 下一次扩大按 -4.5 算
+
+
+def test_settled_values_survive_a_restart(tmp_path):
+    """settle 换过的值存进库（Storage.settle_alert）：重启后 restore 用 alerts_for_gate 恢复成同样的值，冷却判断和不重启时一样；
+    推送时的值（alerts_for_day，数据集）不变。"""
+    st = Storage(tmp_path / "db.sqlite3")
+    gate = AlertGate(PriceRules(cooldown_minutes=15, escalation_factor=2.0))
+    pushed = pass_through(gate, alert(rapid(-2.0)), day="k")
+    st.record_alert(pushed, "k")
+    closed = alert(rapid(-3.5))
+    changed = gate.settle(closed, "k")
+    assert [t.move_pct for t in changed] == [-3.5]
+    st.settle_alert("k", closed.symbol, closed.ts, closed.price, changed)
+    nxt = alert(rapid(-4.1, w=15), ts=T0 + timedelta(minutes=3))
+    assert gate.filter(nxt, "k") is None  # 不重启：按 -3.5 算，-4.1 不是扩大
+    restarted = AlertGate(PriceRules(cooldown_minutes=15, escalation_factor=2.0))
+    restarted.restore(st.alerts_for_gate("k"), "k")
+    assert restarted.filter(nxt, "k") is None  # 原来恢复成 -2.0，-4.1 被当成“扩大”推出去
+    assert st.alerts_for_day("k")[0].triggers[0].move_pct == -2.0
+
+
+def test_old_database_gets_settled_column(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "old.sqlite3"
+    conn = sqlite3.connect(path)
+    conn.execute("CREATE TABLE alerts (id INTEGER PRIMARY KEY AUTOINCREMENT, created_at TEXT NOT NULL, symbol TEXT NOT NULL,"
+                 " ts TEXT NOT NULL, session_day TEXT NOT NULL, rule TEXT NOT NULL, direction INTEGER NOT NULL, price REAL,"
+                 " prev_close REAL, window_minutes INTEGER, move_pct REAL, benchmark_move_pct REAL, beta REAL,"
+                 " abnormal_move_pct REAL, volume_ratio REAL, peers_json TEXT, triggers_json TEXT NOT NULL,"
+                 " is_escalation INTEGER NOT NULL DEFAULT 0, message_id TEXT, attribution_text TEXT, attribution_json TEXT,"
+                 " label TEXT, notes TEXT, macro_json TEXT, segment TEXT, benchmark TEXT)")
+    conn.commit()
+    conn.close()
+    st = Storage(path)
+    assert "settled_json" in {r[1] for r in st.conn.execute("PRAGMA table_info(alerts)")}
+    a = alert(rapid(-2.0))
+    st.record_alert(a, "k")
+    st.settle_alert("k", a.symbol, a.ts, 99.0, [rapid(-3.0)])
+    got = st.alerts_for_gate("k")[0]
+    assert got.triggers[0].move_pct == -3.0 and got.price == 99.0
+    st.close()

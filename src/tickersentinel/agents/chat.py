@@ -129,7 +129,7 @@ class ChatAgent:
     async def macro_reply(self) -> str:
         """/macro：直接回一份宏观快照（不经过大模型）。"""
         if self.macro is None:
-            return "宏观数据没有开启（settings.yaml 的 macro.enabled）。"
+            return "宏观数据没有开启：在网页的“设置 → 数据源”里打开“宏观快照”（命令行：settings.yaml 的 macro.enabled）。"
         from tickersentinel.agents.render import render_macro
 
         try:
@@ -153,9 +153,9 @@ class ChatAgent:
         if self.scope is not None and self.scope.wants(msg.chat_id, text):  # /scope、以及待确认改动的“确认 / 取消 / 去掉 X”
             return await self.scope.handle(msg.chat_id, text)
         if not self.settings.chat.enabled:
-            return "对话功能已关闭（settings.yaml 的 chat.enabled）。"
+            return "对话功能已关闭：在网页的“设置 → 大模型”里打开“对话”（命令行：settings.yaml 的 chat.enabled）。"
         if not self.llm.available("chat"):
-            return "没有可用的大模型（检查 settings.yaml 的 llm.tasks.chat）。"
+            return "没有可用的大模型：在网页的“设置 → 大模型”里给“对话”选一个模型、填好它的密钥（命令行：settings.yaml 的 llm.tasks.chat）。"
         tools = self.tools.specs()
         session = self.tools.session()
         t0 = time.monotonic()

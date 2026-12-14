@@ -10,41 +10,41 @@
 {%- endmacro -%}
 {%- macro qrow(q, sparks) -%}
 <tr class="mq-row">
-  <td class="mq-name" title="{{ q.name }} · {{ q.symbol }}{% if q.off_hours %}（美股休市，显示期货 / ETF）{% endif %} · 点开看趋势"><a class="mq-link" href="/macro">{{ q.name }}</a></td>
+  <td class="mq-name" title="{{ _(q.name) }} · {{ q.symbol }}{% if q.off_hours %}{{ _('（美股休市，显示期货 / ETF）') }}{% endif %} · {{ _('点开看趋势') }}"><a class="mq-link" href="/macro">{{ _(q.name) }}</a></td>
   <td class="mq-spark">{{ spark((sparks or {}).get(q.symbol)) }}</td>
   <td class="num mq-val">{{ q.fmt_value() }}</td>
-  <td class="mq-lbl">{% if q.change_label != '较昨收' %}{{ '较美股收盘' if q.off_hours else q.change_label }}{% endif %}</td>
+  <td class="mq-lbl">{% if q.change_label != prior_close_label %}{{ _('较美股收盘') if q.off_hours else _(q.change_label) }}{% endif %}</td>
   <td class="num mq-chg {{ q.change|ud }}">{{ q.fmt_change(q.change) }}</td>
-  <td class="num mq-1h {{ q.change_1h|ud }}" title="近 1 小时">{% if q.change_1h is not none %}1h {{ q.fmt_change(q.change_1h) }}{% endif %}</td>
+  <td class="num mq-1h {{ q.change_1h|ud }}" title="{{ _('近 1 小时') }}">{% if q.change_1h is not none %}1h {{ q.fmt_change(q.change_1h) }}{% endif %}</td>
 </tr>
 {%- endmacro -%}
 {%- if m.state == "disabled" %}
-<div class="empty">宏观快照已关闭（settings.yaml 的 macro.enabled）。</div>
+<div class="empty">{{ _('宏观快照已关闭（settings.yaml 的 macro.enabled）。') }}</div>
 {%- elif m.state == "error" %}
 <div class="empty">
-  宏观数据暂时取不到<br><span class="small">{{ m.reason }}</span><br>
-  <button type="button" class="btn btn-sm mq-retry" hx-get="/partials/overview/macro" hx-target="#ov-macro" hx-swap="innerHTML">重试</button>
+  {{ _('宏观数据暂时取不到') }}<br><span class="small">{{ _(m.reason) }}</span><br>
+  <button type="button" class="btn btn-sm mq-retry" hx-get="/partials/overview/macro" hx-target="#ov-macro" hx-swap="innerHTML">{{ _('重试') }}</button>
 </div>
 {%- else %}
 {%- if not m.groups and not m.themes and not m.curve_items and not m.curve_rows %}
-<div class="empty">没有取到任何宏观指标</div>
+<div class="empty">{{ _('没有取到任何宏观指标') }}</div>
 {%- endif %}
 {%- for group, qs in m.groups %}
 <div class="mq-group">
-  <div class="mq-gname">{{ group }}</div>
+  <div class="mq-gname">{{ _(group) }}</div>
   <table class="mq">{{ cols() }}<tbody>{% for q in qs %}{{ qrow(q, m.sparks) }}{% endfor %}</tbody></table>
 </div>
 {%- endfor %}
 {%- if m.curve_rows %}
 <div class="mq-group">
-  <div class="mq-gname">财政部收益率曲线<span class="muted"> · {{ m.curve_rows[0].day.strftime('%m-%d') }} 收盘，每天一次（走势线为近 90 天）</span></div>
+  <div class="mq-gname">{{ _('财政部收益率曲线') }}<span class="muted"> · {{ _('{d} 收盘，每天一次（走势线为近 90 天）', d=m.curve_rows[0].day.strftime('%m-%d')) }}</span></div>
   <table class="mq">{{ cols() }}<tbody>
   {%- for r in m.curve_rows %}
   <tr class="mq-row">
-    <td class="mq-name" title="美国财政部每日收益率曲线 · 点开看趋势"><a class="mq-link" href="/macro">{{ r.name }}</a></td>
+    <td class="mq-name" title="{{ _('美国财政部每日收益率曲线') }} · {{ _('点开看趋势') }}"><a class="mq-link" href="/macro">{{ _(r.name) }}</a></td>
     <td class="mq-spark">{{ spark(r.spark) }}</td>
     <td class="num mq-val">{% if r.spread %}{{ '%+.0f'|format(r.value) }}bp{% else %}{{ '%.2f'|format(r.value) }}%{% endif %}</td>
-    <td class="mq-lbl">较前日</td>
+    <td class="mq-lbl">{{ _('较前日') }}</td>
     <td class="num mq-chg {{ r.change_bp|ud }}">{% if r.change_bp is not none %}{{ '%+.0f'|format(r.change_bp) }}bp{% endif %}</td>
     <td class="mq-1h"></td>
   </tr>
@@ -53,7 +53,7 @@
 </div>
 {%- elif m.curve_items %}
 <div class="mq-group">
-  <div class="mq-gname">财政部收益率曲线<span class="muted"> · {{ m.curve.day.strftime('%m-%d') }} 收盘</span></div>
+  <div class="mq-gname">{{ _('财政部收益率曲线') }}<span class="muted"> · {{ _('{d} 收盘', d=m.curve.day.strftime('%m-%d')) }}</span></div>
   <div class="mq-curve">
     {%- for k, v in m.curve_items %}<span><span class="muted">{{ k }}</span> <span class="num">{{ '%.2f'|format(v) }}%</span></span>{% endfor -%}
     {%- if m.curve.spread_2s10s_bp is not none %}<span><span class="muted">2s10s</span> <span class="num">{{ '%+.0f'|format(m.curve.spread_2s10s_bp) }}bp</span></span>{% endif -%}
@@ -62,28 +62,28 @@
 {%- endif %}
 {%- if m.fed %}
 <div class="mq-group">
-  <div class="mq-gname">议息预期<span class="muted"> · {{ m.fed.day.strftime('%m-%d') }} 会议{% if m.fed.range %}，现在 {{ m.fed.range }}{% if m.fed.inferred %}（按期货推断）{% endif %}{% endif %}</span></div>
+  <div class="mq-gname">{{ _('议息预期') }}<span class="muted"> · {{ _('{d} 会议', d=m.fed.day.strftime('%m-%d')) }}{% if m.fed.range %}{{ _('，现在 {r}', r=m.fed.range) }}{% if m.fed.inferred %}{{ _('（按期货推断）') }}{% endif %}{% endif %}</span></div>
   {#- 不能加 mq-link：那个类的 ::after 要铺满一张表格行（tr.mq-row 定位），放在这里会铺满整页、盖住页面上的点击（2026-11-07 的 bug） #}
-  <a class="mq-fed" href="/macro" title="30 天联邦基金期货按 CME FedWatch 的方法算；Kalshi 是预测市场报价 · 点开看接下来几次会议">
+  <a class="mq-fed" href="/macro" title="{{ _('30 天联邦基金期货按 CME FedWatch 的方法算；Kalshi 是预测市场报价 · 点开看接下来几次会议') }}">
     {%- if m.fed.moves %}
-    {%- for label, pct in m.fed.moves %}<span>{{ label }} <strong class="num">{{ pct }}%</strong>{% if loop.first and m.fed.change is not none and (m.fed.change|abs) >= 1 %} <span class="muted num">24h {{ '%+.0f'|format(m.fed.change) }}</span>{% endif %}</span>{% if not loop.last %}<span class="muted"> · </span>{% endif %}{% endfor %}
-    <span class="muted">（ZQ）</span>
+    {%- for label, pct in m.fed.moves %}<span>{{ _(label) }} <strong class="num">{{ pct }}%</strong>{% if loop.first and m.fed.change is not none and (m.fed.change|abs) >= 1 %} <span class="muted num">24h {{ '%+.0f'|format(m.fed.change) }}</span>{% endif %}</span>{% if not loop.last %}<span class="muted"> · </span>{% endif %}{% endfor %}
+    <span class="muted">{{ _('（ZQ）') }}</span>
     {%- endif %}
-    {%- for label, pct in m.fed.kalshi %}<span class="muted">{% if m.fed.moves %}｜{% endif %}Kalshi {{ label }} <span class="num">{{ pct }}%</span></span>{% endfor %}
+    {%- for label, pct in m.fed.kalshi %}<span class="muted">{% if m.fed.moves %}{{ _('｜') }}{% endif %}Kalshi {{ _(label) }} <span class="num">{{ pct }}%</span></span>{% endfor %}
   </a>
 </div>
 {%- endif %}
 {%- for th in m.themes %}
 <div class="mq-group mq-theme">
-  <div class="mq-gname">板块指标 · {{ th.name }}</div>
+  <div class="mq-gname">{{ _('板块指标 · {n}', n=_(th.name)) }}</div>
   <table class="mq">{{ cols() }}<tbody>{% for q in th.quotes %}{{ qrow(q, m.sparks) }}{% endfor %}</tbody></table>
 </div>
 {%- endfor %}
 <div class="mq-foot">
-  {%- if m.at %}快照 {{ m.at|local('%H:%M') }} {{ m.at|tzabbr }}{% endif %}
-  · 没有标注的为较昨收，标“24h”的为较 24 小时前，标“较美股收盘”的为期货较美股收盘；利率与期货约延迟 10–15 分钟
-  {%- if m.sparks %}；小走势线为各自最后一笔往前 24 小时（休市时看到的是收盘前的走势）{% endif %}
-  {%- if m.off_hours %}<br>美股休市：股指显示期货（或盘前盘后也交易的 ETF），口径为较美股收盘{% endif %}
-  {%- if m.errors %}<br><span title="{{ m.errors|join('、') }}">有 {{ m.errors|length }} 项没取到</span>{% endif %}
+  {%- if m.at %}{{ _('快照 {t}', t=m.at|local('%H:%M')) }} {{ m.at|tzabbr }}{% endif %}
+  · {{ _('没有标注的为较昨收，标“24h”的为较 24 小时前，标“较美股收盘”的为期货较美股收盘；利率与期货约延迟 10–15 分钟') }}
+  {%- if m.sparks %}{{ _('；小走势线为各自最后一笔往前 24 小时（休市时看到的是收盘前的走势）') }}{% endif %}
+  {%- if m.off_hours %}<br>{{ _('美股休市：股指显示期货（或盘前盘后也交易的 ETF），口径为较美股收盘') }}{% endif %}
+  {%- if m.errors %}<br><span title="{{ m.errors|join(_('、')) }}">{{ _('有 {n} 项没取到', n=m.errors|length) }}</span>{% endif %}
 </div>
 {%- endif %}

@@ -22,6 +22,9 @@ from tickersentinel.models import Alert, Event
 from tickersentinel.sources.macro import MacroQuote
 from tickersentinel.storage import Storage
 from tickersentinel.timeutil import ET, UTC, fmt_local, tz_abbr, weekday_cn
+from tickersentinel.web import alert_text, i18n
+from tickersentinel.web.event_text import event_title
+from tickersentinel.web.i18n import ui_display, ui_label
 
 # ───────── 筛选 ─────────
 
@@ -154,29 +157,29 @@ def segment_name(segment: str, symbol: str) -> str:
     """时段的叫法；海外交易所写交易所名（首尔、东京……）。"""
     if segment == "exchange":
         ex = exchange_of(symbol)
-        return EXCHANGE_NAMES.get(ex or "", "海外")
-    return SEGMENT_NAMES.get(segment, segment or "盘中")
+        return i18n.t(EXCHANGE_NAMES.get(ex or "", "海外"))
+    return i18n.t(SEGMENT_NAMES.get(segment, segment or "盘中"))
 
 
 def symbol_kind(settings: Settings, symbol: str) -> str | None:
     """不是持仓时的小标签：夜间篮子 / 夜间信号 / 盯盘 / 范围外。持仓为 None。"""
     u = settings.universe
     if symbol.startswith(NIGHT_PREFIX):
-        return "夜间篮子"
+        return i18n.t("夜间篮子")
     inst = u.find(symbol)
     if inst is None:
-        return "范围外"
+        return i18n.t("范围外")
     if inst.holding:
         return None
-    return "夜间信号" if inst.related_to else "盯盘"
+    return i18n.t("夜间信号") if inst.related_to else i18n.t("盯盘")
 
 
 def symbol_name(settings: Settings, symbol: str) -> str:
     """名称（副标题用）：持仓写 assets.yaml 里的 name；其他用 universe.label。和代码一样时为空。"""
     u = settings.universe
     inst = u.find(symbol)
-    name = inst.name if inst is not None and inst.name else u.label(symbol)
-    return "" if not name or name == u.display(symbol) else name
+    name = ui_label(u, symbol) if is_pseudo(symbol) or inst is None or not inst.name else i18n.t(inst.name)
+    return "" if not name or name == ui_display(u, symbol) else name
 
 
 @dataclass
@@ -234,12 +237,12 @@ def parse_attribution(row: dict) -> dict[str, Any]:
                     continue
                 if ev.startswith(("http://", "https://")):
                     if ev not in seen:
-                        cause.links.append(("检索结果", ev))
+                        cause.links.append((i18n.t("检索结果"), ev))
                         seen.add(ev)
                 elif ev.startswith("日程"):
                     cause.notes.append(ev.replace(":", "：", 1))
                 elif re.fullmatch(r"#?\d{1,3}", ev) and not links.get(i):
-                    cause.notes.append(f"候选新闻 #{ev.lstrip('#')}")
+                    cause.notes.append(i18n.t("候选新闻 #{n}", n=ev.lstrip('#')))
             out["causes"].append(cause)
         out["structured"] = bool(out["summary"] or out["causes"])
     if out["summary"] is None and text.strip():
@@ -262,7 +265,7 @@ def to_view(row: dict, settings: Settings) -> dict[str, Any]:
     ts = _parse_ts(row.get("ts"))
     seg = row.get("segment") or "regular"
     base: dict[str, Any] = {
-        "id": row.get("id"), "symbol": sym, "display": u.display(sym), "name": symbol_name(settings, sym),
+        "id": row.get("id"), "symbol": sym, "display": ui_display(u, sym), "name": symbol_name(settings, sym),
         "kind": symbol_kind(settings, sym), "ts": ts, "segment": seg, "seg_name": segment_name(seg, sym),
         "seg_badge": SEGMENT_BADGES.get(seg, ""), "label": (row.get("label") or "").strip() or None,
         "notes": (row.get("notes") or "").strip() or None, "delivered": bool(row.get("message_id")),
@@ -274,10 +277,11 @@ def to_view(row: dict, settings: Settings) -> dict[str, Any]:
     alert = _safe_alert(row)
     if alert is None or ts is None:
         direction = row.get("direction") or 0
-        base.update(broken=True, alert=None, rule=row.get("rule") or "?", rule_name=RULE_NAMES.get(row.get("rule"), "?"),
-                    direction=direction, headline="（记录不完整，无法还原触发条件）", describes=[],
-                    move_pct=row.get("move_pct"), day_change_pct=None, ref_label="较昨收", price_text="—",
-                    bench=row.get("benchmark"), bench_display=u.display(row["benchmark"]) if row.get("benchmark") else "",
+        base.update(broken=True, alert=None, rule=row.get("rule") or "?",
+                    rule_name=i18n.t(RULE_NAMES.get(row.get("rule"), "?")),
+                    direction=direction, headline=i18n.t("（记录不完整，无法还原触发条件）"), describes=[],
+                    move_pct=row.get("move_pct"), day_change_pct=None, ref_label=i18n.t("较昨收"), price_text="—",
+                    bench=row.get("benchmark"), bench_display=ui_display(u, row["benchmark"]) if row.get("benchmark") else "",
                     beta=row.get("beta"), sector_pct=None, idio_pct=row.get("abnormal_move_pct"), judgment=None,
                     volume_ratio=row.get("volume_ratio"), peers=[], is_escalation=bool(row.get("is_escalation")),
                     window_minutes=row.get("window_minutes"))
@@ -290,22 +294,22 @@ def to_view(row: dict, settings: Settings) -> dict[str, Any]:
     peers = []
     for s, v in (alert.peers_move_pct or {}).items():
         try:
-            peers.append({"symbol": s, "display": u.display(s), "label": u.label(s), "pct": float(v)})
+            peers.append({"symbol": s, "display": ui_display(u, s), "label": ui_label(u, s), "pct": float(v)})
         except (TypeError, ValueError):
             continue
     if alert.symbol.startswith(NIGHT_PREFIX):
-        price_text = f"篮子 {alert.price:,.2f}" if alert.price is not None else "—"
+        price_text = i18n.t("篮子 {p}", p=f"{alert.price:,.2f}") if alert.price is not None else "—"
     else:
         price_text = fmt_price(alert.symbol, alert.price) if alert.price is not None else "—"
     base.update(
-        alert=alert, rule=head.rule, rule_name=RULE_NAMES.get(head.rule, head.rule), direction=alert.direction,
-        headline=head.short(ref), describes=[t.describe(ref) for t in alert.triggers], move_pct=head.move_pct,
-        day_change_pct=alert.day_change_pct, ref_label=ref, price_text=price_text,
-        bench=bench, bench_display=u.display(bench) if bench else "", beta=alert.beta,
+        alert=alert, rule=head.rule, rule_name=i18n.t(RULE_NAMES.get(head.rule, head.rule)), direction=alert.direction,
+        headline=alert_text.short(head, ref), describes=[alert_text.describe(t, ref) for t in alert.triggers],
+        move_pct=head.move_pct, day_change_pct=alert.day_change_pct, ref_label=i18n.t(ref), price_text=price_text,
+        bench=bench, bench_display=ui_display(u, bench) if bench else "", beta=alert.beta,
         bench_move_pct=alert.benchmark_move_pct, sector_pct=sector, idio_pct=alert.abnormal_move_pct,
-        raw_pct=alert.move_pct, judgment=sector_judgment(alert), volume_ratio=alert.volume_ratio, peers=peers,
-        is_escalation=alert.is_escalation, window_minutes=alert.window_minutes,
-        window_label=f"{alert.window_minutes}分钟" if alert.window_minutes else ref,
+        raw_pct=alert.move_pct, judgment=i18n.t(sector_judgment(alert)) or None, volume_ratio=alert.volume_ratio,
+        peers=peers, is_escalation=alert.is_escalation, window_minutes=alert.window_minutes,
+        window_label=i18n.t("{n}分钟", n=alert.window_minutes) if alert.window_minutes else i18n.t(ref),
     )
     return base
 
@@ -321,6 +325,10 @@ def split_bar(v: dict[str, Any]) -> dict[str, float] | None:
     return {"sector": round(100 * abs(s) / total, 1), "idio": round(100 * abs(i) / total, 1)}
 
 
+def _weekday(ts: datetime, tz) -> str:
+    return i18n.weekday(ts.astimezone(tz).weekday()) if i18n.is_en() else weekday_cn(ts, tz)
+
+
 def group_by_day(views: list[dict], tz) -> list[dict[str, Any]]:
     """按本地日期分组（views 已按时间倒序）：[{day, title, rows}]。"""
     groups: list[dict[str, Any]] = []
@@ -328,7 +336,7 @@ def group_by_day(views: list[dict], tz) -> list[dict[str, Any]]:
         ts = v.get("ts")
         day = ts.astimezone(tz).date() if ts else None
         if not groups or groups[-1]["day"] != day:
-            title = f"{fmt_local(ts, tz, '%Y-%m-%d')} {weekday_cn(ts, tz)}" if ts else "时间未知"
+            title = f"{fmt_local(ts, tz, '%Y-%m-%d')} {_weekday(ts, tz)}" if ts else i18n.t("时间未知")
             groups.append({"day": day, "title": title, "rows": []})
         groups[-1]["rows"].append(v)
     return groups
@@ -350,7 +358,7 @@ def summarize(rows: list[dict], settings: Settings) -> dict[str, Any]:
     u = settings.universe
     return {
         "total": len(rows), "up": up, "down": down,
-        "symbols": [{"symbol": s, "display": u.display(s), "count": n}
+        "symbols": [{"symbol": s, "display": ui_display(u, s), "count": n}
                     for s, n in sorted(by_sym.items(), key=lambda kv: (-kv[1], kv[0]))],
         "segments": [{"seg": s, "name": SEGMENT_NAMES.get(s, s), "count": by_seg[s]}
                      for s, _ in SEGMENTS if s in by_seg],
@@ -365,7 +373,7 @@ def symbol_options(rows: list[dict], settings: Settings, selected: str = "") -> 
         seen.append(selected)
     holdings = set(u.symbols)
     seen.sort(key=lambda s: (s not in holdings, is_pseudo(s), s))
-    return [{"value": s, "text": u.display(s) + (f" · {n}" if (n := symbol_name(settings, s)) else "")} for s in seen]
+    return [{"value": s, "text": ui_display(u, s) + (f" · {n}" if (n := symbol_name(settings, s)) else "")} for s in seen]
 
 
 # ───────── CSV ─────────
@@ -392,16 +400,16 @@ def to_csv(views: list[dict], settings: Settings) -> str:
     tz = settings.tz
     buf = io.StringIO()
     w = csv.writer(buf, lineterminator="\r\n")
-    w.writerow(CSV_HEADER)
+    w.writerow([i18n.t(h) for h in CSV_HEADER])
     for v in views:
         ts = v.get("ts")
         w.writerow([
             v.get("id"), fmt_local(ts, tz, "%Y-%m-%d %H:%M") + f" {tz_abbr(ts, tz)}" if ts else "",
             _cell(v["display"]), _cell(v.get("name") or ""), v["seg_name"], v.get("rule_name") or "",
-            "涨" if (v.get("direction") or 0) > 0 else "跌" if (v.get("direction") or 0) < 0 else "",
+            i18n.t("涨") if (v.get("direction") or 0) > 0 else i18n.t("跌") if (v.get("direction") or 0) < 0 else "",
             _num(v.get("move_pct")), _num(v.get("day_change_pct")), v.get("ref_label") or "",
             _cell(v.get("bench_display") or ""), _num(v.get("beta")), _num(v.get("sector_pct")), _num(v.get("idio_pct")),
-            _num(v.get("volume_ratio"), 1), _cell(v.get("summary") or ""), v.get("driver") or "",
+            _num(v.get("volume_ratio"), 1), _cell(v.get("summary") or ""), i18n.t(v.get("driver") or ""),
             _cell(v.get("label") or ""), _cell(v.get("notes") or ""),
         ])
     return "﻿" + buf.getvalue()
@@ -450,12 +458,12 @@ def parse_macro(raw: Any, settings: Settings) -> dict[str, Any] | None:
                        ts=_parse_ts(d.get("ts")) or datetime.now(UTC), change=num(d.get("change")),
                        change_label=str(d.get("change_label") or "较昨收"), change_1h=num(d.get("change_1h")),
                        off_hours=off)
-        item = {"name": q.name, "symbol": q.symbol, "value": q.fmt_value(), "change": q.fmt_change(q.change),
+        item = {"name": i18n.t(q.name), "symbol": q.symbol, "value": q.fmt_value(), "change": q.fmt_change(q.change),
                 "change_class": "flat" if q.change is None else ("up" if q.change > 0 else "down" if q.change < 0 else "flat"),
-                "change_label": "较美股收盘" if off else q.change_label,
+                "change_label": i18n.t("较美股收盘" if off else q.change_label),
                 "change_1h": q.fmt_change(q.change_1h) if q.change_1h is not None else None}
         if th is not None:
-            themes.setdefault(th.name, []).append(item)
+            themes.setdefault(i18n.t(th.name), []).append(item)
         else:
             groups.setdefault(group, []).append(item)
     order = MACRO_GROUP_ORDER + [g for g in groups if g not in MACRO_GROUP_ORDER]
@@ -517,11 +525,11 @@ def nearby_events(ctx: Any, alert: Alert) -> tuple[list[dict], list[dict]]:
             when = f"{fmt_local(e.at, tz, '%m-%d %H:%M')} {tz_abbr(e.at, tz)}"
             rel = rel_text(alert.ts, e.at)
         else:
-            when = f"{e.day:%m-%d}" + (f" {e.time_hint}" if e.time_hint else "")
+            when = f"{e.day:%m-%d}" + (f" {i18n.t(e.time_hint)}" if e.time_hint else "")
             gap = (e.day - alert.ts.astimezone(ET).date()).days
-            rel = {-1: "前一天", 0: "当天", 1: "次日"}.get(gap, f"{e.day:%m-%d}") + "（时间未定）"
-        who = "" if e.kind == "macro" else u.display(e.symbol)
-        return {"when": when, "rel": rel, "title": e.title, "who": who, "holding": e.symbol in u.symbols,
+            rel = i18n.t({-1: "前一天", 0: "当天", 1: "次日"}.get(gap, f"{e.day:%m-%d}")) + i18n.t("（时间未定）")
+        who = "" if e.kind == "macro" else ui_display(u, e.symbol)
+        return {"when": when, "rel": rel, "title": event_title(e), "who": who, "holding": e.symbol in u.symbols,
                 "confirmed": e.confirmed, "url": e.url if (e.url or "").startswith(("http://", "https://")) else "",
                 "kind": e.kind}
 
@@ -532,11 +540,14 @@ def rel_text(alert_ts: datetime, t: datetime) -> str:
     """“异动前 12 分钟” / “异动后 3.5 小时” / “与异动同时”。"""
     d = round((t - alert_ts).total_seconds() / 60)
     if d == 0:
-        return "与异动同时"
-    side = "前" if d < 0 else "后"
+        return i18n.t("与异动同时")
+    before = d < 0
     d = abs(d)
+    if i18n.is_en():
+        span = f"{d} min" if d < 90 else f"{d / 60:.1f} hr".replace(".0 ", " ")
+        return f"{span} {'before' if before else 'after'} the alert"
     span = f"{d} 分钟" if d < 90 else f"{d / 60:.1f} 小时".replace(".0 ", " ")
-    return f"异动{side} {span}"
+    return f"异动{'前' if before else '后'} {span}"
 
 
 def et_time(ts: datetime) -> str:

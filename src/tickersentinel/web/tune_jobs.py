@@ -18,6 +18,8 @@ import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable
 
+from tickersentinel.web import i18n
+
 if TYPE_CHECKING:
     from datetime import datetime
 
@@ -33,7 +35,7 @@ KEEP = 8
 
 class Busy(Exception):
     def __init__(self, job: "ReplayJob"):
-        super().__init__(f"已经有一个回放在跑（{job.label}），等它跑完再试")
+        super().__init__(i18n.t("已经有一个回放在跑（{x}），等它跑完再试", x=job.label))
         self.job = job
 
 
@@ -60,7 +62,8 @@ class ReplayJob:
 
     def to_json(self) -> dict[str, Any]:
         return {"id": self.id, "code": self.code, "label": self.label, "days": self.days, "status": self.status,
-                "progress": round(self.progress, 3), "phase": self.phase, "error": self.error,
+                # 说明文字在后台线程里写（那里没有界面语言），读的时候再翻
+                "progress": round(self.progress, 3), "phase": i18n.t(self.phase), "error": i18n.t(self.error),
                 "elapsed": round(self.elapsed, 1), "new": rules_text(self.new)}
 
 

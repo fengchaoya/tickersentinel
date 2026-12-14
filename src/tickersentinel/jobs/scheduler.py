@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Collection, Iterable
 from datetime import date, datetime, time, timedelta
 from typing import TYPE_CHECKING
 
@@ -33,6 +34,14 @@ log = logging.getLogger(__name__)
 PLAN_MINUTE = 5  # 每天 00:05（本地时间）规划当天
 WATCHDOG_TIMEOUT = timedelta(minutes=30)  # 看门狗一轮最多跑多久（刷新事件、补发简报：本地大模型写一份简报要一两分钟）
 HEARTBEAT_SECONDS = 60  # 不开盘中监控时，心跳与配置热更新单独的常驻任务多久跑一次
+# 设置页 / 手改 settings.yaml 能热应用的定时任务字段（settings_schema 里 apply="hot" 的 schedule 组）：前缀 → 受影响的任务
+SCHEDULE_PREFIXES = {"briefs.premarket.": "premarket", "briefs.close.": "close", "briefs.weekly.": "weekly",
+                     "events.digest.": "digest"}
+
+
+def schedule_kinds(changed: Iterable[str]) -> set[str]:
+    """改动的点路径 → 受影响的定时任务（premarket / close / weekly / digest）。"""
+    return {kind for key in changed for prefix, kind in SCHEDULE_PREFIXES.items() if key.startswith(prefix)}
 
 
 class Planner:
@@ -47,13 +56,7 @@ class Planner:
         # 盘中监控、却照常补发简报，用户察觉不到（2026-10-21 审查实测）。coalesce：睡了几天也只补一次
         self.sched.add_job(self._plan_job, CronTrigger(hour=0, minute=PLAN_MINUTE, timezone=tz), id="planner", replace_existing=True,
                            misfire_grace_time=None, coalesce=True)
-        weekly = self.settings.briefs.weekly
-        if weekly.enabled:
-            h, m = parse_hhmm(weekly.time)
-            self.sched.add_job(
-                self.app.run_brief, CronTrigger(day_of_week=weekly.day_of_week, hour=h, minute=m, timezone=tz),
-                args=["weekly"], id="brief:weekly", replace_existing=True, misfire_grace_time=1800, coalesce=True,
-            )
+        self._install_weekly()
         planned = self.plan_today()
         planned += self._install_monitor()
         planned += self._install_events()
@@ -63,6 +66,63 @@ class Planner:
         self.sched.add_job(self.watchdog, IntervalTrigger(minutes=15, start_date=utcnow() + timedelta(seconds=10),
                                                          timezone=UTC),
                            id="catch_up", replace_existing=True, max_instances=1, coalesce=True, misfire_grace_time=None)
+        return planned
+
+    def _install_weekly(self, *, skip_today: bool = False, now: datetime | None = None) -> None:
+        weekly, tz = self.settings.briefs.weekly, self.settings.tz
+        if not weekly.enabled:
+            return
+        h, m = parse_hhmm(weekly.time)
+        self.sched.add_job(
+            self.app.run_brief, CronTrigger(day_of_week=weekly.day_of_week, hour=h, minute=m, timezone=tz,
+                                            start_date=self._tomorrow(now) if skip_today else None),
+            args=["weekly"], id="brief:weekly", replace_existing=True, misfire_grace_time=1800, coalesce=True,
+        )
+
+    def _install_digest(self, *, skip_today: bool = False, now: datetime | None = None) -> None:
+        ev = self.settings.events
+        if not (ev.enabled and ev.digest.enabled):
+            return
+        h, m = parse_hhmm(ev.digest.time)
+        self.sched.add_job(self.app.send_event_digest,
+                           CronTrigger(hour=h, minute=m, timezone=self.settings.tz,
+                                       start_date=self._tomorrow(now) if skip_today else None),
+                           id="events:digest", replace_existing=True, misfire_grace_time=3600, coalesce=True)
+
+    def _tomorrow(self, now: datetime | None = None) -> datetime:
+        tz = self.settings.tz
+        return datetime.combine((now or utcnow()).astimezone(tz).date() + timedelta(days=1), time(0), tzinfo=tz)
+
+    def _remove(self, job_id: str) -> None:
+        if self.sched.get_job(job_id) is not None:
+            self.sched.remove_job(job_id)
+
+    def reschedule(self, changed: Iterable[str], *, done_today: Collection[str] = (),
+                   now: datetime | None = None) -> list[str]:
+        """运行中改了定时任务的设置（App.apply_settings 已经把新值原地写进共享的 settings）：只重装受影响的任务。
+        - 周报、事件汇总是 cron 任务：开着就按新时间换掉（replace_existing），关了就删掉；
+        - 盘前 / 收盘简报是当天规划的一次性任务：先删掉今天还没触发的那一个，再按新设置重排今天（时间已过的不排，
+          过了定时点还没发的由看门狗补）；明天起 00:05 的规划自然按新设置。
+        done_today：今天已经发过的（premarket / close / weekly / digest）——改到今天稍后的时间也不再排今天这一次。
+        返回重排后今天的日程（给日志看）。"""
+        kinds = schedule_kinds(changed)
+        done = set(done_today)
+        now = now or utcnow()
+        if "weekly" in kinds:
+            self._remove("brief:weekly")
+            self._install_weekly(skip_today="weekly" in done, now=now)
+        if "digest" in kinds:
+            self._remove("events:digest")
+            self._install_digest(skip_today="digest" in done, now=now)
+        planned: list[str] = []
+        once = kinds & {"premarket", "close"}
+        if once:
+            for job in list(self.sched.get_jobs()):
+                if any(job.id.startswith(f"brief:{k}:") for k in once):
+                    self.sched.remove_job(job.id)
+            planned = self.plan(now.astimezone(self.settings.tz).date(), now=now, kinds=once, skip=done)
+        if kinds:
+            log.info("定时任务已按新设置重排（%s）：%s", "、".join(sorted(kinds)), "；".join(planned) or "今天没有剩余的简报")
         return planned
 
     async def _plan_job(self) -> None:
@@ -117,9 +177,7 @@ class Planner:
             self.sched.add_job(self.app.refresh_events, CronTrigger(hour=h, minute=m, timezone=tz), id=f"events:refresh:{t}",
                                replace_existing=True, misfire_grace_time=3600, coalesce=True)
         if ev.digest.enabled:
-            h, m = parse_hhmm(ev.digest.time)
-            self.sched.add_job(self.app.send_event_digest, CronTrigger(hour=h, minute=m, timezone=tz), id="events:digest",
-                               replace_existing=True, misfire_grace_time=3600, coalesce=True)
+            self._install_digest()
             planned.append(f"每天 {ev.digest.time} 事件汇总（刷新日历：{'、'.join(ev.collect_times)}）")
         last = self.app.events.last_refresh()
         if last is None or utcnow() - last > timedelta(hours=12):
@@ -134,13 +192,16 @@ class Planner:
                            misfire_grace_time=1800)
         planned.append(f"{fmt_local(at, self.settings.tz, '%H:%M')} {desc}")
 
-    def plan(self, day: date, now: datetime | None = None) -> list[str]:
+    def plan(self, day: date, now: datetime | None = None, *, kinds: Collection[str] = ("premarket", "close"),
+             skip: Collection[str] = ()) -> list[str]:
+        """kinds：排哪几种简报（reschedule 只重排改了的）；skip：这几种不排（今天已经发过）。"""
         s, tz, now = self.settings, self.settings.tz, now or utcnow()
         planned: list[str] = []
         session = self.app.calendar.session(day)
 
         pm = s.briefs.premarket
-        if pm.enabled and (session is not None or not pm.trading_days_only):
+        if ("premarket" in kinds and "premarket" not in skip and pm.enabled
+                and (session is not None or not pm.trading_days_only)):
             h, m = parse_hhmm(pm.time)
             at = datetime.combine(day, time(h, m), tzinfo=tz)
             if at > now:
@@ -151,7 +212,7 @@ class Planner:
             return planned
 
         cb = s.briefs.close
-        if cb.enabled:
+        if "close" in kinds and "close" not in skip and cb.enabled:
             at = session.close + timedelta(minutes=cb.minutes_after_close)
             if at > now:
                 self._add_once(self.app.run_brief, at, ["close"], f"brief:close:{day}", "收盘简报", planned)

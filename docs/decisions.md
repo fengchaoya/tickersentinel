@@ -39,6 +39,32 @@
    - C「个股特异」：剔除板块后的异常收益 AR = r − β·r_基准 显著（基准按主题，决策 19）。默认关闭；夜间篮子的成分只跑这一条。
    - 每段开头 10 分钟不跑 A/C（开盘竞价噪声大），跳空交给 B；盘后段例外（财报 16:05 发布，前几分钟正要盯）。午休复盘同开盘处理。
    - 每个标的每次检测最多一个 Alert，多条规则同时触发时合并展示。
+   - **正在形成的那一分钟**（2026-12-05，一周实盘核查后作者选方案 a，`jobs/monitor.IntradayMonitor._evaluate`）：实盘检测时最新一根 K 线常常
+     还没收完（实时行情那一分钟才走了几十秒；延迟的行情是延迟后的“这一分钟”），之后还会改（Naver 实测差中位 0.1–0.2%、最大 0.67%）；回放用的都是
+     收完的。核查里能对上同一分钟的 59 条实盘异动有 49 条价格和最终收盘不同，两个方向都有：实盘多推（12-04 SNDK 全天 12% 档，实盘 12.03%、收完 11.96%），
+     实盘漏推（收完的那根越线、下一分钟又回去，12-04 SKHY 15:15、LITE 14:42）。三个选项：(a) 每次先评估收完的、再评估当前这根；(b) 实盘丢掉正在
+     形成的那根（和回放完全一致，但每条晚约一分钟）；(c) 维持现状。作者选 (a)：
+     - 每次检测两遍：先 `as_of` = 这一组各代码最新一根真实 K 线的时刻（视图止于它之前，都已收完，和回放在那一分钟看到的一样），再 `as_of` = now
+       （带上正在形成的那根）。第一遍推了的标的第二遍不看（每次检测每个标的最多一条；它带上新 K 线的结果下一次检测按收完的再看）。
+       不用“整分钟”切：延迟的行情里最新一根同样可能没收完，按“最新一根之前”切不用知道延迟多少。
+     - 冷却记录（`AlertGate.settle`）：同一根 K 线（同一时刻）先前按正在形成的样子推过的急涨急跌 / 个股特异，后来再看到这根 K 线时把记录的幅度、
+       窗口、价位换成新的值、不重推——回放记的是收完的值，不换的话一处差几个点，后面的“扩大”（2 倍）和全天档位的吸收会一路分叉
+       （随机测试里 12 组有 1 组因此漏推全天 8% 档）。后来的幅度已到“扩大”（形成时 -2%、收完 -4.5%）的不换，照常按扩大推（读者只见过 -2%）。
+       换过的值也存进库（alerts 表新加的 `settled_json` 列，`Storage.settle_alert`；推送时的 price / triggers_json 不改，数据集照旧），
+       重启后 `restore` 读 `alerts_for_gate`、恢复成换过的值（每 7 分钟重启一次和不重启推的一样）。
+     - 吸收（`AlertGate._absorbed`）：同一根 K 线上推过的急涨急跌不吸收这根 K 线上的全天档位——回放里两者在同一次检测里一起推（不吸收）；
+       实盘可能先按正在形成的那根推了急涨、收完时才越过档位（收盘那一分钟最典型）。
+     - 段尾补检（`_tail_pass`）：K 线齐了以后再等一次检测、按收完的值再检一次才结束（延迟的行情里最后一根刚出来时也在形成，原来一出来就结束、
+       收完的值从没评估过）；连续 `TAIL_IDLE` 没有新 K 线、或 `TAIL_WINDOW` 到了（补检过的）而结束时也最后再检一次。代价是每段多取一次数。
+       结束的那一次和首尔收盘竞价那一次按 `final` 评估：第一遍推了的标的第二遍照样看（之后没有“下一次检测”替它补看；同一次可能两条）——
+       审查发现：收盘前检测停了（合盖睡眠）、15:31 恢复时，第一遍推了 15:28 的全天 5% 档，第二遍跳过它，竞价那一跳（收盘 -10%，8% 档）就丢了。
+     - 保证（`tests/test_replay_live_consistency.py` 的 forming 模拟：每一分钟检测时只走了一到九成，起点是前 3 根收盘的中位数）：回放推的每一条，
+       实盘都有同代码、同段 key、同规则同方向（全天档位不低于它）、K 线时刻相同或早一分钟的一条；实时 / 延迟 20 分钟 × 8 组随机，去掉第一遍时
+       正规时段的这些测试全部失败。夜盘盘前稀疏 × 3 组那条在改动前也能过（单独一根越线的被去错价挡掉，分不出），只守“不出新的不一致”。
+       实盘可以比回放早、多：正在形成的那根先越线照样早推（价是当时的价），收完不越线的那条回放没有。
+     - 残留（方案 a 的代价）：形成中的那根冲过头、收完又不越线时，早推的那条留在冷却里（`settle` 只换“收完仍越线”的记录），之后的“扩大”和吸收
+       可能和回放分叉（成数 0.1–1.6 的随机测试 16 组有 2 组差一条全天档位）。
+       第一遍推出的异动，K 线时刻是最新一根之前那一分钟（比检测时刻早一两分钟，延迟的行情更早）。
    - 已知可以改进的：开盘后半小时的波动是全天均值的两三倍（U 形），σ_1m 用全天的 MAD，开盘时 5 分钟档偏灵敏（10 天里约 7 条“5 分钟内反弹 1.5 个点”
      出现在 09:40 前后）；可以按分钟位置给 σ 加日内画像。
 3. **估计窗口 / 事件窗口**：β 用前 60 个交易日的日收益对板块基准回归（每只股票用自己主题的基准，存储芯片是 SOXX）；σ 用前 5 个同类段（盘中就是前 5 个交易日的盘中，决策 16）、会话内不重叠的 5 分钟收益做 MAD 稳健估计，再折算到每分钟（5 分钟收益可以减弱买卖价跳动和 IEX 稀疏成交的噪声）。这 5 分钟里一根真实 K 线都没有的格子不算（`session_frame` 的 `real` 列，2026-11-21 审查 rules-6）：前向填充出来的 0 收益在盘前盘后能占三到五成，MAD 会因此低估好几倍（0 占 45% 时只有真实值的 0.17），过半时又突然跳回标准差。每段开始时估计一次（改成全天候切段之前是开盘前估计），段内不更新，避免异动本身污染基线。回放同样只用当天之前的数据，不存在前视偏差。
@@ -451,7 +477,7 @@
 
 20. **本机网页**（`web/`，2026-10-30 用户要求：终端交互不直观，要浏览器里的可视化页面，以后能像独立应用一样用）：
     - 用户选定：只在本机用（不做登录、不做手机访问）；现在六页：总览（含网页提问）、异动（列表与详情）、简报、日历、宏观、灵敏度
-      （简报和灵敏度 2026-11-07 加的，见本条最后两项）；
+      （简报和灵敏度 2026-11-07 加的，见本条最后两项；2026-12-13 起另有设置、持仓、首次向导和配置修复页，见决策 26）；
       纯 Python 路线：FastAPI + Jinja2 模板 + htmx + 少量原生 JS + TradingView Lightweight Charts（htmx 2.0.11、Lightweight Charts 5.2.1，
       放在 `web/static/vendor/`，附许可证；宏观页的趋势小图、对比图 2026-11-08 起改用 Apache ECharts 6.1.0，同样放在 vendor/，见决策 21），不需要 Node 构建，`pip install -e ".[web]"` 即用（可选依赖：没装时 `tsen run` 跳过网页）。
     - **一套代码两种运行方式**：`tsen run` 在自己的事件循环里跑 uvicorn（`server.start_embedded`：子类关掉 uvicorn 的信号接管，Ctrl+C 仍由
@@ -544,15 +570,37 @@
         （过期时确认被决策 19 的“改前”核对拒绝）；htmx 表单换 token 后不自动重发；/macro、/scope 的回答也进了之后提问的大模型上下文，飞书里的 /scope、/macro 仍不入库；
         `jobs/collect.py` 仍在事件循环里直接调 `last_ts` / `upsert`（网页线程查询时只短暂等单条 SQL），`series` 各代码之间不再是同一个锁内的快照（对画图无影响）。
         没有浏览器测试，JS 只核对关键写法。这一节的 low 项 webcore-3、-4，webdata-2、-3，frontmacro-1～5，frontother-5～7 没动（TODO.md）。
+    - **中英文界面切换**（2026-12-11，用户要求：找美国的工作时要能展示纯英文界面，网页上一键切换，只动展示层）：
+      - 语言按请求定（`web/i18n.py` 的 `LangMiddleware`，纯 ASGI、放在最外层，本机检查拒绝时的说明也按这个语言）：`?lang=` > cookie
+        `tsen_lang` > 浏览器的 Accept-Language > 中文；`?lang=` 顺便写 cookie（发一个 `/?lang=en` 的链接就是英文）。当前语言放 contextvar，
+        所以 `*_data.py` 里拼的文字直接调 `i18n.t()`，不用一路传参；Starlette 的线程池、`asyncio.to_thread` 都会带上 contextvar。
+        顶栏的“中 / EN”按钮写 cookie 再刷新；英文时 `<html lang="en">`，并多加载 `static/js/i18n.en.js`。
+      - **以中文原文为键**：模板 `{{ _("总览") }}` / `{{ _("{n} 条", n=3) }}`（带少量 HTML 的固定文案用 `_h`），Python `i18n.t()`，脚本
+        `tsen.t()`（页面脚本里多写成 `L()`）；词表 `web/i18n_en.py`、`static/js/i18n.en.js`。查不到就原样返回，所以配置里的名字、
+        数据源给的固定说法（段名、分组名、“较昨收”、宏观指标名……）可以照样过 `_()`：认得的翻，不认得的不动——示例配置和测试配置里的中文名都收进了词表，
+        作者 config.local 里的名字（三星电子、中际旭创……）也收了；别人加的中文名在英文界面上原样显示。
+      - 不改底层的文案（推送、归因提示词、飞书日历都在用），英文版放在网页这一层：异动的触发说明（`web/alert_text.py`，和 `Trigger.describe / short`
+        同结构，测试逐条比两边的数字）、事件标题（`web/event_text.py`，按 sources/events_*.py 的标题模板认，认不出原样）、篮子 / 夜间篮子的名字
+        （`i18n.ui_label / ui_display`）、议息档位（`i18n.move_label / kalshi_label`）、简报标题（`i18n.brief_title`）、灵敏度页的方案说明（`pages/tune.render_plan`）。
+      - **不翻的是内容**：推送正文、简报、归因、对话回答（大模型用中文写的）、推送标题，按生成时的语言显示；英文界面上这些仍是中文。
+      - 缓存要分语言：异动走势图的缓存 key 加上语言；回放任务的进度说明在后台线程里写（那里没有界面语言），`to_json` 时再翻。
+      - `tests/test_web_i18n.py`：模板里的中文都包在 `_()` 里、脚本里的中文都包在 `L()` / `tsen.t()` 里且都在词表；译文没有中文、不多出原文没有的 `{变量}`；
+        用一组只有英文内容的数据把每一页渲染成英文，页面上（去掉脚本、语言按钮）不能有中文。浏览器里用作者的真实数据（沙盒副本）逐页看过。
 
 21. **本地分钟线库与宏观页**（`barstore.py`、`jobs/collect.py`、`web/macro_data.py`、`web/pages/macro.py`，2026-10-31 用户要求：
     总览的宏观看板只有快照，要把各宏观变量的趋势图放在一起，“市场一动，能看出哪些变量上升、哪些下降”；用户选定新开“宏观”页 +
     总览加小走势线，持仓也一起存）：
     - **单独的库文件** `storage.bars_path`（默认 `data/bars.sqlite3`），不放主库：`tsen ask` / `tsen web --preview` 会把主库整份复制进内存。
-      表 `bars`（1 分钟线，(symbol, ts UTC 秒) 主键，`WITHOUT ROWID`，同一分钟再写就覆盖）、`bars_5m`（超过 `bars.keep_minute_days`
-      默认 120 天的压成 5 分钟线，长期保留；`series` 读取时两张表自动拼起来）、`treasury_curve`（财政部全年逐日，`parse_treasury_rows`）。
+      表 `bars`（1 分钟线，(symbol, ts UTC 秒) 主键，`WITHOUT ROWID`，同一分钟再写就覆盖）、`bars_5m`（设了 `bars.keep_minute_days`
+      时超过它的压成 5 分钟线，长期保留；默认不压，见下面“不压缩”；`series` 读取时两张表自动拼起来）、`treasury_curve`（财政部全年逐日，`parse_treasury_rows`）。
       WAL + busy_timeout：`tsen run` 写、`tsen web` / `tsen bars` 同时读写。预览 / dry_run 用 `BarStore.open_readonly`（还没有库时是空的内存库），不采集。
       pandas 3 的时间戳默认是微秒：换算 UTC 秒用 `(idx - epoch) // 1s`，不用 `asi8 // 1e9`。
+    - **不压缩**（2026-12-11 作者定）：`bars.keep_minute_days` 原来默认 120 天，现在默认 null（不压），1 分钟线全部长期保留。
+      实测（作者的库，50 个代码、10-02 起 71 天）：177.7 万行 117 MB（每行约 69 字节），压成 5 分钟线是 41.1 万行（少 77%，盘前盘后、夜盘
+      凑不满一桶）；按这个速度不压约 600 MB / 年、压了约 140 MB / 年。省下的不多，丢的补不回来：Yahoo 1 分钟线只给约 30 天、Hyperliquid 约 3.5 天，
+      Naver（NXT）、期货、外汇、ZQ 过后都没地方再取；检测的 5 / 15 / 30 / 60 分钟窗口高低点和 σ 都按 1 分钟算，压了以后 `tsen replay` / `tsen export`
+      不能按原来的口径重跑；SIP 修补过的分钟成交量也只剩 5 分钟合计。改默认时作者的库还一行都没压过（最早 2027-01-30 前后才会压）。
+      想省空间仍可设一个天数（≥ 7），`compact` 和 `tsen bars --compact` 都还在。
     - **拆股**（2026-11-07 用户发现：SOXX 11-05 一拆三，宏观页 1 个月窗口算出 −76.47%，券商是 −28.84%）：Yahoo 拆股后把历史分钟线、
       日线全部换成新价格，库里早先存下的还是旧价格，一个窗口里新旧两种价格混着算。`BarCollector.check_splits`（`_housekeeping` 里每 6 小时，
       `SPLIT_EVERY`）用 `YFinancePriceSource.splits`（日线 `actions=True` 的 Stock Splits 列，一批取完）查库里每个股票 / ETF（`may_split`：
@@ -702,6 +750,19 @@
     - 异动走势图（`alerts_chart.build`）先查库：要画的代码库里都能覆盖时间窗口就不去数据源取，超过 30 天的异动库里有也能画。
     - 已知限制：Yahoo 连续合约（CL=F、GC=F、ZN=F）换月时分钟线会跳一下，图上不调整（ZN=F 换月那一晚的折算收益率也会跳）；
       只开 `tsen web`、没开 `tsen run` 时不自动更新（页面上能“现在补抓”）。
+    - **成交量修补（2026-12-06，`jobs/sip_repair.py`）**：Yahoo 的美股分钟线成交量不可靠——盘前全是 0、盘后几乎全是 0（11-17 起 MU 盘前
+      4290 根全 0、盘后 2998 根有 2989 根是 0），盘中会把一段时间的成交量缺掉、再攒到后面某一分钟一次报出来（11-17 MU 11:16 那根
+      1440 万股，SIP 是 8 万；10:44 那根 1024 万对 19 万；那天另有 92 分钟是 0），09:30 / 15:59 两根含开盘 / 收盘集合竞价。
+      其余分钟和 SIP 逐分钟一致（比值中位 0.998），价格差中位 0、最大约 6 个基点。所以每个美股交易日盘后结束 20 分钟以后
+      （SIP 只给 15 分钟以前的），采集器每 30 分钟查一次最近 `bars.sip_repair_days`（默认 5）个已收完的交易日，用 Alpaca SIP 把
+      04:00–20:00（美东）的 K 线整天替换（价格和成交量一起，来源 `alpaca_sip`；同一天不混两个来源），记进 `volume_repairs` 表；
+      `BarStore.upsert` 不让别的来源覆盖 `alpaca_sip` 的行（采集器每轮往前 40 分钟重取 Yahoo）。只修像美股的代码（`repairable`：
+      期货、指数、汇率、海外、ZQ 都不碰），夜盘行不动；SIP 没有数据的记 0 行不再重试，取数失败的下次再修。要 Alpaca key，
+      没有就不修。历史用 `tsen bars --repair-volume`（默认库里全部历史，`--days` 只修最近几天，`--force` 重修）：沙盒里 45 个交易日 × 13 个代码
+      9 秒修完。`bars.extra_symbols` 额外存研究用的代码（如 QQQ），修补时 SIP 顺带补齐它的历史。代价：SIP 的分钟线不含集合竞价，
+      09:30 那根比 Yahoo 小（MU 12-01 少 263 万股）。实盘检测不读库、仍用 Yahoo 现取的成交量（见 TODO.md 已知问题）；
+      回放（tsen export、灵敏度页）用修过的库，成交量倍数两边都是和同一来源的历史同时段比。
+      修补后重新导出、重跑研究项目的事件研究：缺成交量倍数的下跌异动从 142 次降到 44 次，“放量下跌更容易接着跌”明显减弱（簇 t 2.4 → 0.9）。
 
 22. **首尔股票当持仓 + Naver 实时行情**（`sources/prices_naver_kr.py`、`detect/clock.py` 的 `EXTENDED_HOURS`、`config.Universe.underlying_map`，
     2026-11-07 用户决定：持有 SK海力士首尔正股 000660.KS 代替 ADR，SKHY 改只盯盘；三星 005930.KS 照旧是存储芯片的夜间信号；
@@ -760,6 +821,14 @@
       - 决策 22（收盘竞价）：首尔 + Naver 时正规时段 15:30 结束、竞价结果 15:30 才出来，15:29 那次检测看不到它；现在收盘后 10 分钟内（`CLOSE_PASS_WINDOW`）每次检测看一眼，竞价那根出来就按收盘时刻对刚结束的正规时段再检测一次（冷却用正规时段的 key，只做一次），实盘和回放一致；只盯正规时段的首尔组同样适用。
       - 决策 22（Naver 熔断）：`KoreaPriceSource` 里 Naver 整次出错或 30 秒没返回（`NAVER_BUDGET`）后 5 分钟（`SKIP_AFTER_FAILURE`）直接用 yfinance，报价同样；NoDataError 不触发。分钟线采集直接用 Naver 源，不经过熔断。盘后段（start = 收盘）不再请求 KRX（`needs` 用 `>`）。三星这类只盯正规时段的在盘前盘后照样取 NXT：它是海力士的同业（同期对比要用），没改。
       - 决策 21（首尔采集）：补更早部分的 yfinance 失败（整次出错或 `Bars.failed` 里有）记为失败、进 `_failed`（过 RETRY_FAILED 整段重补），Naver 取到的照样入库；yfinance 只补整个首尔日期（起点在某天中间时从第二天 00:00 补起），Naver 一根都没给时最近 NAVER_DAYS 那几天不拿 yfinance 顶。
+    - **一周实盘核查修复（2026-12-05）**
+      - 收盘竞价延长：竞价触发波动缓和机制（VI）时延长 2 分钟，Naver 把竞价那根标在 15:32（11-30 两只都是，量 228 万股、价 = 官方收盘），
+        `splice` 原来只认正好标在收盘时刻的那根，这天库里缺竞价、盘后参照价用了 15:19 的价（差 3%）。现在收盘后 `AUCTION_SLACK`（10 分钟，
+        15:40 起是 KRX 自己的盘后）以内的 KRX K 线都当竞价结果、并成一根记到 15:29；`intraday_bars` 的 end 落在收盘后这 10 分钟里时（实盘等竞价的
+        几处请求只到收盘后 1 分钟）KRX 多请求到收盘 + 10 分钟，所以 `_tail_pass` / `_settle_refs` / `prepare_context` 不用改。测试夹具是 11-30 的真实响应。
+      - 高考日（수능）：KRX 晚开晚收一小时（10:00–16:30），NXT 盘前不开、盘后照常到 20:00；exchange_calendars 的 XKRX 没有这个特例（11-19 按 09:00–15:30
+        切段，09:00–10:00 和盘前推了“首尔行情没有数据”的连续失败，15:30 以后的成交和收盘竞价都没采到）。`market_calendar.SPECIAL_HOURS` 按日期覆盖开收盘
+        （列到 2027-11-18；日期由教育部提前一年多公布，不是固定的第几个周四，每年补一行），`ExchangeClock` 在这些天不切盘前段。
 
 23. **议息概率（FedWatch 式）**（`fedwatch.py`、`sources/fed_odds.py`、`web/pages/fed.py`，2026-11-07 用户要求：宏观快照里看市场押下次议息加 / 降多少）：
     - **来源**：CME FedWatch 本身不能用（网站对脚本 403、条款禁止抓取；官方 API 要申请、收费）。主源 = 自己按 CME 的方法用
@@ -887,6 +956,229 @@
       三星新加坡投资者会议不生成；单次取数 0.2–1.1 秒。还没在开盘日测过 list.json / RSS 相对提交时刻的延迟（TODO.md「待核实」）。
     - 不做（TODO.md）：对方公司提交、提到持仓的公告（供应商的供货合同，按 corp_code 拉不到）；相关公司（三星）的公告进新闻流；6-K 与 DART 的跨源去重；
       D002 里的大额买卖；业绩快报以外类型的原文摘要。
+25. **macOS app（Swift 原生外壳）**（`packaging/macos/`、`paths.py`、`home.py`、`appinfo.py`；规格 [docs/macos-app.md](macos-app.md)，
+    打包与发布 [packaging/README.md](../packaging/README.md)；2026-12-12 作者要求：朋友不碰命令行也能装、能用）：
+    - **结论**：方案 C = Swift 原生外壳（SwiftUI 窗口里放 WKWebView 装本机网页 + 菜单栏图标 + 设置 + 首次设置）+ app 里自带一份
+      python-build-standalone 的 CPython 3.12，内核按 wheel 装进去；`tsen run` 由一个 LaunchAgent 托管（不是外壳的子进程：关窗口、退出 app，
+      盯盘照常，登录后自动起来）。**外壳里不写业务逻辑**，只管初始化数据目录、启动 / 停止服务、显示状态、装网页、几个打开文件夹的快捷操作；
+      一个内核、三个发布目标（源码检出、`uv tool install` 的命令行版、macOS app）。只做 Apple Silicon、macOS 14+；不买开发者账号：临时签名（ad-hoc）、不公证。
+    - **为什么不用 PyInstaller / py2app**（没实测，按已知的取舍定的）：冻结后没有一个正常的 Python，`python -m tickersentinel <子命令>`、appinfo、
+      命令行工具 `tsen` 都要另做入口；yfinance、exchange_calendars、lark-oapi、网页模板和静态文件这类动态导入、数据文件要逐个声明，漏一个只在运行时
+      暴露；onefile 每次启动先解压到临时目录。python-build-standalone 可整体搬动，app 里的 python 就是一个普通的环境：依赖用 uv 按
+      `requirements.lock` 装（和作者开发、跑测试的版本逐个一致），LaunchAgent、外壳、命令行工具都调同一个解释器，冒烟检查跑的就是真内核。代价是体积。
+    - **数据目录（HOME）**（`paths.py`，只用标准库）：`TICKERSENTINEL_HOME` > 代码在源码检出里时用检出（开发时行为不变）> 平台默认
+      （macOS `~/Library/Application Support/TickerSentinel`，Linux `$XDG_DATA_HOME/tickersentinel`，Windows `%APPDATA%\TickerSentinel`）。
+      import 时算一次（`paths.HOME`），`config.PROJECT_ROOT` 名字保留、值就是它。app 一律显式传 `TICKERSENTINEL_HOME`。“是不是同一个目录 / 在不在
+      里面”一律按文件身份（st_dev, st_ino）比（`paths.is_within` / `same_path`）：APFS 不区分大小写，`/System/Volumes/Data` 的 firmlink 让同一目录有两种写法，
+      按字符串比能绕过 worktree 保护和 migrate 的同目录检查（实测两种写法 samefile 都为真）。
+    - **示例配置进 wheel**：根目录 `config/` 和 `.env.example` 仍是唯一的一份；`setup.py` 的 `BuildPyWithExamples` 在非 editable 构建时拷成包里的
+      `tickersentinel/example_config/`（.env.example 改名 env.example），`MANIFEST.in` 让 sdist → wheel 这条路也带上；`paths.example_config_dir()` 包里有就用包里的。
+    - **`tsen init` / `tsen migrate --from DIR`**（`home.py`）：init 建 config/（从示例拷）、.env（`O_CREAT|O_EXCL` 建、权限 600）、data/、logs/，**从不覆盖已有文件**；
+      `config/settings.yaml` 在就整个 config/ 不碰（删掉的主题不会被补回来）。migrate 只读源目录：库按 SQLite backup 快照拷（没人开着时先把文件拷到临时目录再快照，
+      源目录一个字节不动、只读也能搬；先写 `.tmp-<pid>` 成功才改名，失败不在目标留半截的库），删心跳，不拷 `data/scope_history/`；目标已有主库就整个拒绝（`--force`
+      也不覆盖库）；源目录有进程持着 run.lock 时拒绝；目标里和示例逐字节相同的 .env / config/ 直接换成源目录的（app 第一次打开先 init、再让用户导入），改过的跳过，
+      `--force` 改名成 `.bak-<时刻>` 再拷；目标是源码检出时从不碰它受 git 跟踪的 config/，改放 `config.local/` 并在 .env 写 `TICKERSENTINEL_SETTINGS`。
+      拷来的文件一律保证可写（`worktree.copy_file`；实测源目录只读时 `shutil.copy2` 连权限一起拷，`/scope` 和灵敏度页写不回配置）。
+    - **appinfo**（`python -m tickersentinel.appinfo`）：外壳启动、刷新时调，打印一行 JSON（schema 1：version、home、initialized、settings_path、config_error、web、
+      logs_dir、log_file、running、run_lock），退出码恒为 0、不建目录不写文件；只 import paths / config（不拖进 pandas、yfinance、cli，测试守着），冷启动 0.08–0.17 秒。
+      `initialized` 为假而 `config_error` 不为空 = `.env` 的 TICKERSENTINEL_SETTINGS 指向不存在的文件，外壳显示“配置有错”、不再 init。`running` 用
+      `runlock.is_locked` 只读探测（短暂持共享锁），所以 `single_instance` 拿不到锁时重试 1 秒（`RETRY_SECONDS`）再判定已在运行——审查时实测 2000 次探测
+      把正在启动的 `tsen run` 挤掉 3 次。
+    - **日志**：`tsen run --log-file PATH`（或 `TICKERSENTINEL_LOG_FILE`，只对 run 生效，免得外壳调别的命令时两个进程滚动同一个文件）另写滚动日志（5 MB × 5）。
+      launchd 把 stdout / stderr 接进不滚动的 `logs/launchd.log`：stderr 不是终端且有日志文件时，控制台那一路只留 WARNING 以上（未捕获异常的回溯照样进去）；
+      app 的后台服务（`TICKERSENTINEL_LAUNCHED_BY=app` 且 stdout 不是终端）用 console 推送时，正文（含“已启动”那一条）不 print 到 stdout，改记一条 INFO 进 tsen.log
+      （`notify/console.py`；推送本来就记进 messages 表，网页能看），所以 launchd.log 里只有警告以上和崩溃回溯；终端里运行时不变。退出、重启时
+      apscheduler 把被取消的任务记成 ERROR + 回溯，`cli.JobCancelledFilter` 改记一行 INFO。
+      停服务时网页窗口开着（消息流 `/api/stream` 是 SSE 长连接）：uvicorn 等进行中的请求 3 秒（`timeout_graceful_shutdown`）后取消，把每个的回溯
+      记成 ERROR（“Exception in ASGI application”，2026-12-12 作者头两次启停各留一段）。修法：`server.make_server` 把 uvicorn.Server 记在
+      `app.state.uvicorn_server`，`stream_events` 每轮看 `should_exit`、睡眠也被它提前唤醒（`overview.server_exiting`），关闭时自己结束；浏览器按 retry 重连。
+      实测（测试 label）：开着消息流停服务，旧版 3.7 秒、launchd.log 一段回溯，新版 0.6 秒、没有回溯。测试：`tests/test_web_overview.py` 的
+      `test_stream_ends_when_server_starts_exiting`、`test_embedded_server_stops_cleanly_with_open_stream`（真起内嵌网页，去掉修复时会失败）。
+    - **launchd 托管**（`LaunchAgent.swift`、`ServiceManager.swift`）：label `io.github.fengchaoya.tickersentinel.monitor`（`TSEN_LAUNCHD_LABEL` 换测试 label，
+      设了但不合法就拒绝运行，绝不悄悄退回正式 label）；每次启动前按当前的 app 位置、HOME、选项重写 `~/Library/LaunchAgents/<label>.plist`；
+      `KeepAlive = {SuccessfulExit: false}`（崩溃拉起、正常退出不拉）、`ThrottleInterval` 30、`ExitTimeOut` 90（内核退出时最多等 60 秒后台归因）、
+      `ProcessType = Interactive`（不让系统按后台任务降低定时器精度）。实测：
+      - **bootout 是异步的**：立刻返回，服务状态变成 `SIGTERMed`、内核还在收尾。停止和“已加载时启动”都等到 `launchctl print` 找不到服务（最多 ExitTimeOut + 15 秒）
+        再往下走，否则紧接着的 bootstrap 撞上还没卸载完的服务；为此多一个状态“正在停止”。
+      - **caffeinate**（“盯盘时防止空闲睡眠”，默认开）：`/usr/bin/caffeinate -is python3 -m tickersentinel run …` 时 launchd 记下的 pid 就是 python
+        （caffeinate 自己 fork 成子进程，父进程退出它就退出），SIGTERM 直接到内核、正常收尾；`kill -9` 内核后 17 / 28 秒被 KeepAlive 拉起，没有残留的 caffeinate。
+      - **ThrottleInterval**：刚启动 20 秒以上再重启约 6 秒恢复；刚启动 3 秒就重启要约 27 秒（从上次拉起算 30 秒），状态显示“启动中”。可以接受，没调小（崩溃循环时会拉得更勤）。
+      - 重启只在磁盘上的 plist 和现在要写的一样时用 `kickstart -k`（last exit code 0），不一样（app 挪了位置、改了选项）就重写、重新加载。
+      - “反复崩溃”只看 last exit code 非 0（被信号结束——停止、kickstart、kill -9——不算）；同一 HOME 已有别处的 `tsen run`（appinfo 的 running 为真、launchd 里没有）
+        显示“在别处运行”，启动按钮拒绝，不去抢。
+    - **安装场景：隔离属性与路径随机化**（`TickerSentinelCore/InstallLocation.swift` 判断、`InstallProbe.swift` 探测；实测在本机 macOS 27.2，
+      给 app 副本手工打上隔离属性模拟下载）：
+      - 浏览器下载的 DMG 里拷出来的每个文件都带 `com.apple.quarantine`，临时签名的 app 第一次打开被 Gatekeeper 拦下，要到“系统设置 → 隐私与安全性”点“仍要打开”
+        （或 `xattr -dr com.apple.quarantine /Applications/TickerSentinel.app`）。没批准过的包里**任何**可执行文件被执行（包括终端里直接跑包里的 python3）都会对
+        整个包弹“无法验证”的对话框，并把那个进程**挂起**等回答（不是杀掉）：所以外壳被批准之前什么都跑不了，这正是读者点“仍要打开”的那一步。
+      - 批准之后外壳一启动（界面和 `--cli` 都算，在调用任何 python 之前）就递归去掉自己包上的隔离属性（`QuarantineStripper`，`removexattr`、不调 shell，
+        先里面最后包本身，中途失败下次再试）：实测 35144 个文件 0.84 秒、只发生一次。用标志位模拟“已批准”时，包里的 python 不去属性也能跑（syspolicyd 按包记了来源），
+        但真实的批准记在 syspolicyd 的库里、各版本对包内嵌套代码和 launchd 拉起的进程处理不同，去掉之后就不依赖这些细节。包不可写（别的管理员装的）时只记日志、照常运行。
+      - 带隔离属性、没被 Finder 挪过的 app 打开时，系统把它放到 `/private/var/folders/…/AppTranslocation/<UUID>/d/` 下的只读随机路径里运行（App Translocation）；
+        从 DMG 里直接打开也在只读卷上。这时写进 LaunchAgent plist 和命令行工具的 python 路径过后就失效，所以外壳（路径 + `SecTranslocateIsTranslocatedURL`、
+        DiskArbitration 的 “Disk Image”）认出这三种情况（随机化 / DMG / 只读卷）时不许启动、重启服务和装命令行工具（停止照常），主窗口只提示先拖进“应用程序”再打开。
+        从挂载的 DMG 上实测拒绝、没写 plist；真正的路径随机化没实测（要让 LaunchServices 打开带隔离属性的 app，会弹框），靠单元测试和系统接口可用性。
+    - **打包**（`packaging/macos/build.py`，只用标准库，系统 python3 3.9 起都能跑）：`swift build -c release --arch arm64` → 组装 .app（Info.plist 模板填版本，
+      `CFBundleShortVersionString` 只能是点分数字，完整版本另存 `TSKernelVersion`；图标由 `make_icon.swift` 画）→ 在临时目录拷一份源码 `uv build --wheel`
+      （工作区不留 build/、egg-info）→ `uv python install 3.12` 拷进 `Resources/python`（`uv python find` 要加 `--managed-python`、去掉 VIRTUAL_ENV，否则返回开发 .venv 的 python）
+      → `uv pip install --link-mode copy -r requirements.lock` + 内核 wheel → 入口脚本改成按自身位置找 python3（uv 写的是构建机绝对路径，app 挪位置就坏）→ 精简 60.7 MB
+      （libpython 动态库、pandas/tests、pip、tcl/tk、头文件……）→ `compileall --invalidation-mode unchecked-hash`（运行时不按 mtime 校验、不往 app 里写 .pyc，写了会破坏签名封条；
+      外壳和 plist 另带 `PYTHONDONTWRITEBYTECODE=1`）→ 每个内层 Mach-O（124 个）和整个 .app `codesign --sign -`（不加 hardened runtime：ad-hoc 下会触发库校验问题）
+      → `--dmg`（UDZO，带 /Applications 快捷方式）→ `--smoke`（临时 HOME 下 appinfo → init → `tsen scope`、导入网页 / App、核对包元数据版本，挪到带空格的路径再跑，
+      最后核对签名仍完好）。体积：CPython 68 MB → 装好依赖 211 MB → 精简后再 compileall（.pyc 约 +80 MB）→ **app 约 247 MB、DMG 89 MB**（0.2.0）。
+      有缓存时不带选项约 20 秒，`--smoke` 另加约 10 秒，`--dmg` 另加 40 多秒（`--dmg --smoke` 合计约 75 秒，2026-12-12 实测）。
+    - **版本号只有一个来源**：`src/tickersentinel/__init__.py` 的 `__version__`；pyproject `dynamic = ["version"]`，build.py、Info.plist、DMG 文件名、外壳的检查更新
+      （PEP 440 的 a / b / rc 按预发布比较）都取它，`tests/test_version.py` 守着；release.yml 核对标签。
+    - **Swift 工程**：SwiftPM（`swift-tools-version:5.9`、语言模式 5、`macOS(.v14)`、无第三方包），只用命令行工具就能编译。`TickerSentinelCore` 是纯逻辑（appinfo 解析、
+      plist、状态归纳、版本比较、命令行参数、文案表），不 import AppKit / SwiftUI / WebKit，测试守着；界面和系统调用在 `TickerSentinel`。本机只有命令行工具
+      （Swift 6.4），没有 XCTest，测试用 Swift Testing（`import Testing`）；本机的命令沙盒会间歇性挡住它的宏插件（“plugin for module 'TestingMacros' not found”），
+      关掉沙盒重跑即可，不是代码问题。GitHub 的 macos-15 runner 默认 Xcode 16.4（Swift 6.1），镜像里还有 16.0（Swift 6.0）到 26.x：CI 在默认和 16.0 上各编一遍，
+      守住“Swift 6.0 能编”（6.1 起才有的写法，例如参数列表末尾的逗号，在 16.0 上会报错）；macOS 15+ 的 API 一律 `if #available`。
+      外壳的无界面子命令 `TickerSentinel --cli <status|start|stop|restart|init|appinfo|service-plist|install-cli> [--home DIR]` 给测试和脚本用。
+    - **worktree 保护**：worktree 里的代码也不许读写正式数据目录（和项目文件夹、别的 worktree 一样对待；`paths.production_home`：正式 LaunchAgent plist 里的
+      `TICKERSENTINEL_HOME`，读不到时平台默认的 app HOME），`tsen init / migrate` 的目标也查；`tsen sandbox` 默认从它拷（见下一条），`--from DIR` 指定别处
+      （源目录没有 config.local/ 时，它的 config/ 拷成副本的 config.local/）。
+    - **正式运行迁进 app（2026-12-12）**：作者用 `tsen migrate` 把项目文件夹的 `.env`、`config.local/`、`data/` 搬进 app 的数据目录（逐表核对一致），
+      之后正式运行只在那里、由 launchd 托管；项目文件夹（主检出）只放代码，它的 `data/` 停在这一天、只当备份。开发流程跟着改：
+      - `tsen sandbox` 的默认来源改成正式数据目录（正式 plist 里的 HOME 优先：在 app 里换过数据文件夹也跟得上），那里有主库就从它拷，没有才退回项目文件夹；
+        输出开头写明来源（app 的数据目录 / 项目文件夹 / `--from`）；两边都有主库时以 app 的为准，并提示项目文件夹的数据已不再更新（带它主库的最后修改时间）。
+        以前默认拷项目文件夹，迁移之后拷到的就是停在 12-12 的旧数据。
+      - 看运行状况只读：`logs/tsen.log`、`logs/launchd.log`、`sqlite3 -readonly "<数据目录>/data/tickersentinel.sqlite3"`、外壳的 `--cli status`。实测（系统自带的
+        sqlite3 3.54）：`-readonly` 拒绝写语句；两个库是 WAL，盯盘在跑时直接能读，盯盘停着（`-wal` / `-shm` 已随最后一个连接删掉）时 `-readonly` 打不开
+        （“unable to open database file”），没人在写，拷出来再看；Python 的 `mode=ro` 这时能打开，但会在库旁边建出 `-wal` / `-shm`（不改数据）。
+      - `tsen export` 对着 app 的数据目录跑：export 只读打开两个库（`main_table` 用 `mode=ro`、`BarStore.open_readonly`），不写库；但默认输出在数据目录的
+        `data/export/`，所以要带 `--out`。用 app 装的命令行工具，或在项目文件夹里 `TICKERSENTINEL_HOME=<app 数据目录> .venv/bin/tsen export …`
+        （代码不是来自 worktree 时 `worktree.protect` 什么都不做；worktree 里会拒绝）。
+      - 上线：worktree 里开发、用快照测 → 合回 dev → 项目文件夹里 `build.py --install`（`Installer`）：冒烟通过后 ditto 到 `/Applications` 下的临时名、
+        `codesign --verify --deep --strict` → 关掉开着的窗口 → 服务在跑就用旧 app 的 `--cli stop` → 两次 rename 对换（直接 ditto 到已有的 app 上是合并拷贝，
+        旧版里删掉的文件会留下、签名封条坏掉）→ 新 app 的 `--cli start`、等 `--cli status` 报运行中 → 删旧版；新版起不来就换回旧版并重启。只动正式 label
+        （去掉终端里的 `TSEN_LAUNCHD_LABEL` 等）、worktree 里拒绝。测试：`tests/test_build_install.py`（假的 launchctl / 外壳）；另在临时目录 + 测试 label 下
+        对真 launchd 跑过首次安装、带服务升级（约 13 秒，新 pid、Program 指向新 app）、停止。
+      - 命令行工具：作者的 `~/.local/bin/tsen` 原来是指向项目文件夹 `.venv` 的软链接（照 README 建的），迁移之后读写的是项目文件夹里的旧数据；app 不覆盖别人的文件，
+        要先删掉再在菜单里装。在项目文件夹里跑 `tsen run` / `tsen web` 会和 app 重复推送（同一个飞书会话）、抢 8765 端口。
+      - 保护（`production_guard.py`，cli.main 里在 worktree 保护之后查；`.venv/bin/tsen`、`python -m tickersentinel`、指向它们的软链接都走 cli.main）：
+        只在代码来自源码检出、又不是 worktree 时查（是不是 worktree 和 worktree.protect 一样用 `worktree.main_checkout`：子模块、没有 .git 的源码包都算项目文件夹；
+        worktree 不连飞书；app 自带的 Python、uv tool 非 editable 安装用的就是正式库，交给 runlock）。“正式服务在跑” = `paths.production_home()` 的 data/ 下、
+        或正式配置的 storage.sqlite_path（按正式数据目录 .env 的 TICKERSENTINEL_SETTINGS 找 settings.yaml，只读、不写进本进程环境）旁边有被持着的 `*.run.lock`
+        （`runlock.is_locked`，只读探测，正式服务正好同时启动时它重试 1 秒、撞不掉；不调 launchctl；这个进程自己的库就是正式库时跳过，同一个库由 runlock 报“已经在运行”）。`tsen run` 拒绝（两个库互不知道对方的冷却，每条异动推两遍），
+        `TICKERSENTINEL_ALLOW_SECOND_RUN=1` 放行、只提醒；`tsen web` 只提醒（端口上已经是 app 的网页时它只会打开那个网页，那是正式数据）。
+        其余命令（`brief --send` 之类一次性的推送）不查。测试：`tests/test_production_guard.py`。
+    - **CI 与发布**：`.github/workflows/macos.yml`（改了 packaging/macos/、src/、config/、pyproject 等才跑；单独一个文件，路径过滤不影响 ci.yml 的 ruff + pytest）：
+      macos-15 上 swift build + swift test，默认 Xcode 那一路再 `build.py --smoke`。`.github/workflows/release.yml`（推 `v*` 标签或手动触发）：核对标签 == `__version__`
+      → `build.py --clean --dmg --smoke` → 上传 DMG 与 .sha256 构件 → 是标签时 `gh release create`（a / b / rc 标成预发布）。标签和 main 只由作者推。
+    - **审查修复（2026-12-12，外壳与打包）**：
+      - 状态归纳先看运行状态再看配置：服务在跑时 appinfo 读配置失败只在窗口顶部提示（网页照常、“重启”拒绝），配置读不通时沿用上次读通的网页端口；
+        `/api/status` 另报网页进程的 `pid`、`home`、`version`、`executable`，外壳按文件身份比 home，端口上是别的数据文件夹的 tickersentinel 时显示“端口被占用”、
+        不把别人的网页嵌进窗口（以前判成“在别处运行”或“心跳过期”，三个按钮全灰）；launchctl print 的 environment 里 HOME 不同就是“在别的数据文件夹运行”，启动 / 重启拒绝；
+        `--home` + 正式 label 时启动 / 停止 / 重启一律拒绝（以前会把常驻 LaunchAgent 改成指向临时目录）。
+      - app 里的 python 原来会加载用户 site-packages（实测 `~/.local/lib/python3.12/site-packages` 里的假 yaml 让 appinfo 报错），命令行工具还继承终端的 PYTHONPATH、
+        `python -m` 把当前目录放进 sys.path：`KernelEnvironment.fixed` 加 `PYTHONNOUSERSITE=1`、`PYTHONSAFEPATH=1`（plist、外壳的子进程、`~/.local/bin/tsen` 共用），
+        包装脚本先 unset 终端带来的 Python 变量和 `TICKERSENTINEL_*`；冒烟改用同一套环境，并放两个一导入就抛错的假包（user site 的 yaml、工作目录的 calendar.py）。
+      - 没停盯盘就替换 app：服务进程的 python 文件身份 / 版本和 app 包里的对不上时提示“盯盘还在跑旧版本”、给“重启盯盘”；“有新版本”对话框写明先“停止盯盘并退出”。
+      - 刷新排队（不再丢掉操作之后的强制刷新）；换数据文件夹时重写已装的命令行工具，选到“文稿”等 TCC 保护的位置时提醒；网页内容进程崩溃 1 分钟内第三次起不再自动重载；
+        Core 里给界面的错误过 L()，语言设置另写 app 的 AppleLanguages（系统菜单下次打开时跟着换）。
+      - build.py：在 `.build-app/stage/` 组装、签名、冒烟，全部通过才换进 dist/；DMG 在冒烟之后、`hdiutil create` 失败重试 5 次、先写临时文件；
+        `tests/test_requirements_lock.py` 核对锁满足 pyproject 的主依赖和 web / feishu extra（`uv pip check` 不看 extra）；macos.yml 的 push 只对分支（推标签不再重复跑）。
+    - **还没做 / 残留**（TODO.md「macOS app」）：界面没有人工逐项点过；真实的“下载 → 仍要打开”流程没走过（要输密码，用标志位模拟的）；Intel 版、Windows、公证都不做；锁文件不带 hash；
+      `hdiutil` 在 macOS 27 上提示弃用；CI 上 `uv python install 3.12` 没钉补丁版本。
+      首次设置里填密钥、文案让人手改 settings.yaml / .env 这两条，2026-12-13 由设置界面与首次向导解决（决策 26）。
+
+26. **app 内设置与首次向导**（`settings_schema.py`、`settings_store.py`、`secrets_store.py`、`checks.py`、`setup_server.py`、`setup_state.py`、
+    `web/pages/{settings,holdings,setup,feishu_bind}.py` 和对应的 `*_data.py`、`packaging/macos/Sources/TickerSentinelCore/SetupMode.swift`；
+    2026-12-12 作者要求：把手改 settings.yaml / .env 的事挪进 app 的设置界面，新用户第一次打开有向导，重点是交互逻辑）：
+    - **问题**：决策 25 的首次设置到“建好数据文件夹”就结束，接着让读者去改 settings.yaml、assets.yaml 和隐藏文件 `.env`（外壳的文案还把 .env 说成在 config/ 里）；
+      模型、推送、密钥、持仓、端口没有一项能在界面里改；只改 settings.yaml 不重启时一分钟内会收到一条“⚠️ 出错：要重启”的推送；飞书接入要手抄 chat_id，
+      LM Studio 的模型要手写 id；测连接只能跑 `tsen check`；配置写坏了只能自己打开文件夹修。
+    - **作者的选择（2026-12-12，设计稿 4 个取舍都选了推荐项，另加三点：API 优先、最小视觉规范、页面知道自己在 app 里）**：
+      1. **网页 + 设置模式**：设置、持仓、首次向导、配置修复都做在内核的网页里，外壳只留欢迎页的“新建 / 导入”（那一步之前内核没有地方放配置）。
+         没选原生 SwiftUI 表单：要在 Swift 里把每个字段、校验、测连接再写一遍（违背“外壳不写业务逻辑”），源码 / 命令行用户也用不上；网页已经有 token、
+         中英文、确认写入、撤销（/tune）的先例。**API 优先**：每页的内容都由 JSON 接口给，页面脚本只渲染和收集输入，以后换外观或换原生界面接口照用。
+      2. **能热更新的立即生效**（大模型、简报 / 汇总时间……），其余在页面顶部出横幅“N 项改动要重启盯盘才生效［现在重启］”，不再推“要重启”的提醒。
+      3. **向导包含“我的股票”**，每只可选“找联动”（预览后确认），最后一步才启动盯盘（免得示例的 LITE + console 先跑起来）。
+      4. **持仓页这一轮一起做**（加 / 删 / 找联动 / 撤销，复用 ScopeEditor）。
+      5. 没问作者、自己定的：**密钥仍放数据目录的 `.env`，不进钥匙串（Keychain）**：临时签名的 app 每次更新 cdhash 都变，launchd 拉起的服务读钥匙串会反复弹授权框，
+         无人值守时直接失败；命令行、`tsen export`、`tsen sandbox` 也都读 .env。页面从不回显密钥。
+    - **内核底座**（第 1 段）：
+      - `settings_schema.FIELDS`：哪些 settings.yaml 字段进界面（分组、类型、中文说明、`apply: hot | restart`、`tier: common | advanced`、取值范围、依赖的 .env 键）；
+        纯数据、只 import 标准库，默认值一律取 config.py 的 pydantic 默认；每个 key 都是 Settings 里真实存在的路径（`tests/test_settings_schema.py`）。
+        不进界面的：storage.*、web.host / enabled、已废弃 / 占位字段、log_level、Telegram；警报阈值走灵敏度页，持仓与主题走 ScopeEditor。
+      - `settings_store.SettingsEditor`（和 ScopeEditor 同构，只写 settings.yaml）：目标是 `settings.paths[0]`（尊重 TICKERSENTINEL_SETTINGS）；一律按**磁盘上**的文件改
+        （内存里的 Settings 可能带 worktree 的运行时覆盖，绝不能写回去）；plan → 改前 / 改后，ruamel 往返保留注释、已有的键原地改、没有的按层级补，
+        缩进按原文估（`_guess_indent`：4 空格的文件改一项只动那一行，2026-12-13 复查 D3）；写进临时目录和 assets / themes 整套加载验证；
+        commit：预览模式拒绝 → flock → 核对文件指纹 → 备份到 `data/settings_history/` → 原子写 → 再验证（失败还原），只留最近 30 次；undo 只撤最近一次。
+        `llm_patch` 按档案类型自动补字段（LM Studio 的 `reasoning_effort: none`、OpenAI 推理模型的 `max_completion_tokens`、`api_key_env`）：
+        自动补的变量名撞上 `.env` 里已有用途的键（`ENV_KEYS`，例如档案叫 anthropic 的兼容服务）或别的档案写明的名字时改用 `LLM_<名>_API_KEY`、再撞加序号
+        （2026-12-13 复查 S1：原来会覆盖 ANTHROPIC_API_KEY，不填新 key 时还把它当 Bearer 发给第三方）。
+      - `secrets_store.EnvFile`：只认 `ENV_KEYS` 列出的键和档案的密钥名；`status()` 对密钥只给“填没填 + 末 4 位”（长度 ≥ 12 才给），非密钥（会话 id、联系邮箱、open_id）给值；
+        写入保留其余所有行（注释、顺序、`export ` 前缀、不认识的键），写完用 python-dotenv 读回核对，原子写、结果权限 600、目录 flock、**不留任何备份**
+        （备份就是一份明文密钥）。“联系邮箱”一项同时写 SEC_EDGAR_USER_AGENT 和 BLS_USER_AGENT。worktree / migrate 写 TICKERSENTINEL_SETTINGS 也走它。
+      - `checks.run_checks`：`tsen check` 原来 200 行 print 拆成按组（basics / prices / news / events / fed / llm / notify / secrets）返回的 `Check`，CLI 只渲染（退出码不变），
+        网页、向导复用；每一项单独兜错、单独限时。`probe_*`：设置界面“测试连接”用候选值临时建数据源 / 供应商、用完就关，错误信息里的密钥换成 ***；
+        `probe_lmstudio` 只列模型（装没装、开没开、有哪些、哪个已加载），不加载、不启动。
+      - **热应用**（`App.apply_settings`，`maybe_reload_scope` 和设置页共用）：比较运行中的设置和新读到的，标 hot 的原地改共享 Settings 的叶子（很多模块存的是子对象，
+        原地改才看得到）；`llm.providers / tasks` 整块换后 `LLMClient.reconfigure`（配置没变的档案沿用旧对象；换下来的等手上的调用、包括体检的 `health()` 结束再关，
+        2026-12-13 复查 R4）；定时任务交给 `Planner.reschedule`（今天已发过的改到更晚不再发第二份；事件汇总另在 `send_event_digest` 开头查“今天已发或已检查过”，
+        复查 R1：生成中途把时间改晚会推两份）；其余记进 `App.pending_restart`（每次按“运行中 vs 磁盘”重算，改回原值就消失），进心跳和 `/api/status` 的 `restart_required`。
+        .env 也在监视范围里：大模型档案读的密钥热应用（换了档案时 `_sync_llm_env` 把新档案要的、进程里还没有的密钥补进环境，shell 里 export 的不覆盖，复查 R2），
+        其余键记 `env:<KEY>` 待重启。设置页在同一进程里写完调 `after_settings_write`（热应用并记下写后的文件签名，下一分钟的 maybe_reload_scope 不再处理一遍）。
+      - **hot**：涨跌颜色、读者画像、简报长度、归因开关与联网检索、对话开关、异动附宏观快照、所有简报 / 事件汇总的开关和时间、大模型档案与任务链（含它们的密钥）。
+        **要重启**：时区、推送渠道与飞书、数据源（含首尔 Naver、宏观快照、议息概率）、盯盘参数、网页端口、分钟线、事件刷新时刻、其余 .env 键。拿不准的一律标 restart。
+    - **网页**（第 2–4 段；导航：总览、异动、简报、日历、宏观、持仓、灵敏度、设置，`/setup` 不进导航）：
+      - `/settings`：通用 / 大模型 / 推送 / 数据源 / 定时任务 / 盯盘 / 高级七组，每个字段显示磁盘上的值、默认值、（嵌入模式）运行中的值；保存先 plan，确认框列改前 → 改后
+        和哪些要重启，再 save（带 expect_base，先写 .env 再写 settings.yaml）；可撤销最近一次（密钥没有历史）。大模型是档案卡片 + 每个任务的顺序；
+        LM Studio 探测下拉选模型；每个 key 有“测试”（大模型放后台任务轮询，可能要加载模型、几分钟）；体检按组逐组跑。全局横幅“N 项要重启［现在重启］”：
+        在 app 里经 JS 桥重启，遮罩等服务回来；不在 app 里提示重启 `tsen run`。
+      - `/holdings`：持仓、只盯盘资产、主题；查代码（Yahoo 批量报价，名字 / 交易所 / 类别 / 能不能加）→“找联动”（= `tsen scope add` 的 propose + 回放预览，后台任务、
+        一次一个、可取消）或“直接添加”（同样用 Proposal 表达）→ 勾选候选 → 确认；删除、撤销。写入只经 `ScopeEditor.commit`，嵌入模式随即 `apply_scope`；
+        方案存在服务器（30 分钟过期），前端只回传编号和指纹。
+      - `/setup`（首次向导）：基本（语言、时区、涨跌颜色）→ 我的股票（复用 /holdings 的接口）→ 大模型（LM Studio / Claude / OpenAI / 先不用）→ 推送（只在 app 里看 / 飞书绑定）
+        → 数据源（联系邮箱、Finnhub、Alpaca，有首尔持仓时 OpenDART）→ 检查并启动（逐组体检，红的链回那一步；“启动盯盘”）。每一步可跳过、可前后跳；
+        进度在 `HOME/data/setup.json`（`setup_state.py`），各步完成到什么程度不另存、从磁盘配置现推（`setup_data.py`）。“基本”这一步点过保存就记 `confirmed`
+        （复查 U7：时区本来就是示例的 America/New_York 的读者，这一步原来永远不算完成）。在普通浏览器、嵌入网页里也能打开重走。
+      - 飞书绑定（向导第 4 步和设置页推送组共用，`feishu_bind.py`）：左边是飞书后台要做的事（带直达链接，Lark 换域名）；贴 App ID / Secret → 建长连接
+        （**不直接用 lark_oapi.ws.Client**，走 notify/feishu.py 的那一套，决策 8）→ 读者在飞书里给机器人发一句话 → 页面显示会话类型和发送人 → 读者点确认才写
+        FEISHU_CHAT_ID（单聊时连同 FEISHU_OWNER_OPEN_ID，已有的不覆盖）和 `notify.provider: feishu`。嵌入模式里推送渠道就是同一个 App ID 时挂一次性监听、不开第二条连接；
+        别的 App ID 或进程里已有长连接时 409（SDK 一个进程只能一条）；设置模式 / 单独运行的网页里同一数据目录的 tsen run 正用同一个 App ID 时也 409（复查 R3：两条连接抢消息）。
+        临时连接 5 分钟没收到消息自动关。群聊不自动记主人：说明指向“设置 → 推送 → 飞书主人 open_id”，或先用单聊绑定一次（复查 U3：tsen run 先按 chat_id 过滤，
+        “在单聊里给机器人发一句话”到不了记主人那一步，所以不这样写）。
+      - `/setup/repair`（配置修复页，`repair_data.py`，配置读不通也能用）：appinfo 同款的一行错误 + 完整报错、猜出是哪个文件；三个办法：撤销最近一次
+        （settings_history 或 scope_history，那之后文件又被改过就拒绝）、直接编辑 settings.yaml / assets.yaml / themes/*.yaml 的原文（整套加载验证通过才原子写，
+        核对打开时的指纹、被别处改过 409，备份进 settings_history；改 assets / themes 时先拿 scope_history 的锁再拿 settings_history 的锁（复查 D2，固定顺序不死锁）；
+        符号链接写进它指向的文件（复查 S2））、打开配置文件夹。页面每 3 秒重新诊断一次（有没保存的输入时不查），读得通后换上磁盘上的新文本并给下一步：
+        向导没走完回 /setup，在 app 里给“启动盯盘”“打开设置”（复查 E1：在编辑器里修好后页面原来一直显示旧报错）。
+      - 视觉：`static/css/ui.css` 一份最小的组件规范（按钮、表单、卡片、提示条……，颜色只用 app.css 的变量，深色模式跟着变），四个新页面共用。
+      - 页面认出自己在 app 里：UA 带 `TickerSentinelApp/` 或 cookie `tsen_shell=1`（`web/common.in_app`，`<html data-shell="app">`），才显示“现在重启”“启动盯盘”
+        “打开配置文件夹”这类按钮，经 JS 桥 `tsen.native.call(...)` 交给外壳；在普通浏览器里退化成文字提示。
+    - **设置模式网页**（`setup_server.py`，也是 `tsen web --setup`）：盯盘没跑时也能用的那部分网页。不建 App、不跑定时任务、不连飞书（绑定流程除外）、不写主库
+      （WebContext mode = "setup"，内存库）；只开设置 / 持仓 / 向导三页，其余重定向到 /setup（`web/setup_gate.py`）；**配置读不通也能起来**，这时除了修复页都重定向到
+      /setup/repair（接口 409 + `{"repair": true}`）。每个请求前文件改过就整套重读，.env 的改动写进本进程环境。体检按需建 `App(dry_run=True)`（和 tsen check 一样），
+      闲置 60 秒关；持仓页出方案要的行情源按需建、用完关。模块顶层只 import 标准库（像 appinfo 一样），ready 行约 0.4 秒。只听 127.0.0.1、随机端口；stdout 第一行
+      `{"event":"ready","port","pid","url"}`（起不来一行 error、退出码 1）；`--parent-pid` 每 2 秒看父进程，没了就退出。保存时盯盘没在跑说“启动盯盘后生效”；
+      同一数据目录的 tsen run 在跑（端口冲突那种情况）说“重启盯盘后生效”（`/api/settings` 的 `service_running`，复查 U2 / E2）。
+      appinfo 加 `setup` 字段（`"pending"` / `"done"`，schema 不升、缺省当 done）：只有 `tsen init` 这一次从示例拷出 config/ 时写 pending；`tsen migrate` 只在
+      现在生效的配置和源目录在用的那份一模一样时标完成，否则留 pending 并在输出里说明（复查 D1：原来 config/ 被跳过时也标成完成，向导就不出来了）。
+    - **外壳**（第 5 段，`TickerSentinelCore/SetupMode.swift` 纯逻辑有测试，`TickerSentinel/SetupServer.swift` 管子进程）：外壳仍不写业务逻辑，只决定“窗口里装哪个网页”。
+      `WindowRoute.decide`：运行中 → 正式网页（点了“盯盘设置…”到 /settings）；向导没走完、服务停着 → 设置模式网页的 /setup；配置有错 → /setup/repair；
+      端口冲突 → /settings#advanced（上方原生提示条；服务其实在跑时提示改端口、保存、再重启盯盘，并给［重启盯盘］，复查 U2）；导入之后装一次 /setup#finish。
+      设置模式进程是外壳的子进程（不进 launchd），SIGTERM 停、app 退出时同步停、外壳崩溃靠 `--parent-pid`。JS 桥只开四个动作（start、restart、openDataFolder、chooseFolder），
+      只收主框架、窗口里现在那个本机端口的消息；回复由外壳 `evaluateJavaScript(window.tsenNativeReply(...))`，id 和结果都过 JSONSerialization。
+      菜单栏和应用菜单加“盯盘设置…”（⌘⇧,）；app 自己的设置窗口顶部指向它。改了网页端口：`ServicePortMemory` 记住“这个服务进程在哪个端口上回答”，
+      同一个进程还在跑就沿用它，重启过才用配置里的新端口；正式网页加载失败后状态变成运行中时自动再加载（复查 U1：原来改端口后窗口失联、重启也不恢复）。
+      细节见 docs/macos-app.md §4.1、§4.2。
+    - **文案**：外壳、README、对话（/macro 关着、对话关着、没有可用模型）、`/scope` 的说明、端口被占的启动消息都先指向设置界面（“设置 → 数据源 / 大模型”“持仓页”
+      “盯盘设置… → 高级 → 网页端口”），命令行的配置项留在括号里给源码用户。
+    - **安全**：写接口照旧要 token、Host 白名单；密钥只出现在请求体里，不进响应、日志、错误说明（探针结果过 `scrub`）；预览模式（`tsen web --preview`）的写接口一律 409；
+      每个响应加 `X-Frame-Options: DENY` 和 `Content-Security-Policy: frame-ancestors 'none'`（复查 S3：本机网页能被别的网站用 iframe 嵌入做点击劫持），被拒的 400 / 403 也带。
+    - **验证**：离线测试 1322 → 1602（新增 test_settings_schema / settings_store / secrets_store / checks / settings_apply / web_settings / web_holdings / setup_server /
+      web_setup / feishu_bind），Swift 82 → 116；`build.py --smoke` 通过（app 248.7 MB）。第 2–4 段的页面在浏览器里看过（分组、保存确认、密钥末 4 位、.env 600、深色模式、
+      英文界面）。打好的 app 在临时数据目录 + 测试 label（正式服务全程在跑、没碰）下人工走过一遍：init → 端口 8765 被正式服务占着 → 窗口装 /settings#advanced → 改端口
+      → 自动进向导 → 加 MU → 启动盯盘 → 总览；菜单“盯盘设置…”；页面横幅“现在重启”；停止；配置写坏 → 修复页。这一遍发现两处（在编辑器里修好后修复页一直显示旧报错、
+      设置模式的保存确认说“要重启”），连同四路审查的 18 条在第 6 段修完（各条见上文的“复查”）。
+    - **没验证 / 残留**（TODO.md「设置界面与首次向导」）：真实飞书里的绑定流程（只用假 binder / 假 channel 测过，worktree 里飞书默认被挡）、飞书后台的直达链接路径；
+      Xcode 16.0（Swift 6.0）编译；手工没点过的：导入 → /setup#finish、修复页的原文编辑、app 窗口里的英文界面和深色模式，以及第 6 段改的外壳行为（改端口 → 重启、
+      端口冲突时的［重启盯盘］、修复页自己跟上）。英文界面下内核生成的动态文字（体检的标题 / 说明、SettingsError / EnvError、scope 的方案说明）仍是中文。
+      体检的 events 组会真的刷新一次事件日历（嵌入 / 单独运行时写进正式库）；`probe_dart` 查当天全市场 list.json，没联网核实。设置页“测试”只把当前档案交给 `llm_patch`，
+      两个档案名折成同一个变量名时测试读的变量名可能和保存时不同；app 关着时改了端口、服务没重启，再打开 app 显示没响应，点“重启”恢复。
 
 ## 模块与数据流（详细说明）
 
@@ -896,8 +1188,23 @@ CLAUDE.md 的「架构」是简图；这里是每个文件更细的说明和完�
 src/tickersentinel/
 ├── cli.py / __main__.py     命令行：run / brief / events / tick / replay / check / ask / macro / assets / web / bars /
 │                            scope（show、suggest、add、remove、undo、check、tune、prompt）/
-│                            feishu（setup、test、calendar-setup、bitable-setup、sync）
-├── app.py                   组装所有模块；常驻运行入口；监控范围热更新（apply_scope / maybe_reload_scope）、心跳（write_heartbeat）、
+│                            feishu（setup、test、calendar-setup、bitable-setup、sync）/ init / migrate / sandbox；
+│                            web --setup 在读配置之前分流到 setup_server（配置读不通也能起来）；check 只渲染 checks.run_checks 的结果
+├── paths.py                 数据目录（HOME）解析：TICKERSENTINEL_HOME > 源码检出 > 平台默认（app_home_default）；logs_dir / log_file、
+│                            example_config_dir（包里的 example_config/ 优先）、按文件身份比较路径的 is_within / same_path（只用标准库，决策 25）
+├── home.py                  tsen init（建 config/、.env、data/、logs/，从不覆盖）/ tsen migrate --from（只读源目录、库按快照拷），决策 25
+├── appinfo.py               python -m tickersentinel.appinfo：给 macOS 外壳的一行 JSON（版本、HOME、是否初始化、配置错误、网页端口、
+│                            是否在运行、首次向导 setup: pending / done），只 import 轻量模块（决策 25、26）
+├── settings_schema.py       设置字段表 FIELDS：哪些 settings.yaml 字段进设置界面、分组、说明、apply = hot / restart（纯数据，决策 26）
+├── settings_store.py        SettingsEditor：settings.yaml 的 plan / commit / undo（ruamel 保留注释、指纹、flock、data/settings_history/）；
+│                            llm_patch（档案按类型自动补字段、密钥变量名避开已有用途的键）
+├── secrets_store.py         .env 的读写：ENV_KEYS、EnvFile（只给填没填 + 末 4 位、原子写、600、不留备份）、apply_to_process
+├── checks.py                结构化体检 run_checks（tsen check、设置页、向导共用）和“测试连接”的探针 probe_*（候选值临时建、密钥清洗）
+├── setup_server.py          设置模式网页（python -m tickersentinel.setup_server / tsen web --setup）：不建 App、内存库、随机端口、
+│                            stdout 一行 ready JSON、--parent-pid；配置读不通也能起来（决策 26）
+├── setup_state.py           首次向导的进度 HOME/data/setup.json（只用标准库，appinfo 读它）
+├── app.py                   组装所有模块；常驻运行入口；监控范围热更新（apply_scope / maybe_reload_scope）、设置的热应用与待重启
+│                            （apply_settings / after_settings_write / pending_restart，.env 的改动 reload_env）、心跳（write_heartbeat）、
 │                            飞书同步的挂钩（见数据流）
 ├── config.py                settings.yaml + assets.yaml（资产清单与警报标准，merge_assets）+ themes/*.yaml（板块联动，merge_themes）
 │                            + .env → pydantic 模型（写错字段名会直接报错）；Settings.rules_for(symbol) = 按资产的检测参数；
@@ -909,7 +1216,7 @@ src/tickersentinel/
 │                            推送记录（messages，网页消息流读它，决策 20）、飞书同步映射（feishu_calendar_events、feishu_bitable_rows）、
 │                            kv（含 feishu:* 键：日历 / 表格 ID、用户的 open_id、共享标记、日历“代数” feishu:calendar_gen:*）；
 │                            in_memory_copy 供 tsen ask / tsen web --preview 预览
-├── barstore.py              本地分钟线库（单独的 data/bars.sqlite3）：1 分钟线、超期压成 5 分钟线、财政部收益率曲线（决策 21）
+├── barstore.py              本地分钟线库（单独的 data/bars.sqlite3）：1 分钟线、（可选）超期压成 5 分钟线、财政部收益率曲线（决策 21）
 ├── fedwatch.py              议息概率的纯函数：ZQ 合约代码、按 CME FedWatch 的方法算每次会议的会前 / 会后利率、二叉树、
 │                            刚开完会时反推实际变动（决策 23）
 ├── sources/                 所有网络调用都在这里；失败抛 SourceError
@@ -957,14 +1264,18 @@ src/tickersentinel/
 ├── web/                     本机网页（决策 20）：context.py（WebContext）、factory.py（create_app）、security.py（只限本机）、
 │                            common.py（模板、过滤器、运行状态、static() 带版本号的静态文件网址）、markdown.py、
 │                            server.py（嵌入 tsen run / 单独运行 tsen web）、pages/（overview 总览、alerts 异动、briefs 简报存档、
-│                            calendar 日历、macro 宏观、fed 宏观页的议息卡片、tune 灵敏度、chat 网页提问）、
+│                            calendar 日历、macro 宏观、fed 宏观页的议息卡片、tune 灵敏度、chat 网页提问、settings 设置、holdings 持仓、
+│                            setup 首次向导与配置修复、feishu_bind 飞书绑定；决策 26）、setup_gate.py（设置模式的路由闸门）、
+│                            settings_data.py / holdings_data.py / setup_data.py / repair_data.py（设置、持仓、向导、配置修复页的数据）、
 │                            overview_feed.py / overview_panels.py（总览的消息流与看板）、
 │                            briefs_data.py（简报存档：briefs 表 + messages 表合并去重、筛选、分页）、
 │                            tune_data.py（灵敏度页的总表：阈值、来源、日波动与几倍 σ、近 7 / 30 天条数）、
 │                            tune_jobs.py（回放对比的后台任务：单独线程 + 单独事件循环，一次一个，超时 300 秒）、
 │                            alerts_data.py / alerts_chart.py（异动列表与详情的数据、走势图）、calendar_view.py（日历页的数据）、
 │                            macro_data.py（宏观页的数据：较起点的变化、z 值排行、对比、小走势线、收益率曲线行）、
-│                            templates/、static/（css、js、vendor 里的 htmx 与图表库）
+│                            i18n.py / i18n_en.py（中英文界面：语言选择、词表）、alert_text.py / event_text.py（触发说明、事件标题的英文版）、
+│                            templates/、static/（css、js、vendor 里的 htmx 与图表库；js/i18n.en.js 是脚本的英文词表；css/ui.css 是
+│                            设置界面几页共用的组件规范）
 ├── feishu/                  飞书日历与多维表格同步（推送 / 收消息在 notify/feishu.py）
 │   ├── client.py            开放平台接口薄封装（lark-oapi 类型化请求）+ 错误码 → 中文处理建议；find_user_open_id
 │   ├── calendar_sync.py     events 表 → 应用自建的飞书日历
@@ -973,6 +1284,25 @@ src/tickersentinel/
 └── jobs/                    monitor.py 全天候检测（按钟分组，prepare_context 供回放共用）、scheduler.py 日程规划、
                              collect.py（分钟线采集：每 2 分钟增量补库，新代码后台补历史）、
                              replay.py 按段回放、calibrate.py（tsen assets：阈值换算成几倍 σ）、merge.py（同主题合并推送）
+
+setup.py / MANIFEST.in       打 wheel 时把 config/ 和 .env.example 拷成包里的 tickersentinel/example_config/（决策 25）
+packaging/                   发布目标（决策 25；packaging/README.md 写怎么打、怎么发布）
+└── macos/
+    ├── Package.swift        SwiftPM（tools 5.9、语言模式 5、macOS 14、无第三方包），命令行工具就能编译
+    ├── Sources/TickerSentinelCore/   纯逻辑（不 import AppKit / SwiftUI）：AppInfo（appinfo JSON）、LaunchAgent（label、plist、launchctl print 解析、
+    │                        调内核的环境）、ServiceStatus（状态归纳、ServicePortMemory）、Version（版本比较、检查更新）、LaunchOptions（--home / --cli、python 位置、
+    │                        数据目录、网页导航分类）、SetupMode（设置模式的 ready 行、窗口路由 WindowRoute、JS 桥 NativeBridge，决策 26）、
+    │                        CLIWrapper（~/.local/bin/tsen 脚本）、Localization + Strings_en（L("中文") 与英文表）
+    ├── Sources/TickerSentinel/       界面与系统调用：Entry（@main、--cli 分流）、AppModel（状态轮询与全部操作）、MainWindow（工具栏、网页 / 占位页、首次设置）、
+    │                        WebView（WKWebView、外链交给浏览器、语言 cookie、下载、JS 桥）、SetupServer（设置模式网页的子进程）、
+    │                        MenuBarAndSettings、ServiceManager（launchctl）、Kernel / ProcessRunner
+    │                        （调内核、超时）、CLIRunner（--cli 子命令）、SystemActions（打开文件夹、命令行工具、检查更新、登录项）、Preferences
+    ├── Tests/TickerSentinelCoreTests/  Swift Testing
+    ├── Resources/Info.plist Info.plist 模板（build.py 填版本）
+    ├── make_icon.swift      画 1024 图标（CoreGraphics，不需要窗口服务）
+    ├── build.py             打包：外壳 → .app → Python 运行时 + 依赖 + 内核 wheel → 精简 → 预编译 → 临时签名 →（--dmg）DMG →（--smoke）冒烟
+    └── requirements.lock    app 里 Python 环境的精确版本（build.py --update-lock 生成）
+.github/workflows/           ci.yml（ruff + pytest）、macos.yml（swift build / test + 打包冒烟）、release.yml（推 v* 标签出 DMG、建 Release）
 ```
 
 数据流：
@@ -990,6 +1320,14 @@ src/tickersentinel/
 - **议息概率**：`MacroSource.snapshot` → `FedOddsSource.snapshot`（60 秒缓存；最多等 macro.timeout_seconds 的八成）→ `MacroSnapshot.fed` →
   异动推送一行 / `/macro`、`tsen macro` 一段 / 对话工具 `get_macro`、归因提示词（`macro_prompt_lines`）/ 总览看板一行；
   宏观页卡片直接用 `WebContext.fed`（表格片段 + `/api/macro/fed/history` 小图）
+- **macOS app**（决策 25）：外壳启动 / 刷新 → `python -m tickersentinel.appinfo`（HOME 由外壳显式传）→ 未初始化时首次设置（`tsen init` / `tsen migrate --from`）
+  → “启动盯盘”写 LaunchAgent plist → `launchctl bootstrap` → launchd 起 `[caffeinate -is] python3 -m tickersentinel run --log-file <HOME>/logs/tsen.log`
+  → 外壳轮询 `launchctl print` 和网页的 `/api/status`（窗口开着 5 秒一次，否则 30 秒）归纳状态 → 正常时窗口里的 WKWebView 装 `http://127.0.0.1:<port>/`；
+  `WindowRoute` 判定要设置模式时（向导没走完、配置有错、端口冲突、服务停着时点了“盯盘设置…”）起 `python -m tickersentinel.setup_server --parent-pid`、
+  读第一行 ready 拿端口装进同一个窗口；网页经 JS 桥（`tsen.native`）请外壳启动 / 重启盯盘、打开文件夹（决策 26）
+- **设置界面**（决策 26）：`/settings` 保存 → `SettingsEditor.plan / commit` + `EnvFile.update` → 嵌入模式 `App.after_settings_write`（hot 原地生效、
+  其余进 `pending_restart` → 心跳 / `/api/status` 的 `restart_required` → 页面横幅“现在重启”）；单独运行 / 手改由 `tsen run` 的 `maybe_reload_scope` 一分钟内读到、
+  同样走 `apply_settings`。`/holdings` 出方案 → `ScopeEditor.commit` → `apply_scope`；`/setup/repair` 直接写原文（整套验证、备份进 settings_history）
 - **飞书同步**（`notify.feishu_sync`，默认关闭；`dry_run` / 预览从不构造 `FeishuSync`）：`App.refresh_events` / `send_event_digest` 刷新事件之后 → 同步飞书日历；每次 `monitor_tick` 之后 → 后台同步最近 3 天的异动到多维表格（上一轮没跑完就跳过）；看门狗每 15 分钟 → 全部异动对一遍账，并最多每小时把 label / notes 拉回 alerts
 
 ## 常驻运行的资源（2026-10-31）
@@ -1053,7 +1391,7 @@ src/tickersentinel/
 6. **首次回放**（`tsen replay --days 10`，09-28～10-09，当前阈值，yfinance 分钟线）：共 30 条，日均 3 条，7/10 个交易日有推送，单日最多 8 条（10-08）；MU 9 / SNDK 11 / SKHY 10。24 条只触发关口规则，另有 1 条关口与急跌合并（±3% 关口 18 次、±5% 关口 7 次）；急涨急跌共 6 条（z 值 7.5～11.4，实际起约束作用的是百分比下限而不是 z 阈值）；16 条发生在开盘后 90 分钟内。阈值尚未调整。
 7. **回放中发现的检测问题（已修）**：冷却把急涨急跌触发过滤掉、只剩关口触发时，Alert 的拆分上下文仍是被过滤掉的那个窗口的（09-28 09:13 SNDK）。现在每个触发口径各算一份拆分，过滤后随标题切换。
 
-## 开发进度记录（截至 2026-11-27）
+## 开发进度记录（截至 2026-12-13）
 
 - **已实现并有离线测试**：配置、交易日历、存储、行情/新闻/公告数据源、新闻去重、基线估计、三条检测规则、冷却、回放、简报（含降级）、归因（含降级）、事件日历（财报日、Form 144、6-K、手工录入、宏观日程；每晚汇总）、大模型路由（本地 LM Studio / Claude / OpenAI 兼容，含工具循环）、对话第二版（5 个查询工具）、飞书日历 / 多维表格同步、console 推送（缺密钥时退回）、日程规划、命令行。`pytest -q` 全部离线。
 - **占位（接口已定）**：Telegram（`notify/telegram.py` 文件顶部有实现计划）、期权监控（第 4 阶段）。DART 2026-11-21 接上（决策 24）。以后要做的都在 TODO.md。
@@ -1077,6 +1415,7 @@ src/tickersentinel/
   tsen run 在运行，直接打开正式的网页）。只在 `cli.main` 里检查，测试和直接 import 包的脚本不受影响。实测：副本和主库的 alerts 行数一致，
   主目录两个库的修改时间不变。`data/scope_history/` 不拷（2026-11-07）：备份记录写的是主目录里配置文件的绝对路径，在 worktree 里撤销
   会还原主目录的 config.local/；`ScopeEditor.undo` 另外拒绝不属于现在这份配置的记录（决策 19）。
+  （这一条写的是当时的情形：主目录 = 正式运行。2026-12-12 起正式运行在 app 的数据目录，项目文件夹只放代码，`tsen sandbox` 默认从正式数据目录拷，见决策 25。）
 - **已联网验证（2026-10-11，yfinance 1.7.0 / pandas 3.0）**：yfinance 日线与分钟线（全部 9 个代码）、Google News RSS（英/韩/中共 16 个检索）、SEC EDGAR（MU / SNDK / SKHY）、`tsen check`、三种简报的降级版、`tsen replay --days 10`。结论见「联网核实结论」。
 - **已联网验证（2026-10-23）**：Alpaca 免费账户（IEX / SIP，决策 18）。
 - **美股夜盘（2026-10-30）**：Hyperliquid 的 trade.xyz 股票合约，决策 16，已联网实测。
@@ -1147,5 +1486,46 @@ src/tickersentinel/
   在原始 ^TNX 上估、把整夜跳空算进每次 CME 停盘，z 压低 7–18%，改成和数空档同一条拼接序列）。合并后发现 `test_cli` 调 `cli.main` 会把 worktree 里 .env 的
   真实 key 写进 os.environ、之后的测试拿着去连 Alpaca / Finnhub（被联网拦截抓到）：conftest 让测试一律不读项目根目录的 .env、每个测试后还原环境变量。
   离线测试 947 → 1028；作者的 11 天真实回放修前修后一样。
+- **2026-12-05 一周实盘核查**（11-23 ～ 12-04 的正式库，`tsen sandbox --refresh` 拷来只读；11-30 / 12-01 作者手动停机）：
+  推送链路——12-02 ～ 12-04 93 条异动全部推了快讯、161 条消息 0 条失败、66 组每组一条大模型归因（醒着时快讯中位 6.6 秒、归因中位 27 秒）。
+  回放对实盘——每分钟回放 96 条、实盘 64 条只配上 32 条，差别来自 Mac 合盖睡眠（`pmset -g log`：美股盘中 91–94% 的时间在睡、每 15–17 分钟 DarkWake 约 45 秒，
+  实盘异动的 created_at 和醒来时刻能对到秒）；按实盘真实的检测时刻（醒着的分钟 + 各组行情延迟）重跑，实盘 64、模拟 65、配上 56，配上的参照价、档位、起点
+  全部相同；12-04 全天醒着时实盘 17、回放 19、配上 15。剩下的不一致来自实盘用正在形成的那一分钟（TODO.md）。
+  Naver（决策 22）：首尔异动从 K 线到推送 37–146 秒（KRX 均值 78 秒，用 yfinance 时 1232–2068 秒）；正在走的那一分钟会出现、之后还会改（差中位 0.1–0.2%、最大 0.67%）；
+  和 Yahoo 同一分钟 1439/1440 根对得上、收盘价 95–97% 完全相同；11-06 09:03–09:33 是 KOSPI 一级熔断。
+  ZQ（决策 23）：盘中确实在更新（近月正规时段每天 92–392 根，间隔中位 1–3 分钟，最后一根 15:59 CT、11-27 半日市 12:00 CT）；fed_odds 的 at − prices_at
+  最小 10.1 分钟、中位 12.5、p90 28.1（最小值即 Yahoo 标的 10 分钟延迟，其余是合约成交稀疏）；12-04 非农后第一条推送用的还是公布前的期货价（延迟的直接后果）。
+  东京、沪深（Yahoo）从 K 线到推送 15.0–15.7 分钟。Finnhub 修之前的坏财报行：主库 0 行。BLS 的 ics 不滚掉已发布条目，还没有 2027 年。
+  飞书同步：作者配置里两个开关一直关着，没有实盘数据。同一天修了测试泄漏：`tests/test_app_lifecycle.py` 的配置副本没换 `console_log_path`，
+  在主目录跑测试会把测试推送追加到正式的 `data/outbox.log`。发现的问题记在 TODO.md「一周实盘核查（2026-12-05）发现的」。
+  同日修了其中四个 bug：简报的 `_select` 公告单独算名额、新闻按标的轮流取（原来整体按时间截到 40 条，盘前简报只覆盖最近约 3 小时、公告全被截掉）；
+  段开始没有 K 线的宽限加上这一组的行情延迟（`jobs/monitor.no_bars_grace`：Yahoo 的海外交易所 +20 分钟、CME +15 分钟，美股 / UTC / Naver 的首尔不加；
+  东京原来每天开盘推一条“连续失败 5 次”）；首尔收盘竞价延长和高考日（决策 22 的“一周实盘核查修复”）。
+- **数据导出接口（2026-12-06，`jobs/export.py`、`tsen export`、docs/data-interface.md）**：作者定的边界——tsen 只做采集、检测、推送，
+  量化研究另起项目（`~/Documents/tickersentinel-research`），通过导出的 CSV 拿数据、不 import 本包（两边依赖互不牵制）。同一天先在 tsen 里写过一版
+  `tsen backtest`（事件研究）再挪出去，tsen 留下的是：`StoredPriceSource`（分钟线库当行情源，白天 / 夜盘按来源分开给，日线仍走实盘行情源；
+  `BarStore.series` 加了 sources / exclude）、`replay_events`（在库的全部历史上重跑检测，每次异动一行“当时就知道的特征”，测试核对过和直接回放一条不差）、
+  分钟线 / 日收盘（附各交易所的收盘时刻 close_utc，研究项目不用交易日历）/ 主库 alerts、messages 的导出，每个文件带 manifest（格式版本、代码版本、
+  参数、events 还带当时的检测参数）。CSV 而不是 Parquet：两边环境都没有 pyarrow，不为它加依赖。
+  第一次全量事件研究（10-12～12-04，40 个交易日，1163 次异动、294 个“代码 × 交易日”簇）：按次平均和按簇平均差得多，
+  同一代码一天只出一次下跌异动的、之后 1 日平均反弹约 1.7%，出 4 次以上的平均接着跌约 2.1%（按“全天一共几次”分组有前视偏差，
+  同日的规则回测更正了：入场时只知道是第几次，第 1 次之后平均接着跌；见研究项目 docs/findings.md）；上涨异动之后普遍回吐（簇均 −1.16%，t −4.4）。
+  只有两个月、一个行情阶段，只当线索。
+- **macOS app（2026-12-12，决策 25）**：同一天按 docs/macos-app.md 分三段做完：内核适配（paths / home / appinfo、示例配置进 wheel、tsen init / migrate、
+  滚动日志、worktree 保护 app 数据目录）→ Swift 外壳与 build.py 打包、端到端集成（打好的 app 在临时 HOME + 测试 label 下走完 init → 启动 → 网页 → 重启 → kill -9 被拉起 → 停止、
+  从只读的旧目录导入、命令行工具）→ CI（macos.yml、release.yml）与文档。每段之后有一轮审查。第三段另有一轮真实安装场景的加固（隔离属性、路径随机化 / DMG、launchd.log 只留警告）。离线测试 1155 → 1265，Swift 82 个测试。
+  界面只做了冒烟（进程不崩、WKWebView 连上网页），没有人工逐项点过（TODO.md「macOS app」）；GitHub 上的 macOS 任务还没真正跑过一次。
+- **正式运行迁进 app（2026-12-12，决策 25）**：`tsen migrate` 搬进 app 的数据目录、逐表核对一致，之后正式运行只在那里（launchd 托管），项目文件夹的 `data/`
+  停在这一天、只当备份；`tsen sandbox` 默认改从正式数据目录拷，文档补了只读看运行状况、对着 app 数据目录导数据、上线步骤和命令行工具的注意事项。
+- **出错之后跟一条“已恢复”（2026-12-14）**：12-14 02:23 本机断网约 1 分钟，Naver 熔断 5 分钟（首尔盘后 Yahoo 没数据，兜底接不住），
+  推了“盘中检测已连续失败 5 次”，之后自己恢复却没有任何提示，作者只能找 Claude 排查。现在推过“⚠️ 出错”的故障都记成 `App._incidents`
+  （key：monitor / bars / config / feishu:<部分>；起点、那条提醒的消息 ID），下一次成功时推“✅ tickersentinel 已恢复：X 恢复正常，中断约 N 分钟（起–止）”，
+  `reply_to` 挂在出错那条下面；没到提醒门槛的短暂失败什么都不发。飞书同步经 `FeishuSync(on_incident=…)` 报失败和恢复。只在内存里，重启后不补发。
+  测试 `tests/test_recovery_notice.py`、`test_scope.py::test_config_recovery_after_broken_file`、`test_feishu_sync.py::test_feishu_sync_reports_failure_and_recovery_through_incident_hook`。
+  Naver 熔断在首尔盘后放大断网的问题另记在 TODO.md。
+- **设置界面与首次向导（2026-12-12～13，决策 26）**：设计稿（网页 + 设置模式、能热更新就热更新、向导含“我的股票”、这一轮做持仓页）作者拍板后分 6 段做：
+  内核底座（字段表、settings.yaml / .env 写入、结构化体检、热应用与待重启）→ `/settings` → `/holdings` → 设置模式网页、首次向导、飞书绑定、配置修复页 →
+  Swift 外壳（窗口路由、设置模式子进程、JS 桥、“盯盘设置…”菜单）→ 四路审查（18 条）+ 测试 app 上的人工端到端（2 条）全部属实、修完。
+  离线测试 1322 → 1602，Swift 82 → 116，`build.py --smoke` 通过。真实飞书绑定、飞书后台直达链接、Xcode 16.0 编译和几处界面没人工点过（TODO.md「设置界面与首次向导」）。
 - **发布前整理（2026-11-06）**：按“维持功能、只改陈述”处理审计结果——Python 下限改为 3.11、yfinance 限定实测的 1.x（`>=1.7,<2`）、pandas 下限提到 2.2、单独运行的 `tsen web`
   如实描述、过时的注释和帮助文字、总览运行状态方块的死代码；会改变行为的项记在 TODO.md「发布前审计未改的项」。

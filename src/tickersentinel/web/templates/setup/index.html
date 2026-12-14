@@ -1,0 +1,79 @@
+{% extends "base.html" %}
+{#- 首次向导（第 4 段）：全屏的分步布局——左边步骤条，右边这一步的内容，底部 上一步 / 跳过这一步 / 下一步。
+   内容全由 static/js/setup.js 从 /api/setup、/api/settings、/api/settings/lmstudio、/api/feishu/*、体检接口渲染（API 优先）。
+   “我的股票”这一步直接嵌持仓页的那一套（#holdings-root + static/js/holdings.js，同一组 /api/holdings 接口）；
+   飞书绑定是 static/js/feishu-bind.js（设置页“推送”组的“绑定会话”用同一个）。
+   data-*：readonly、in-app（在 macOS app 的窗口里）、mode（setup = 设置模式，盯盘没在运行）、step（setup.json 记的走到哪一步）、completed。 #}
+{% block title %}{{ _('首次向导') }} · tickersentinel{% endblock %}
+{% block head %}
+<link rel="stylesheet" href="{{ static('css/holdings.css') }}">
+<link rel="stylesheet" href="{{ static('css/feishu-bind.css') }}">
+<link rel="stylesheet" href="{{ static('css/setup.css') }}">
+{% endblock %}
+{% block content %}
+<div id="setup-root" class="sw-root ui-scope" data-readonly="{{ '1' if readonly else '0' }}" data-in-app="{{ '1' if in_app else '0' }}"
+     data-mode="{{ mode }}" data-step="{{ setup.step or '' }}" data-completed="{{ '1' if setup.completed else '0' }}" data-own-errors>
+  <div class="sw-head">
+    <div class="sw-head-text">
+      <h1>{{ _('首次向导') }}</h1>
+      <div class="sub">{{ _('这些以后都能在“设置”里改。') }}</div>
+    </div>
+    <div class="sw-head-actions">
+      <button type="button" class="ui-btn ui-btn-ghost" id="sw-skip-all">{{ _('跳过向导') }}</button>
+    </div>
+  </div>
+
+  <div class="sw-layout">
+    <aside class="sw-side">
+      <ol class="sw-steps" id="sw-steps" aria-label="{{ _('向导步骤') }}">
+        {% for _i in range(6) %}<li><span class="ui-skeleton sw-skel-step"></span></li>{% endfor %}
+      </ol>
+    </aside>
+
+    <section class="sw-main ui-card" aria-labelledby="sw-title">
+      <div class="sw-main-scroll">
+        <div id="sw-notice" class="sw-stack"></div>
+        <div id="setup-body" class="sw-body" aria-live="polite">
+          <span class="ui-skeleton" style="width: 30%; height: 22px"></span>
+          <span class="ui-skeleton" style="width: 75%"></span>
+          <span class="ui-skeleton" style="width: 60%"></span>
+        </div>
+
+        {#- “我的股票”：持仓页的骨架（id 和 /holdings 一样，holdings.js 照常工作）；只在这一步显示 #}
+        <div id="sw-holdings" class="sw-holdings" hidden>
+          <div id="holdings-root" class="hd-root" data-readonly="{{ '1' if readonly else '0' }}" data-in-app="{{ '1' if in_app else '0' }}"
+               data-mode="{{ mode }}" data-replay-days="{{ replay_days }}" data-can-lookup="{{ '1' if can_lookup else '0' }}" data-own-errors>
+            <div class="sw-hd-head">
+              <button type="button" class="ui-btn ui-btn-primary" id="hd-add-open" hidden>{{ _('＋ 添加持仓') }}</button>
+            </div>
+            <div id="hd-notice" class="hd-stack"></div>
+            <section id="hd-add" class="hd-add" aria-label="{{ _('添加持仓') }}" hidden></section>
+            <div id="hd-body" class="hd-body">
+              <div class="ui-card"><div class="ui-card-b">
+                <span class="ui-skeleton" style="width: 35%; height: 18px"></span>
+                <span class="ui-skeleton" style="width: 80%"></span>
+              </div></div>
+            </div>
+            <div id="hd-undo" class="hd-stack"></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="sw-foot" id="sw-foot">
+        <button type="button" class="ui-btn" id="sw-prev">{{ _('上一步') }}</button>
+        <span class="sw-foot-msg" id="sw-foot-msg" role="status"></span>
+        <button type="button" class="ui-btn ui-btn-ghost" id="sw-skip">{{ _('跳过这一步') }}</button>
+        <button type="button" class="ui-btn ui-btn-primary" id="sw-next">{{ _('下一步') }}</button>
+      </div>
+    </section>
+  </div>
+  <noscript><div class="ui-banner ui-banner-warn">{{ _('向导要用到 JavaScript。') }}</div></noscript>
+</div>
+<div id="sw-modal-root" class="ui-scope"></div>
+<div id="hd-modal-root" class="ui-scope"></div>
+{% endblock %}
+{% block scripts %}
+<script src="{{ static('js/feishu-bind.js') }}"></script>
+<script src="{{ static('js/holdings.js') }}"></script>
+<script src="{{ static('js/setup.js') }}"></script>
+{% endblock %}

@@ -1,0 +1,94 @@
+# macOS app（packaging/macos/，docs/macos-app.md）：改了外壳、内核或依赖声明时，在 GitHub 的 Apple Silicon Mac 上
+# swift build + swift test，再打一次 app 跑冒烟检查（不出 DMG）。
+# 单独一个 workflow 文件：路径过滤只作用于这里，ci.yml 的 ruff + pytest 照旧每次推送都跑。
+name: macOS app
+
+on:
+  push:
+    # 只写 paths 时推 v* 标签也会触发（GitHub 对标签推送不看路径过滤），和 release.yml 重复占 macOS runner；
+    # 写上 branches 之后标签推送就不触发了（发布由 release.yml 打包、冒烟）
+    branches: ["**"]
+    paths:
+      - "packaging/macos/**"
+      - "src/**"
+      - "config/**"
+      - ".env.example"
+      - "pyproject.toml"
+      - "setup.py"
+      - "MANIFEST.in"
+      - ".github/workflows/macos.yml"
+  pull_request:
+    paths:
+      - "packaging/macos/**"
+      - "src/**"
+      - "config/**"
+      - ".env.example"
+      - "pyproject.toml"
+      - "setup.py"
+      - "MANIFEST.in"
+      - ".github/workflows/macos.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  swift:
+    # 外壳要在 Swift 6.0（Xcode 16.0，docs/macos-app.md §4.3 承诺的下限）和 runner 的默认 Xcode 上都能编、测试都过；
+    # 默认 Xcode 那一路另外打 app 跑冒烟（和 release.yml 同一套工具链）
+    name: swift (${{ matrix.xcode }})
+    runs-on: macos-15
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - xcode: default
+            smoke: true
+          - xcode: "16.0"
+            smoke: false
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 选 Xcode
+        id: xcode
+        env:
+          XCODE: ${{ matrix.xcode }}
+        run: |
+          if [ "$XCODE" != "default" ]; then
+            app="/Applications/Xcode_${XCODE}.app"
+            if [ -d "$app" ]; then
+              sudo xcode-select -s "$app/Contents/Developer"
+            else
+              # runner 镜像迟早会删掉旧的 Xcode：那时这一路只报警告、跳过，别让 CI 一直红
+              echo "::warning::runner 上没有 $app，跳过 Swift 下限这一路（镜像里有哪些 Xcode 见 actions/runner-images 的 macos-15 说明）"
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+          xcodebuild -version
+          swift --version
+          sw_vers
+
+      - name: swift build
+        if: steps.xcode.outputs.skip != 'true'
+        working-directory: packaging/macos
+        run: swift build
+
+      - name: swift test
+        if: steps.xcode.outputs.skip != 'true'
+        working-directory: packaging/macos
+        run: swift test
+
+      - uses: astral-sh/setup-uv@v6
+        if: matrix.smoke && steps.xcode.outputs.skip != 'true'
+
+      - name: 打包 + 冒烟（不出 DMG）
+        if: matrix.smoke && steps.xcode.outputs.skip != 'true'
+        # build.py 只用标准库；uv 管理的 CPython 3.12 由 build.py 自己装（补丁版本取当时最新的 3.12.x）
+        run: python3 packaging/macos/build.py --smoke

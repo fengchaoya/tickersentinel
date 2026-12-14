@@ -55,6 +55,11 @@ def test_repo_scope_memory_active_optics_spare(settings):
     assert list(u.sector_news(["MU"])) == ["SECTOR:memory"]
     text = describe_scope(settings)
     assert "主题「存储芯片」" in text and "备用主题（没有持仓引用，不生效）：光模块（optics）" in text
+    # 末尾的说明指向网页（持仓页 / 灵敏度页）和这份配置实际的文件，不再说“settings.yaml 的改动要重启”
+    last = text.splitlines()[-1]
+    assert "“持仓”页" in last and "“灵敏度”页" in last and "要重启" not in last
+    _, assets, themes = settings.paths
+    assert f"{assets.parent.name}/assets.yaml" in last and f"{themes.parent.name}/themes/" in last
 
 
 def test_adding_and_removing_a_holding_moves_the_whole_theme(settings):

@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- TickerSentinel.app 的 Info.plist 模板（docs/macos-app.md §2.1、§5）。
+     build.py 读进来，把 CFBundleShortVersionString / CFBundleVersion / TSKernelVersion 填成 src/tickersentinel/__init__.py 的 __version__，
+     写进 Contents/Info.plist 并 plutil -lint。版本只在 __init__.py 里改，这里的 0.0.0 是占位。 -->
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>zh_CN</string>
+	<key>CFBundleLocalizations</key>
+	<array>
+		<string>zh_CN</string>
+		<string>en</string>
+	</array>
+	<key>CFBundleExecutable</key>
+	<string>TickerSentinel</string>
+	<key>CFBundleIdentifier</key>
+	<string>io.github.fengchaoya.tickersentinel</string>
+	<key>CFBundleName</key>
+	<string>TickerSentinel</string>
+	<key>CFBundleDisplayName</key>
+	<string>TickerSentinel</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.0.0</string>
+	<key>CFBundleVersion</key>
+	<string>0.0.0</string>
+	<key>TSKernelVersion</key>
+	<string>0.0.0</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>14.0</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.finance</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSPrincipalClass</key>
+	<string>NSApplication</string>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
+	<key>NSHumanReadableCopyright</key>
+	<string>Copyright © 2026 fengchaoya. MIT License.</string>
+</dict>
+</plist>

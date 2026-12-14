@@ -38,7 +38,9 @@ from tickersentinel.scope.tune import (
     tune_expected,
     tune_intent,
 )
+from tickersentinel.web import i18n
 from tickersentinel.web.common import render
+from tickersentinel.web.i18n import t, ui_display
 from tickersentinel.web.context import WebContext
 from tickersentinel.web.markdown import md_to_html
 from tickersentinel.web.tune_data import COUNT_DAYS, build_rows, fetch_sigmas, rule_sources
@@ -139,15 +141,15 @@ def parse_inputs(day: str | None, rapid: str | None) -> tuple[list[float] | None
     if day and day.strip():
         d = None if (":" in day or "：" in day) else parse_numbers(day)[0]
         if not d:
-            raise HTTPException(400, "全天累计的档位写成几个数字，例如 5 8 12（单位 %）")
+            raise HTTPException(400, t("全天累计的档位写成几个数字，例如 5 8 12（单位 %）"))
         if any(x <= 0 for x in d):
-            raise HTTPException(400, "全天累计的档位要大于 0")
+            raise HTTPException(400, t("全天累计的档位要大于 0"))
     if rapid and rapid.strip():
         r = parse_numbers(rapid)[1]
         if not r:
-            raise HTTPException(400, "急涨急跌写成 窗口:幅度，例如 5:1.5 60:3（分钟:%；写 60:0 去掉这一档）")
+            raise HTTPException(400, t("急涨急跌写成 窗口:幅度，例如 5:1.5 60:3（分钟:%；写 60:0 去掉这一档）"))
         if any(w < 1 for w in r):
-            raise HTTPException(400, "急涨急跌的窗口至少 1 分钟")
+            raise HTTPException(400, t("急涨急跌的窗口至少 1 分钟"))
     return d, r
 
 
@@ -176,12 +178,47 @@ def plan_json(ctx: WebContext, plan) -> dict[str, Any]:
 
     return {
         "target": plan.target, "label": plan.label, "where": plan.where, "destination": plan.destination,
-        "sigma": sig, "basis": plan.basis, "unchanged": plan.unchanged, "notes": plan.notes,
+        "sigma": sig, "basis": basis_text(plan), "unchanged": plan.unchanged, "notes": [t(n) for n in plan.notes],
         "old": {"day": day_text(plan.old["day_pct"]), "rapid": rapid_text(plan.old["rapid_pct"]), **mults(plan.old)},
         "new": {"day": day_text(plan.new["day_pct"]), "rapid": rapid_text(plan.new["rapid_pct"]), **mults(plan.new)},
-        "html": str(md_to_html(render_tune(plan))),
+        "html": str(md_to_html(render_plan(plan))),
         "can_write": plan.change is not None and not ctx.readonly,
     }
+
+
+def basis_text(plan) -> str:
+    """方案依据（scope/tune.py 写的中文）的界面版。"""
+    if i18n.is_en() and plan.basis.startswith("按日波动") and plan.sigma_pct:
+        return f"Suggested from daily volatility σ≈{plan.sigma_pct:.1f}%"
+    return t(plan.basis)
+
+
+def render_plan(plan) -> str:
+    """方案的说明（markdown）：中文时就是 tsen scope tune 的 render_tune；英文时同样的结构写英文
+    （basis、notes、replay 是 scope/ 里生成的中文，过一下词表，认不出的照原样）。"""
+    if not i18n.is_en():
+        return render_tune(plan)
+    def _fmt(d: dict[str, Any]) -> tuple[str, str]:
+        rapid = ", ".join(f"{w}-min {v:g}%" for w, v in sorted(d["rapid_pct"].items()))
+        return rapid, "/".join(f"{x:g}" for x in d["day_pct"]) + "%"
+
+    basis = basis_text(plan)
+    sig = f", daily σ≈{plan.sigma_pct:.1f}%" if plan.sigma_pct and "σ" not in plan.basis else ""
+    lines = [f"**Adjust alert thresholds for {plan.label}** ({basis}{sig})"]
+    (orap, oday), (nrap, nday) = _fmt(plan.old), _fmt(plan.new)
+    if plan.unchanged:
+        lines.append(f"- The thresholds are already set this way (sharp move {orap}; day {oday}); nothing to change")
+    else:
+        lines.append(f"- Sharp move: {orap} → {nrap}" if orap != nrap else f"- Sharp move: {orap} (unchanged)")
+        lines.append(f"- Day: {oday} → {nday}" if oday != nday else f"- Day: {oday} (unchanged)")
+        if plan.sigma_pct:
+            lines.append(f"- Lowest day level after the change ≈ {plan.new['day_pct'][0] / plan.sigma_pct:.1f}σ")
+        if plan.replay:
+            lines.append(f"- {t(plan.replay)}")
+        if plan.destination:
+            lines.append(f"- Write to: {plan.destination}")
+    lines += [f"- Note: {t(n)}" for n in plan.notes]
+    return "\n".join(lines)
 
 
 def _rows(ctx: WebContext, sigmas=None):
@@ -202,7 +239,7 @@ async def page(request: Request, code: str | None = None):
             rows = {r.code: r for r in _rows(ctx)}
             cur = current_rules(ctx.settings, target)
             detail = {"code": code, "target": target, "where": where, "theme": theme, "notes": notes,
-                      "label": ctx.settings.universe.display(target), "row": rows.get(target),
+                      "label": ui_display(ctx.settings.universe, target), "row": rows.get(target),
                       "day": day_text(cur["day_pct"]), "rapid": rapid_text(cur["rapid_pct"]),
                       "sources": rule_sources(ctx.settings, target)}
         except ScopeError as exc:
@@ -219,12 +256,12 @@ async def table(request: Request, code: str | None = None):
     sigmas, warn = None, None
     cache = _daily(request)
     if cache is None:
-        warn = "没有行情数据源：日波动一列空着"
+        warn = t("没有行情数据源：日波动一列空着")
     else:
         try:
             sigmas = await asyncio.wait_for(fetch_sigmas(ctx.settings, cache), SIGMA_TIMEOUT)
         except Exception as exc:  # 含超时：表照样出，只是没有日波动
-            warn = f"日线取不到，日波动一列空着（{type(exc).__name__}）"
+            warn = t("日线取不到，日波动一列空着（{e}）", e=type(exc).__name__)
     return render(request, "tune/_table.html", rows=_rows(ctx, sigmas), sigmas_loaded=sigmas is not None,
                   count_days=COUNT_DAYS, code=code or "", warn=warn)
 
@@ -243,9 +280,9 @@ async def _body(request: Request) -> dict[str, Any]:
     try:
         data = await request.json()
     except ValueError as exc:
-        raise HTTPException(400, "请求体要是 JSON") from exc
+        raise HTTPException(400, t("请求体要是 JSON")) from exc
     if not isinstance(data, dict) or not str(data.get("code") or "").strip():
-        raise HTTPException(400, "缺少 code")
+        raise HTTPException(400, t("缺少 code"))
     return data
 
 
@@ -256,15 +293,15 @@ async def api_replay(request: Request):
     try:
         days = int(data.get("days") or DEFAULT_REPLAY_DAYS)
     except (TypeError, ValueError) as exc:
-        raise HTTPException(400, "回放天数要是整数") from exc
+        raise HTTPException(400, t("回放天数要是整数")) from exc
     days = max(1, min(days, MAX_REPLAY_DAYS))
     plan = await make_plan(ctx, str(data["code"]), data.get("day"), data.get("rapid"), prices=_daily(request))
     if plan.change is None:
-        raise HTTPException(400, "阈值没有改动，没什么可对比的")
+        raise HTTPException(400, t("阈值没有改动，没什么可对比的"))
     factory = ctx.replay_prices
     if factory is None:
         if ctx.prices is None:
-            raise HTTPException(503, "没有行情数据源，做不了回放")
+            raise HTTPException(503, t("没有行情数据源，做不了回放"))
         from tickersentinel.sources import build_price_source
 
         settings = ctx.settings
@@ -282,7 +319,7 @@ async def api_replay(request: Request):
 async def api_job(request: Request, job_id: int):
     job = _jobs(request).get(job_id)
     if job is None:
-        raise HTTPException(404, "没有这个回放任务（网页服务重启过？重新点一次回放对比）")
+        raise HTTPException(404, t("没有这个回放任务（网页服务重启过？重新点一次回放对比）"))
     out = job.to_json()
     if job.status == "done" and job.result is not None:
         resp = render(request, "tune/_replay.html", job=job, diff=job.result)
@@ -304,14 +341,16 @@ async def _after_write(ctx: WebContext, new) -> list[str]:
 
 def _readonly_guard(ctx: WebContext) -> None:
     if ctx.readonly:
-        raise HTTPException(409, "预览模式（tsen web --preview）不写配置：要写入请用 tsen web 或 tsen run 打开的网页")
+        raise HTTPException(409, t("预览模式（tsen web --preview）不写配置：要写入请用 tsen web 或 tsen run 打开的网页"))
 
 
 def _tail(ctx: WebContext) -> str:
+    if ctx.mode == "setup":
+        return t("启动盯盘后按新的范围检测。")
     if ctx.mode == "embedded":
-        return "已经生效，不用重启。"
+        return t("已经生效，不用重启。")
     rt = ctx.runtime()
-    return ("正在运行的 tsen run 一分钟内自动读到。" if rt["running"] else "tsen run 没在运行：下次启动时按新的标准检测。")
+    return t("正在运行的 tsen run 一分钟内自动读到。") if rt["running"] else t("tsen run 没在运行：下次启动时按新的标准检测。")
 
 
 @router.post("/api/tune/apply")
@@ -324,10 +363,10 @@ async def api_apply(request: Request):
     if isinstance(expect, dict):  # 网页确认框里显示的“改后”：重新算出来的不一样（预览之后配置被别处改了）就不写
         got = {"day": day_text(plan.new["day_pct"]), "rapid": rapid_text(plan.new["rapid_pct"])}
         if any(str(expect.get(k, got[k])) != got[k] for k in got):
-            raise HTTPException(409, f"预览之后标准变了（现在算出来是 全天 {got['day']}；急涨急跌 {got['rapid']}），"
-                                     "没有写入：请看一下新的预览再确认")
+            raise HTTPException(409, t("预览之后标准变了（现在算出来是 全天 {d}；急涨急跌 {r}），没有写入：请看一下新的预览再确认",
+                                       d=got["day"], r=got["rapid"]))
     if plan.change is None:
-        return {"ok": False, "message": "阈值已经是这样了，没有改动。"}
+        return {"ok": False, "message": t("阈值已经是这样了，没有改动。")}
     try:  # 统一的写入入口：按磁盘上现在的配置重算、和这份预览比对、核对文件指纹，再加锁写入
         done = await ScopeEditor(ctx.settings, readonly=ctx.readonly).commit(tune_intent(plan), tune_expected(plan))
     except ScopeConflict as exc:
@@ -338,7 +377,7 @@ async def api_apply(request: Request):
         return {"ok": False, "message": done.summary}
     new = done.settings
     effects = await _after_write(ctx, new)
-    lines = [f"已写入：{plan.change.summary}（{plan.destination}）", *effects, _tail(ctx)]
+    lines = [t("已写入：{s}（{d}）", s=plan.change.summary, d=plan.destination), *effects, _tail(ctx)]
     return {"ok": True, "message": lines[0], "lines": lines[1:], "target": plan.target}
 
 
@@ -354,11 +393,11 @@ def last_change(ctx: WebContext) -> dict[str, Any] | None:
     changed = [] if foreign else [Path(p).name for p, d in (written or {}).items() if _digest(Path(p)) != d]
     blocked = None
     if foreign:
-        blocked = f"改的不是现在这份配置的文件（{'、'.join(foreign)}；data/ 是从别处拷来的？）"
+        blocked = t("改的不是现在这份配置的文件（{f}；data/ 是从别处拷来的？）", f=t("、").join(foreign))
     elif written is None:
-        blocked = "这次改动是旧版本记下的，没有文件指纹"
+        blocked = t("这次改动是旧版本记下的，没有文件指纹")
     elif changed:
-        blocked = f"之后这些文件又被改过：{'、'.join(changed)}"
+        blocked = t("之后这些文件又被改过：{f}", f=t("、").join(changed))
     return {"id": Path(last["dir"]).name, "summary": last.get("summary", ""), "at": last.get("at"), "action": last.get("action"),
             "files": [Path(p).name for p in (last.get("backups") or {})], "blocked": blocked, "foreign": bool(foreign)}
 
@@ -383,8 +422,8 @@ async def api_undo(request: Request):
         hist = editor.history()
         last = hist[-1] if hist else None
         if last is None or Path(last["dir"]).name != str(expect):
-            now = f"现在最近一次是「{last.get('summary', '')}」" if last else "现在没有可以撤销的改动"
-            raise HTTPException(409, f"页面上显示的那次改动已经不是最近一次了（{now}），没有撤销：请看一下刷新后的卡片再决定")
+            now = t("现在最近一次是「{s}」", s=last.get("summary", "")) if last else t("现在没有可以撤销的改动")
+            raise HTTPException(409, t("页面上显示的那次改动已经不是最近一次了（{n}），没有撤销：请看一下刷新后的卡片再决定", n=now))
     try:
         msg, new = editor.undo(force=False)
     except ScopeEditError as exc:

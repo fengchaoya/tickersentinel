@@ -103,6 +103,28 @@ def _restore_environ():
 
 
 @pytest.fixture(autouse=True)
+def _no_real_app_home(tmp_path_factory, monkeypatch):
+    """测试一律不读真实的 ~/Library：开发机上 app 的数据目录真的存在、里面是正式库，正式 LaunchAgent 的 plist 也在。
+    没给 user_home 的 paths.app_home_default() / paths.launchd_plist_path() 指到临时目录下的假家目录（tests/test_worktree.py 的
+    test_tests_never_see_real_app_home 守着）；显式传了 user_home 的（tests/test_paths.py）照旧。"""
+    from tickersentinel import paths
+
+    fake_home = tmp_path_factory.mktemp("fake-user-home")
+    real_app_home, real_plist = paths.app_home_default, paths.launchd_plist_path
+
+    def app_home_default(*, platform=None, env=None, user_home=None):
+        return real_app_home(platform=platform, env={} if env is None else env,
+                             user_home=fake_home if user_home is None else user_home)
+
+    def launchd_plist_path(label=paths.LAUNCHD_LABEL, *, user_home=None):
+        return real_plist(label, user_home=fake_home if user_home is None else user_home)
+
+    monkeypatch.setattr(paths, "app_home_default", app_home_default)
+    monkeypatch.setattr(paths, "launchd_plist_path", launchd_plist_path)
+    yield
+
+
+@pytest.fixture(autouse=True)
 def _no_network():
     """每个测试结束时检查有没有联网尝试（被吞掉的也算）。"""
     start = len(_NET_ATTEMPTS)

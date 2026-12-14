@@ -11,6 +11,7 @@ from typing import Any
 
 from tickersentinel.models import RULE_PRIORITY, Event
 from tickersentinel.timeutil import UTC, utcnow
+from tickersentinel.web import i18n
 from tickersentinel.web.common import to_dt
 
 log = logging.getLogger(__name__)
@@ -38,7 +39,7 @@ async def macro_data(ctx) -> dict[str, Any]:
     try:
         snap = await asyncio.wait_for(ctx.macro.snapshot(), timeout)
     except asyncio.TimeoutError:
-        return {"state": "error", "reason": f"等了 {timeout:g} 秒还没取到"}
+        return {"state": "error", "reason": i18n.t("等了 {s} 秒还没取到", s=f"{timeout:g}")}
     except Exception as exc:  # noqa: BLE001
         return {"state": "error", "reason": _short(f"{type(exc).__name__}: {exc}")}
     quotes = list(getattr(snap, "quotes", None) or [])
@@ -69,8 +70,8 @@ def fed_board(fed) -> dict[str, Any] | None:
     """看板上议息预期的一行：下一次会议，期货概率最大的两档（第一档带较 24 小时的变化），Kalshi 最大的一档。"""
     if fed is None:
         return None
-    from tickersentinel.fedwatch import move_label, pct
-    from tickersentinel.sources.fed_odds import kalshi_label
+    from tickersentinel.fedwatch import pct
+    from tickersentinel.web.i18n import kalshi_label, move_label
 
     o = fed.next
     day = o.meeting.day if o is not None else next(iter(sorted(fed.kalshi)), None)
@@ -185,7 +186,7 @@ def event_rows(ctx) -> dict[str, Any]:
             loc = e.at.astimezone(tz)
             text, tzt, key = loc.strftime("%H:%M"), loc.tzname() or "", (1, loc.timestamp())
         else:
-            text, tzt, key = (e.time_hint or "全天"), "", (0, 0.0)
+            text, tzt, key = i18n.t(e.time_hint or "全天"), "", (0, 0.0)
         days[d].append(EventRow(e, text, tzt, badge, cls, e.kind != "macro" and e.symbol in holdings, key))
     for rows in days.values():
         rows.sort(key=lambda r: (r.sort_key, r.event.title))
@@ -221,7 +222,7 @@ def headline_move(row: dict) -> tuple[float | None, str]:
             t = sorted(trs, key=lambda t: RULE_PRIORITY.get(str(t.get("rule")), 9))[0]
             move = float(t["move_pct"])
             if t.get("rule") in ("rapid", "day") and t.get("anchor_pct") is not None:
-                return move, " 个点"
+                return move, i18n.t(" 个点")
             return move, "%"
     except (TypeError, ValueError):
         pass

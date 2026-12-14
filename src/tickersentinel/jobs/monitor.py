@@ -70,6 +70,9 @@ log = logging.getLogger(__name__)
 
 RESEND_WINDOW = timedelta(minutes=30)  # 推送失败的异动，30 分钟内持续重发；再晚就没有时效了
 NO_BARS_GRACE = timedelta(minutes=15)  # 段开始这么久以内一根 K 线都没有不算检测失败（首尔盘后 15:30 开始、NXT 15:40 才有成交）
+# 行情本身有延迟的组，宽限再加上延迟（no_bars_grace）：Yahoo 的海外分钟线开盘后约 20 分钟才有第一根（东京原来每天开盘
+# 推一条“连续失败 5 次”，2026-12 实盘核查），CME 期货延迟 10–15 分钟。美股、UTC（加密货币）、Naver 的首尔是实时的
+FEED_DELAY = {"cme": timedelta(minutes=15), "exchange": timedelta(minutes=20)}
 # 收盘价由收盘集合竞价决定、竞价结果在收盘时刻才出来的交易所（Naver 把它记在收盘前一分钟，sources/prices_naver_kr.splice）：
 # 正规时段结束后等这根 K 线（K 线的时刻不变、只是价格换了，所以按“竞价那根出来没有”判断，不按有没有新 K 线），
 # 出来后按收盘时刻对正规时段再检测一次（回放本来就会检测它）
@@ -245,6 +248,13 @@ def retry_delay(retries: int) -> timedelta:
 def closing_auction(settings: Settings, group: "MonitorGroup") -> bool:
     """这一组的收盘价要等收盘竞价的 K 线（首尔 + Naver 行情：竞价 15:30 才出结果，Naver 把它记在 15:29）。"""
     return group.key in CLOSING_AUCTION and settings.sources.prices.korea == "naver"
+
+
+def no_bars_grace(settings: Settings, group: "MonitorGroup") -> timedelta:
+    """这一组段开始多久以内一根 K 线都没有不算检测失败：NO_BARS_GRACE 加上这一组行情的延迟（FEED_DELAY）。"""
+    if group.key in ("us", "utc") or closing_auction(settings, group):  # closing_auction：首尔 + Naver（实时）
+        return NO_BARS_GRACE
+    return NO_BARS_GRACE + FEED_DELAY["cme" if group.key == "cme" else "exchange"]
 
 
 def day_close(df: pd.DataFrame | None, day) -> float | None:
@@ -533,7 +543,7 @@ class IntradayMonitor:
             ctx.last_bar = previous.last_bar
             ctx.basket_seen |= previous.basket_seen
         if seg.key not in self._restored:
-            self.gate.restore(self.storage.alerts_for_day(seg.key), seg.key)
+            self.gate.restore(self.storage.alerts_for_gate(seg.key), seg.key)
             self._restored.add(seg.key)
         if gen == self._gen:  # 估计期间监控范围热更新了（飞书 /scope 确认）：按旧分组估的不写回，下一次检测重估
             self.ctx[group.key] = ctx
@@ -655,7 +665,7 @@ class IntradayMonitor:
             else:
                 bars = await self.prices.intraday_bars(group.fetch, start=seg.open, end=None, prepost=group.prepost)
         except NoDataError:
-            if now - seg.open < NO_BARS_GRACE:  # 段刚开始、还没有成交（首尔盘后 15:40 才有 NXT 的 K 线）：不算失败
+            if now - seg.open < no_bars_grace(self.settings, group):  # 段刚开始、还没有成交或延迟的行情还没到：不算失败
                 log.debug("%s 组 %s 段还没有 K 线", group.key, seg.kind)
                 return []
             if ctx.last_bar is None and seg.kind in UNLISTED_HOLIDAY_SEGMENTS:
@@ -682,7 +692,9 @@ class IntradayMonitor:
         return alerts
 
     def _evaluate(self, group: MonitorGroup, seg: Segment, ctx: SessionContext, bars: dict[str, pd.DataFrame],
-                  as_of: datetime) -> list[Alert]:
+                  as_of: datetime, *, final: bool = False) -> list[Alert]:
+        """final：这一段最后一次评估（段尾补检结束那一次、首尔收盘竞价那一次），之后不会再有“下一次检测”替第二遍补看：
+        第一遍推了的标的第二遍照样看（冷却去重，同一次可能有两条）。"""
         if group.baskets:
             skip = skipped_baskets(group.baskets, bars, seg, ctx.basket_seen)
             if skip != ctx.basket_skipped:
@@ -697,14 +709,21 @@ class IntradayMonitor:
         frames = {s: session_frame(df, seg) for s, df in bars.items()}
         if last := last_bar(frames):
             ctx.last_bar = max(last, ctx.last_bar) if ctx.last_bar else last
-        candidates = self.detector.evaluate(ctx, frames, as_of=as_of)
-        return self._admit(candidates, seg.key)
+        # 最新一根 K 线可能还在形成（实时行情检测时那一分钟才走了几十秒；延迟的行情也一样，是延迟后的“这一分钟”），之后还会改；
+        # 回放用的都是收完的 K 线。所以先只看它之前的（都已收完、和回放在那一分钟看到的一样），再带上它看一次（决策 2，2026-12-05 作者选 a）：
+        # 收完的那根越线、下一分钟又回去的不会漏推；正在形成的那根先越线的照样早推（之后收完时同一根 K 线在冷却里，不重推）。
+        # 同一次检测里一个标的最多一条：第一遍推了的，第二遍不再看它（它带上新 K 线的结果下一次检测按收完的再看）
+        closed = self._admit(self.detector.evaluate(ctx, frames, as_of=last), seg.key) if last and last < as_of else []
+        done = set() if final else {a.symbol for a in closed}
+        candidates = [c for c in self.detector.evaluate(ctx, frames, as_of=as_of) if c.symbol not in done]
+        return closed + self._admit(candidates, seg.key)
 
     async def _tail_pass(self, group: MonitorGroup, now: datetime) -> list[Alert]:
         """段尾补检：一段结束后，它最后一截的 K 线（行情有延迟时）要过一会儿才出来。TAIL_WINDOW 内每次检测取一次
         这一段的分钟线：第一次照检（最后一根 K 线收盘后可能还改过价）、之后有新 K 线才检，按收盘时刻、用这一段的 key
-        （冷却照常去重，不会重推）；K 线齐了或连续 TAIL_IDLE 没有新的就结束。首尔 + Naver 的正规时段等收盘竞价那根
-        （CLOSE_PASS_WINDOW 内，出来就检一次）。取数出错只记日志、下一次再试，不算检测失败。"""
+        （冷却照常去重，不会重推）；K 线齐了以后再等一次检测、按收完的值再检一次，或连续 TAIL_IDLE 没有新的、或 TAIL_WINDOW 到了
+        （补检过的最后再检一次）就结束，结束那一次按 final 评估（_evaluate）。首尔 + Naver 的正规时段等收盘竞价那根
+        （CLOSE_PASS_WINDOW 内，出来就按 final 检一次）。取数出错只记日志、下一次再试，不算检测失败。"""
         ctx = next((c for c in (self._ending.get(group.key), self.ctx.get(group.key))
                     if c is not None and c.session.close <= now), None)
         if ctx is None:
@@ -712,7 +731,10 @@ class IntradayMonitor:
         s = ctx.session
         ident = (s.kind, s.open)
         auction = closing_auction(self.settings, group) and s.kind == "exchange"
-        if self._tailed.get(group.key) == ident or now >= s.close + (CLOSE_PASS_WINDOW if auction else TAIL_WINDOW):
+        expired = now >= s.close + (CLOSE_PASS_WINDOW if auction else TAIL_WINDOW)
+        started = self._tail_new.get(group.key, (None,))[0] == ident
+        # 窗口到了：补检过、还没按收完的值收尾的（最后一次检查时最新那根可能还在形成），最后再取一次、检一次
+        if self._tailed.get(group.key) == ident or (expired and (auction or not started)):
             self._finish_tail(group.key, ident)
             return []
         try:
@@ -723,6 +745,8 @@ class IntradayMonitor:
                 bars = await self.prices.intraday_bars(group.fetch, start=s.open, end=end, prepost=group.prepost)
         except SourceError as exc:  # 含 NoDataError：下一次检测再试
             log.info("%s 组 %s 段的段尾补检取数失败，下一次再试：%s", group.key, s.kind, exc)
+            if expired:
+                self._finish_tail(group.key, ident)
             return []
         if auction:
             if not any(auction_close(bars.get(x), s.close) is not None for x in group.fetch if is_korean(x)):
@@ -732,15 +756,17 @@ class IntradayMonitor:
             last = last_bar({k: session_frame(df, s) for k, df in bars.items()})
             first = self._tail_new.get(group.key, (None,))[0] != ident
             new = last is not None and (ctx.last_bar is None or last > ctx.last_bar)
-            check = first or new
-            if check:
+            if first or new:
                 self._tail_new[group.key] = (ident, now)
-            complete = last is not None and last >= s.close - timedelta(minutes=1)
-            done = complete or now - max(s.close, self._tail_new[group.key][1]) >= TAIL_IDLE
+            # 刚出来的最后一根可能还在形成（延迟的行情里“这一分钟”，_evaluate）：K 线齐了以后再等一次、按收完的值再检一次才结束；
+            # 连续 TAIL_IDLE 没有新 K 线而结束时也最后再检一次（最后一根那时早已收完）
+            complete = last is not None and last >= s.close - timedelta(minutes=1) and not (first or new)
+            done = expired or complete or now - max(s.close, self._tail_new[group.key][1]) >= TAIL_IDLE
+            check = first or new or done
         out: list[Alert] = []
         if check:
             try:
-                out = self._evaluate(group, s, ctx, bars, as_of=s.close)
+                out = self._evaluate(group, s, ctx, bars, as_of=s.close, final=done)
             except Exception as exc:  # pragma: no cover - 防御：补检出错不影响这一轮
                 log.warning("%s 组 %s 段的段尾补检失败：%s: %s", group.key, s.kind, type(exc).__name__, exc)
         if done:
@@ -790,6 +816,9 @@ class IntradayMonitor:
         """过冷却、入库（每条异动都单独入库，合并只影响推送）。返回这次新出现的异动。"""
         out = []
         for cand in candidates:
+            # 同一根 K 线先前按正在形成的样子推过：冷却记录换成现在的值（_evaluate），也记进库（重启后恢复成同样的值）
+            if changed := self.gate.settle(cand, day_key):
+                self.storage.settle_alert(day_key, cand.symbol, cand.ts, cand.price, changed)
             alert = self.gate.filter(cand, day_key)
             if alert is None:
                 continue

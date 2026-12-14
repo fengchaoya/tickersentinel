@@ -55,8 +55,12 @@ class ClockedPrices(PriceSource):
     name = "clocked"
 
     def __init__(self, bars: dict[str, pd.DataFrame], daily: dict[str, pd.DataFrame], *,
-                 delay: timedelta = timedelta(0), night: bool = False):
+                 delay: timedelta = timedelta(0), night: bool = False, forming: dict[datetime, float] | None = None):
         self.bars, self.daily, self.delay = bars, daily, delay
+        # 实盘时最新那一分钟（now − delay 所在的那根）还在形成：forming[那一分钟] = 这时已走完那根 K 线涨跌的几成
+        # （收盘价 = 起点 + 几成 ×（这一根收盘 − 起点）；> 1 是先冲过头再回来）。起点取前面最多 3 根的收盘中位数（相当于这一分钟的开盘：
+        # 前一根是错价时不从错价起插——真实的形成中价是这一分钟里的成交，不会是上一分钟的错价）。没写的分钟 = 1（和收完时一样）
+        self.forming = forming
         self.now: datetime | None = None
         self.wall: datetime | None = None
         self.windows = night_windows_cached() if night else []
@@ -78,7 +82,18 @@ class ClockedPrices(PriceSource):
                 mask &= df.index < end
             if self.now is not None:
                 mask &= df.index < self.now - self.delay
-            out[s] = df[mask]
+            cut = df[mask]
+            if self.forming and self.now is not None and len(cut):
+                m = cut.index[-1]
+                frac = self.forming.get(m.to_pydatetime())
+                if frac is not None and m > (self.now - self.delay) - timedelta(minutes=1):  # 这一根还没收完
+                    pos = df.index.get_loc(m)
+                    if pos > 0:
+                        prev = float(df["close"].iloc[max(0, pos - 3):pos].median())
+                        final = float(df["close"].iloc[pos])
+                        cut = cut.copy()
+                        cut.iloc[-1, cut.columns.get_loc("close")] = prev + frac * (final - prev)
+            out[s] = cut
         return out
 
     async def intraday_bars(self, symbols, start, end=None, *, prepost=False):
@@ -200,6 +215,8 @@ async def live_rows(settings, calendar, prices: ClockedPrices, start: datetime, 
     storage.record_alert = spy
     tail_from = max(g.close for g in segments) - prices.delay - timedelta(minutes=1)
     fired, degraded = [], []
+    # 有正在形成的 K 线时，收完那一根的结果下一次检测才定（K 线时刻比 now − delay 早一分钟）
+    late = prices.delay + (timedelta(minutes=1) if prices.forming else timedelta(0))
     t = start
     while t <= end:
         if t in restarts:
@@ -207,7 +224,7 @@ async def live_rows(settings, calendar, prices: ClockedPrices, start: datetime, 
         prices.now = t + timedelta(seconds=20)
         got = await mon.tick(now=prices.now)
         for a in got:
-            assert t - a.ts <= prices.delay or a.ts >= tail_from, f"实盘检出晚了：{a.symbol} K 线 {a.ts}，检出 {prices.now}"
+            assert t - a.ts <= late or a.ts >= tail_from, f"实盘检出晚了：{a.symbol} K 线 {a.ts}，检出 {prices.now}"
         degraded += [v for v in mon.degraded_status().values() if v not in degraded]
         fired += got
         t += timedelta(minutes=1)
@@ -239,7 +256,8 @@ def assert_same(live: list[Row], replay: list[Row], *, min_alerts: int = 1) -> N
 
 
 async def check(settings, calendar, bars, daily, *, now, days, delay=0, night=False, min_alerts=1,
-                kinds: tuple[str, ...] | None = None, restarts=(), degraded_ok=False) -> list[Row]:
+                kinds: tuple[str, ...] | None = None, restarts=(), degraded_ok=False,
+                forming: dict[datetime, float] | None = None) -> list[Row]:
     """回放 days 天，再从回放的第一段开盘起实盘逐分钟跑到最后一段收盘后（有延迟时多跑 TAIL_WINDOW，等段尾补检），比两边的推送。
     kinds：只比这几类段（省时间：实盘从其中最早一段开盘才开始跑）；它们不能和别的段共用 key（冷却状态会不一样）。
     restarts：实盘在这些时刻重启。degraded_ok=False 时断言实盘从没走降级估计（否则比的只是降级路径）。"""
@@ -252,7 +270,8 @@ async def check(settings, calendar, bars, daily, *, now, days, delay=0, night=Fa
         rep_alerts = [(g, a) for g, a in rep_alerts if g.kind in kinds]
     start = min(g.open for g in segs)
     end = max(g.close for g in segs) + (TAIL_WINDOW if delay else timedelta(minutes=2))
-    live = await live_rows(settings, calendar, ClockedPrices(bars, daily, delay=timedelta(minutes=delay), night=night),
+    live = await live_rows(settings, calendar, ClockedPrices(bars, daily, delay=timedelta(minutes=delay), night=night,
+                                                             forming=forming),
                            start, end, segs, restarts={r.replace(second=0, microsecond=0) for r in restarts})
     assert_same(live.rows, rep, min_alerts=min_alerts)
     # 实盘没有回放以外的异动：只比一部分段时，多出来的只能属于没比的那几类
@@ -429,3 +448,130 @@ async def test_night_premarket_other_seed(settings, calendar, seed):
     settings.universe.classes["us_equity"] = AlertRules(hours="24x5")
     _, bars, daily = night_pre_market(calendar, seed=seed)
     await check(settings, calendar, bars, daily, now=et(TUE, 9, 30), days=1, night=True, min_alerts=2)
+
+
+# ───────── 正在形成的那一分钟（2026-12-05 一周实盘核查；作者选方案 a） ─────────
+# 实盘检测时最新一根 K 线常常还没收完（实时行情那一分钟才走了几十秒；Naver 实测之后还会改 0.1–0.67%），回放用的都是收完的。
+# 原来实盘只带着它评估：收完的那根越线、下一分钟又回去的会漏推（12-04 SKHY 15:15、LITE 14:42）。现在每次检测先评估它之前的
+# （都已收完，和回放在那一分钟看到的一样），再带上它评估（jobs/monitor.IntradayMonitor._evaluate）。
+
+
+def one_minute_spike(calendar, k=100, move=-0.04):
+    """只盯盘中：第 k 分钟一根 -4%，下一分钟就回去。"""
+    segs = us_segments(calendar, DAY)
+    mu, mu_d = make_bars(segs, price=110.0, spikes={(("regular", DAY), k): move})
+    soxx, soxx_d = make_bars(segs, price=250.0, seed=4)
+    return segs, {"MU": mu, "SOXX": soxx}, {"MU": mu_d, "SOXX": soxx_d}
+
+
+@pytest.mark.parametrize("delay", [0, 20], ids=["realtime", "delayed20"])
+async def test_closed_bar_crossing_is_caught_after_it_closes(settings, calendar, delay):
+    """第 100 分钟收完时 -4%，但检测那一刻它只走了两成（-0.8%）；下一次检测时第 101 分钟已经回去了九成。
+    原来实盘两次都看不到越线（回放推了）；现在下一次检测先评估收完的第 100 分钟，和回放同一根 K 线、同样的价。"""
+    isolate(settings, ("MU",))
+    quiet(settings)
+    settings.universe.classes["us_equity"] = AlertRules(hours="regular")
+    segs, bars, daily = one_minute_spike(calendar)
+    k = at_min(segs, "regular", DAY, 100)
+    rows = await check(settings, calendar, bars, daily, now=et(DAY, 16, 40), days=1, delay=delay, kinds=("regular",),
+                       forming={k: 0.2, k + timedelta(minutes=1): 0.9})
+    assert any(r[0] == k.strftime("%m-%d %H:%M") and r[4][0][:2] == ("rapid", -1) for r in rows)
+
+
+async def test_forming_bar_overshoot_still_pushes_early(settings, calendar):
+    """反过来：检测那一刻正在形成的那根先冲过了线（-4%），收完时只有 -1%（不够推）。方案 a 保留“早推”：实盘照样推这一条
+    （K 线时刻是那一分钟，价是当时的价），回放没有；收完以后同一根 K 线不再推，之后两边一样。"""
+    isolate(settings, ("MU",))
+    quiet(settings)
+    settings.universe.classes["us_equity"] = AlertRules(hours="regular")
+    segs, bars, daily = one_minute_spike(calendar, move=-0.01)
+    k = at_min(segs, "regular", DAY, 100)
+    rep, rsegs, _ = await replay_rows(settings, calendar, ClockedPrices(bars, daily), now=et(DAY, 16, 40), days=1)
+    rsegs = [g for g in rsegs if g.kind == "regular"]
+    rep = [r for r in rep if r[2] == "regular"]
+    live = await live_rows(settings, calendar, ClockedPrices(bars, daily, forming={k: 4.0}),
+                           min(g.open for g in rsegs), max(g.close for g in rsegs) + timedelta(minutes=2), rsegs)
+    extra = [r for r in live.rows if r not in rep]
+    assert [(r[0], r[4][0][:2]) for r in extra] == [(k.strftime("%m-%d %H:%M"), ("rapid", -1))]
+    assert [r for r in live.rows if r not in extra] == sorted(rep, key=lambda r: r[:2])
+
+
+def _parse(ts: str) -> datetime:
+    return datetime.strptime(f"2026-{ts}", "%Y-%m-%d %H:%M")
+
+
+def never_later(rep: list[Row], live: list[Row], cool: timedelta) -> list[str]:
+    """回放推的每一条触发，实盘都要有同代码、同段 key、同规则同方向（全天档位不低于它）、K 线时刻不晚于它、早不超过 cool 的一条。
+    返回找不到的（排好版）。"""
+    out = []
+    for r in rep:
+        for tr in r[4]:
+            if not any(lr[1] == r[1] and lr[3] == r[3] and timedelta(0) <= _parse(r[0]) - _parse(lr[0]) <= cool
+                       and any(lt[:2] == tr[:2] and (tr[3] is None or (lt[3] or 0) >= tr[3]) for lt in lr[4])
+                       for lr in live):
+                out.append(fmt(r))
+    return out
+
+
+@pytest.mark.parametrize("delay", [0, 20], ids=["realtime", "delayed20"])
+@pytest.mark.parametrize("seed", range(1, 9))
+async def test_live_with_forming_bars_never_later_than_replay(settings, calendar, seed, delay):
+    """一整天每一分钟在检测时都只走了一到九成（随机）：实盘推的可以比回放早、多，但回放推的每一条实盘都有，K 线时刻
+    和它相同或早一分钟（never_later）。原来（只带着正在形成的那根评估）会漏推或晚一分钟以上才推。另外两处配合：冷却记录换成收完的值
+    （AlertGate.settle）、同一根 K 线上推过的急涨急跌不吸收全天档位；delayed20 还要段尾补检在最后一根收完后再检一次。
+    形成中的那根先冲过头（> 1）、收完又不越线时，早推的那条改变了冷却状态，之后可能和回放分叉——方案 a 留下的代价，不在这里测。"""
+    isolate(settings, ("MU",))
+    quiet(settings)
+    settings.universe.classes["us_equity"] = AlertRules(hours="regular")
+    bars, daily = wave_day(calendar)
+    reg = next(g for g in us_segments(calendar, DAY) if g.kind == "regular" and g.day == DAY)
+    rng = np.random.default_rng(seed)
+    forming = {reg.open + timedelta(minutes=i): float(rng.uniform(0.1, 0.9)) for i in range(reg.minutes)}
+    rep, rsegs, _ = await replay_rows(settings, calendar, ClockedPrices(bars, daily), now=et(DAY, 16, 40), days=1)
+    rsegs = [g for g in rsegs if g.kind == "regular"]
+    rep = [r for r in rep if r[2] == "regular"]
+    assert len(rep) >= 4
+    live = await live_rows(settings, calendar, ClockedPrices(bars, daily, delay=timedelta(minutes=delay), forming=forming),
+                           min(g.open for g in rsegs), max(g.close for g in rsegs) + TAIL_WINDOW, rsegs)
+    missing = never_later(rep, live.rows, timedelta(minutes=1))
+    assert not missing, "回放推了、实盘没有（或晚了）：\n" + "\n".join(missing)
+
+
+@pytest.mark.parametrize("seed", range(1, 4))
+async def test_sparse_night_with_forming_bars_never_later_than_replay(settings, calendar, seed):
+    """夜盘、盘前（稀疏、带错价，去错价用最近 3 根真实 K 线的中位数）也一样。这一条守的是“形成中 + 稀疏 + 去错价”不出新的不一致；
+    它在改动前的代码上也能过（审查 2026-12-05）：稀疏时段单独一根越线的会被去错价挡掉，“收完才越线、下一根又回去”在这里推不出来，
+    没有新 K 线时最后那根本来就按收完的值再看，所以分不出改没改；区分改动的是正规时段那几条。"""
+    isolate(settings, ("MU",))
+    quiet(settings)
+    settings.universe.classes["us_equity"] = AlertRules(hours="24x5")
+    segs, bars, daily = night_pre_market(calendar)
+    rng = np.random.default_rng(seed)
+    forming = {t.to_pydatetime(): float(rng.uniform(0.1, 0.9)) for t in bars["MU"].index.union(bars["SOXX"].index)}
+    rep, rsegs, _ = await replay_rows(settings, calendar, ClockedPrices(bars, daily, night=True), now=et(TUE, 9, 30), days=1)
+    assert len(rep) >= 2
+    live = await live_rows(settings, calendar, ClockedPrices(bars, daily, night=True, forming=forming),
+                           min(g.open for g in rsegs), max(g.close for g in rsegs) + timedelta(minutes=2), rsegs)
+    missing = never_later(rep, live.rows, timedelta(minutes=1))
+    assert not missing, "回放推了、实盘没有（或晚了）：\n" + "\n".join(missing)
+
+
+@pytest.mark.parametrize("seed", range(1, 5))
+async def test_restart_with_forming_bars_changes_nothing(settings, calendar, seed):
+    """有正在形成的 K 线时中途重启（同一个库）：冷却从 alerts 表恢复，按正在形成的那根推过、后来换成收完的值的（AlertGate.settle →
+    Storage.settle_alert）恢复成换过的值。重启与否，实盘推的一样。"""
+    isolate(settings, ("MU",))
+    quiet(settings)
+    settings.universe.classes["us_equity"] = AlertRules(hours="regular")
+    bars, daily = wave_day(calendar)
+    reg = next(g for g in us_segments(calendar, DAY) if g.kind == "regular" and g.day == DAY)
+    rng = np.random.default_rng(seed)
+    forming = {reg.open + timedelta(minutes=i): float(rng.uniform(0.1, 0.9)) for i in range(reg.minutes)}
+    end = reg.close + timedelta(minutes=2)
+    base = await live_rows(settings, calendar, ClockedPrices(bars, daily, forming=forming), reg.open, end, [reg])
+    restarts = {reg.open + timedelta(minutes=k) for k in range(5, reg.minutes, 7)}  # 每 7 分钟重启一次
+    again = await live_rows(settings, calendar, ClockedPrices(bars, daily, forming=forming), reg.open, end, [reg],
+                            restarts=restarts)
+    assert len(base.rows) >= 4
+    assert again.rows == base.rows, "\n".join(difflib.unified_diff([fmt(r) for r in base.rows], [fmt(r) for r in again.rows],
+                                                                     "不重启", "重启", lineterm=""))

@@ -17,9 +17,12 @@
   每晚汇总推送，也写进简报和归因。
 - **飞书推送与对话**：推送、回复挂接都走飞书机器人（长连接，不需要公网地址）。给机器人发消息就能提问，它会自己查宏观数据、
   走势、新闻、异动记录和日历再回答。可选：把事件日历同步成飞书日程、把每条异动写进飞书多维表格，方便事后标注真实原因。
-- **本机网页**：总览（对话、消息流、宏观看板）、异动列表与详情、简报存档、事件日历、宏观趋势页（含议息预期）、灵敏度调节。
+- **本机网页**：总览（对话、消息流、宏观看板）、异动列表与详情、简报存档、事件日历、宏观趋势页（含议息预期）、持仓、灵敏度调节、设置
+  （大模型、推送、密钥……都能在网页上改，第一次用有首次向导）。
   只给本机用，可以在 Chrome / Safari 里装成独立应用。
 - **本地分钟线库**：宏观变量和持仓的 1 分钟线每两分钟存一次，不受 Yahoo“1 分钟线只保留约 30 天”的限制。
+- **macOS app**：Apple Silicon 的 Mac 下载 DMG 就能用，不用装 Python；盯盘在后台由系统托管，菜单栏看状态，窗口里就是本机网页。
+  也可以照旧从源码 / 命令行运行（Linux 也行）。
 - **大模型默认用本机**：LM Studio 里的 Qwen 27B，不花钱，数据不出本机；也可以按任务切到 Claude 或 OpenAI。
   没有大模型时一切照常运行，简报和归因降级成新闻列表。
 
@@ -31,7 +34,76 @@
 
 ## 快速开始
 
-不需要任何 key：行情、新闻、公告、宏观日程都有免费来源。需要 Python ≥ 3.11（推荐 3.12）。
+两种装法，功能一样：
+
+- **macOS app**（Apple Silicon、macOS 14+）：下载 DMG、拖进“应用程序”就能用，不需要装 Python 或任何开发工具；盯盘在后台由系统托管，
+  窗口里就是本机网页。见下面的「macOS app」。
+- **命令行版 / 从源码运行**（macOS、Linux）：`tsen` 命令行，适合想改代码、在服务器上跑、或习惯终端的人。见「命令行版 / 从源码运行」。
+
+两种都不需要任何 key：行情、新闻、公告、宏观日程都有免费来源。
+
+### macOS app
+
+只支持 Apple Silicon（M 系列芯片）的 Mac、macOS 14 及以上。app 里自带 Python 和全部依赖。
+
+1. **下载安装**：到 [Releases](https://github.com/fengchaoya/tickersentinel/releases) 下载 `TickerSentinel-<版本>-arm64.dmg`，打开后把
+   **TickerSentinel** 拖进“应用程序”，**再从“应用程序”里打开**。直接在 DMG 里打开时不能启动盯盘（推出 DMG 后后台服务就找不到程序了）。
+2. **第一次打开被拦下**：app 只做了免费的临时签名、没有经过苹果公证，第一次打开 macOS 会提示无法验证、拒绝打开。到
+   “系统设置 → 隐私与安全性”，往下找到 TickerSentinel 那一行，点 **仍要打开**，再确认一次；以后就不会再问。也可以在终端里去掉下载时带上的隔离属性：
+
+   ```bash
+   xattr -dr com.apple.quarantine /Applications/TickerSentinel.app
+   ```
+
+3. **首次设置**：窗口会说明数据放在哪（默认 `~/Library/Application Support/TickerSentinel`，可以先换位置），点“初始化”用示例配置建好数据文件夹，
+   接着进入**首次向导**：基本（时区、涨跌颜色）→ 我的股票 → 大模型 → 推送（可以在网页上绑定飞书）→ 数据源（可选的 key）→ 检查并启动。
+   每一步都能跳过，以后再改；都不改也能跑：示例配置持有 LITE，推送显示在网页总览的消息流里。
+   已经在用命令行版的，改点“选择文件夹导入…”，见下面的「从源码目录迁移」。
+4. **以后改配置**：在 app 里改，不用手改文件。设置在菜单的“盯盘设置…”（⌘⇧,，也就是网页的设置页：大模型、推送、数据源的 key、定时任务……），
+   持仓和板块联动在网页的“持仓”页，警报阈值在“灵敏度”页。大多数设置保存后马上生效；要重启盯盘的，页面顶部会提示“现在重启”。
+   配置文件改坏了（盯盘起不来）时，窗口会打开配置修复页：撤销最近一次修改，或直接编辑出错的文件。
+   想手改文件也可以（菜单栏图标 →“打开配置文件夹”，格式见下面的「配置」）：`assets.yaml` 和 `themes/` 改了一分钟内自动生效，
+   `settings.yaml`、`.env` 的大多数项也会自动生效，要重启的同样在网页上提示。
+5. **启动盯盘**：向导最后一步、或工具栏的“启动”。之后盯盘由系统（launchd）在后台托管：关掉窗口、退出 app 都照常运行，登录后自动起来，崩溃了自动重启。
+   要停就点“停止盯盘”，或菜单里的“停止盯盘并退出”。窗口里就是本机网页（也可以“在浏览器中打开”）。
+
+菜单栏图标里还有：状态和最后一次心跳、查看日志、安装命令行工具、检查更新、设置（语言、数据文件夹、盯盘时防止空闲睡眠、登录时打开窗口）。
+界面有中文和英文，跟随系统，也可以在设置里选；和网页里的“中 / EN”互相同步。
+
+**数据在哪、怎么换**：数据文件夹里的样子和源码目录一样：
+
+| 路径 | 内容 |
+|---|---|
+| `config/` | `settings.yaml`、`assets.yaml`、`themes/`（初始化时从示例拷来，之后就是你自己的配置） |
+| `.env` | 密钥（权限 600，见「密钥：`.env`」） |
+| `data/` | 主库、分钟线库等（见「数据与存储」） |
+| `logs/` | `tsen.log`（运行日志，5 MB × 5 滚动）、`launchd.log`（只有警告、错误和崩溃时的回溯） |
+
+换位置：设置 → 通用 → 数据文件夹 →“更换…”（要先停止盯盘）。这只是改用另一个文件夹，不会搬动原来的数据：要带上原来的数据，
+停止盯盘后在 Finder 里把整个文件夹挪过去，再在设置里选它；选的是空文件夹时会再走一遍首次设置。“恢复默认”换回默认位置。
+建议就用默认位置：不要选“文稿”“桌面”“下载”、iCloud 云盘、网盘或外接卷里的文件夹——后台的盯盘服务读写这些位置要另外授权，
+app 是临时签名的，每次更新都要重新授权，授权之前盯盘会反复崩溃（选到这些位置时 app 会提醒）。装过命令行工具的，换文件夹后 `tsen` 也跟着换。
+
+**从源码目录迁移**：先停掉旧的 `tsen run`（包括自己配的 launchd 服务，否则两边会各推一遍），再在首次设置里点“选择文件夹导入…”选旧的项目目录
+（命令行：`tsen migrate --from ~/path/to/tickersentinel`）。会把 `.env`、`config.local/`（以及改过的 `config/`）、`data/` 拷过来：数据库按快照拷，
+只读旧目录、不改它；`data/scope_history/` 不拷（里面记的是旧目录的路径）。`.env` 里的 `TICKERSENTINEL_SETTINGS=config.local/settings.yaml` 搬过来照样能用。
+数据文件夹里已经有主库时拒绝（不覆盖数据）。迁移之后正式运行只在 app 的数据文件夹，源码目录只放代码，它的 `data/` 不再更新、只当备份：
+终端里的 `tsen` 换成 app 的（见下面「命令行工具」），也不要再在源码目录里跑 `tsen run` / `tsen web`——会和 app 重复推送、抢 8765 端口（app 的服务在跑时，源码目录里的 `tsen run` 会拒绝启动，`tsen web` 会提醒）。
+接着改代码的，开发和上线的做法见 [packaging/README.md](packaging/README.md)「正式运行在 app 时：开发与上线」。
+
+**命令行工具**：菜单里“安装命令行工具…”会写一个 `~/.local/bin/tsen`，用的是 app 里的 Python 和 app 的数据文件夹，`tsen check`、`tsen replay`、
+`tsen scope add` 这些命令照样能用（要 `~/.local/bin` 在 PATH 里）。那个位置已经有别的 `tsen`（例如指向源码目录 `.venv` 的软链接）时不覆盖，先自己删掉它：
+从源码目录迁移过来的，那个软链接读写的还是源码目录里的旧数据，`ls -l ~/.local/bin/tsen` 看到 `-> …/.venv/bin/tsen` 就 `rm ~/.local/bin/tsen`，再点“安装命令行工具…”。
+改代码时用源码目录的 `.venv/bin/tsen` 或 `python -m tickersentinel`。挪动了 app 之后再打开一次，脚本会自动改成新位置。
+
+**更新**：菜单里“检查更新…”会对比 GitHub 上的最新版本，有新版就打开 Releases 页面（不自动下载）。先点“停止盯盘并退出”，用新 DMG 里的 app
+替换“应用程序”里的旧版，再打开、启动盯盘。数据文件夹不受影响。没先停就替换了的，窗口顶部会提示“盯盘还在跑旧版本”，点“重启盯盘”换成新版。
+
+**卸载**：“停止盯盘并退出”，把 app 拖进废纸篓；数据文件夹要不要留自己决定。
+
+### 命令行版 / 从源码运行
+
+需要 Python ≥ 3.11（推荐 3.12）。从源码运行（想改代码、要跑测试的用这种）：
 
 ```bash
 git clone https://github.com/fengchaoya/tickersentinel.git && cd tickersentinel
@@ -43,16 +115,31 @@ cp .env.example .env               # 先不填也能跑；建议填 SEC_EDGAR_US
 ```
 
 仓库里的示例配置持有一只光模块股（Lumentum，LITE），推送渠道是 `console`（只打印到终端，同时写进 `data/outbox.log`）。
-换成自己的持仓、接上飞书和本地大模型，见下面的「配置」。
+换成自己的持仓、接上飞书和本地大模型：在网页的“持仓”“设置”页里改（`tsen run` 的网页；不想先跑起来就用 `tsen web --setup`，
+它不盯盘，只开设置、持仓、首次向导几页），或者照下面的「配置」手改文件。
+
+只想用、不改代码，也可以装成命令行工具（数据放在平台默认的数据文件夹，macOS 上和 app 同一个，见下）：
+
+```bash
+uv tool install "tickersentinel[web,feishu] @ git+https://github.com/fengchaoya/tickersentinel"
+tsen init                          # 建数据文件夹：config/（示例配置）、.env（空白模板）、data/、logs/；已有的文件从不覆盖
+tsen check
+```
 
 - [uv](https://docs.astral.sh/uv/) 会自动下载合适的 Python（`brew install uv`，或 `curl -LsSf https://astral.sh/uv/install.sh | sh`）。
   不用 uv：`python3 -m venv .venv && .venv/bin/pip install -e ".[dev,web]"`。
 - 一共四组可选依赖：`web`（本机网页）、`feishu`（飞书推送、对话、日历 / 表格同步）、`dev`（测试）、`telegram`（还没实现）。
   没装 `web` 时 `tsen run` 照常运行，只是没有网页；没装 `feishu` 时飞书推送退回终端打印。
-- **请用 `-e` 在克隆下来的目录里安装**：程序按包所在的位置找项目目录（`config/`、`.env`、`data/`），所以在任何目录下运行 `tsen` 都可以。
-  包装在别处时，用环境变量 `TICKERSENTINEL_HOME` 指向项目目录（要在 shell 里设置，不能写进 `.env`：`.env` 本身就是在项目目录里找的）。
+- **数据文件夹**（`config/`、`.env`、`data/`、`logs/` 所在的目录，下文也叫“项目目录”）按这个顺序找：环境变量 `TICKERSENTINEL_HOME`（要在 shell 里设置，
+  不能写进 `.env`：`.env` 本身就在这个目录里）> 用 `-e` 在克隆下来的目录里装时就是那个目录（所以在任何目录下运行 `tsen` 都可以）>
+  平台默认（macOS `~/Library/Application Support/TickerSentinel`，Linux `~/.local/share/tickersentinel`）。`tsen check` 第一行会写明用的是哪个。
+  几种装法可以指向同一个数据文件夹，但同一时刻只能有一个 `tsen run` 在跑。
 
 ## 配置
+
+用 macOS app 的，日常的配置都在界面里改：大模型、推送（含飞书绑定）、数据源的 key、定时任务、高级选项在“盯盘设置…”（网页的 `/settings`），
+持仓和板块联动在“持仓”页，警报阈值在“灵敏度”页；第一次用有首次向导。从源码运行的同样能用这几页（`tsen run` 的网页，或 `tsen web --setup`）。
+这一节写的是配置文件本身，给想手改、想知道每一项在哪的人。
 
 ### 配置文件分三处
 
@@ -66,7 +153,9 @@ cp .env.example .env               # 先不填也能跑；建议填 SEC_EDGAR_US
 没有持仓引用它，所以不生效。想试试，去掉 `assets.yaml` 里 MU 那几行的注释即可。`tsen scope` 一屏看完现在的监控范围。
 
 所有字段写错名字都会直接报错（不会悄悄忽略）。`assets.yaml` 和 `themes/` 改了以后，正在运行的 `tsen run` 一分钟内自动读到，
-推一条“监控范围已更新”；`settings.yaml` 改了要重启。
+推一条“监控范围已更新”。`settings.yaml` 和 `.env` 也是一分钟内读到：大模型、简报 / 汇总时间、归因和对话开关这类立即生效，
+其余（时区、推送渠道、数据源、检测参数、网页端口……）要重启 `tsen run`，网页顶部会提示“N 项改动要重启盯盘才生效”。
+写错了读不通时，`tsen run` 照旧按原来的配置跑并提醒一次；盯盘停着时网页的配置修复页（`/setup/repair`）能撤销最近一次修改或直接改原文。
 
 **用自己的持仓**：把 `config/` 整个复制成 `config.local/`（已在 `.gitignore` 里），让程序读那一份。这样持仓不会随 git 公开，
 拉取更新时也不会和示例配置冲突；`tsen scope add / tune` 也写到那里。
@@ -83,7 +172,9 @@ cp -R config config.local
 
 ### 密钥：`.env`
 
-密钥和个人信息只放项目根目录的 `.env`（不进 git；`.env.example` 是空白模板）。等号后面直接填值。**都不填也能运行**，对应功能自动跳过或降级：
+密钥和个人信息只放项目根目录（数据文件夹）的 `.env`（不进 git；`.env.example` 是空白模板）。等号后面直接填值；也可以在网页设置页的
+“大模型”“推送”“数据源”几组里填（写回 `.env`、权限 600、不留备份；页面只显示填没填和末 4 位，每个 key 旁边有“测试”）。
+**都不填也能运行**，对应功能自动跳过或降级：
 
 | 变量 | 用途 | 不填会怎样 |
 |---|---|---|
@@ -102,7 +193,7 @@ cp -R config config.local
 
 | 段 | 默认值 |
 |---|---|
-| `timezone` | 本地时区（IANA 名称）。示例写的是 `America/New_York`，先改成你自己的。影响简报、事件刷新和每晚汇总的时间，“明天”是哪天，推送和网页上显示的时间，飞书多维表格的时区。异动检测按各交易所自己的日历，和它无关 |
+| `timezone` | 本地时区（IANA 名称）。示例写的是 `America/New_York`，先改成你自己的（首次向导会按电脑的时区预填）。影响简报、事件刷新和每晚汇总的时间，“明天”是哪天，推送和网页上显示的时间，飞书多维表格的时区。异动检测按各交易所自己的日历，和它无关 |
 | `briefs` | 盘前 07:30（只在交易日）、收盘后 15 分钟（提前收盘日跟着提前）、周报周六 09:00（有建议时末尾附“联动体检”） |
 | `monitor` | 每 60 秒检测一次（`interval_seconds`）；同主题合并推送 10 分钟（`merge_minutes`，0 = 每只单独推）；冷却 15 分钟等检测参数在 `monitor.price` |
 | `events` | 每天 06:40、18:30 刷新，20:00 汇总；收集未来 100 天（`lookahead_days`）；宏观日程 `events.macro`；手工录入 `events.manual` |
@@ -111,7 +202,7 @@ cp -R config config.local
 | `llm` | 大模型供应商 `providers` 和每个任务用哪个 `tasks`（见下） |
 | `notify` | 推送渠道 `provider: console \| feishu`；`feishu_domain: feishu \| lark`；飞书同步 `feishu_sync` |
 | `web` | `enabled`、`port: 8765`、`up_color: red`（红涨绿跌，`green` 反过来）；`host` 只能是本机回环地址 |
-| `bars` | 分钟线库：每 120 秒采集、新代码补 29 天、超过 120 天的压成 5 分钟线 |
+| `bars` | 分钟线库：每 120 秒采集、新代码补 29 天、1 分钟线默认一直保留（`keep_minute_days` 设了才压成 5 分钟线） |
 | `storage` | 数据库路径（默认都在 `data/` 下） |
 
 `sources.prices.korea`：首尔股票（.KS / .KQ）的分钟线与报价。`yfinance`（默认）延迟约 20 分钟、每天 14:59 以后没有、没有 NXT 盘前盘后；
@@ -131,14 +222,23 @@ cp -R config config.local
 3. “思考”模式是关着的（`reasoning_effort: none`）：整理新闻不需要长推理，快好几倍。作者本机（M5 Pro / 64 GB）实测：
    一次归因约 15 秒，一份简报约 40 秒，一次对话十几到五十秒。
 
-- 换模型：改 `llm.providers.local.model`。换成 Ollama 等其他 OpenAI 兼容的服务：改 `base_url` 和 `model`，删掉 `lmstudio` 那一段。
+- 换模型：设置页的“大模型”组会列出 LM Studio 里已下载的模型（装没装、开没开、哪个已加载），选一个、点“测试”；手改是 `llm.providers.local.model`。
+  换成 Ollama 等其他 OpenAI 兼容的服务：改 `base_url` 和 `model`，删掉 `lmstudio` 那一段（设置页里加一个“OpenAI 兼容”档案也行）。
 - 本地模型不能联网检索，归因只依据程序收集到的新闻和公告。想让 Claude 联网补充检索：`llm.tasks.attribution` 写成
   `[anthropic]`（只用 Claude）或 `[local, anthropic]`（本地失败时才用），并在 `.env` 填 `ANTHROPIC_API_KEY`。
 - 每个任务可以列几个供应商，依次尝试，都失败才降级。
 
 ### 推送：飞书
 
-推送和回复都走飞书机器人，用长连接收消息，**不需要公网地址或服务器**。一次性设置约 15 分钟：
+推送和回复都走飞书机器人，用长连接收消息，**不需要公网地址或服务器**。一次性设置约 15 分钟。
+
+**在网页上绑定**（首次向导的“推送”一步，或设置页“推送”组的“绑定会话”）：页面左边列出飞书后台要做的事（下面第 1–7 步，每步带链接），
+贴上 App ID / App Secret 后网页自己建长连接（代替第 5 步的 `tsen feishu setup`）；你在飞书里给机器人发一句话，页面显示是哪个会话、谁发的，
+点确认就写好 `FEISHU_CHAT_ID`（单聊时连同你的 open_id）并把推送渠道切到飞书（代替第 8、10 步）。群聊不会自动记下你：到“设置 → 推送”填“飞书主人 open_id”，
+或先用单聊绑定一次。盯盘正在用同一个飞书应用时，要在 app 的主窗口里绑定（复用正在跑的连接），或先停掉盯盘。
+> 网页绑定只做过离线测试（模拟的飞书连接），第一次在真实飞书上用时请留意页面的提示；不行就照下面的命令行步骤来。
+
+**命令行步骤**：
 
 0. **安装 SDK**：`uv pip install -e ".[feishu]"`。用国际版 Lark 的话，把 `notify.feishu_domain` 改成 `lark`（推送和日历 / 表格同步共用）。
 1. **创建应用**：[飞书开放平台开发者后台](https://open.feishu.cn/app)（Lark：open.larksuite.com/app）→「创建企业自建应用」。
@@ -196,7 +296,7 @@ cp -R config config.local
 
 ### 先让终端找得到 `tsen`
 
-`tsen` 装在项目的 `.venv` 里，新开的终端默认找不到它。任选一种：
+`tsen` 装在项目的 `.venv` 里，新开的终端默认找不到它。任选一种（用 macOS app 的不要建下面这个软链接，用 app 菜单里的“安装命令行工具…”，见上面「macOS app」）：
 
 ```bash
 # 一次设置，以后任何终端都能用（在项目目录里执行）
@@ -259,8 +359,9 @@ tsen scope tune LITE        # 调警报阈值：按日波动建议，或 --day 5
 tsen scope prompt LITE      # 打印给 Claude Code 准备联动候选的上下文（项目技能 add-holding 用）
 tsen ask "LITE 今天为什么跌？"  # 在终端里提问（只读预览，不留记录）；加 --keep 用正式库、记住上下文（--keep /new 清空）
 tsen web                    # 打开本机网页（见下）
+tsen web --setup            # 设置模式网页：不盯盘，只有设置、持仓、首次向导、配置修复（配置读不通也能开）
 tsen bars                   # 分钟线库：每个代码存到了哪天
-tsen bars --backfill        # 不开 tsen run 也能补最近 29 天（--days N、--symbols A,B）；--compact 立即压缩旧数据
+tsen bars --backfill        # 不开 tsen run 也能补最近 29 天（--days N、--symbols A,B）；--compact 立即压缩旧数据（要设 keep_minute_days）
 tsen feishu setup           # 飞书：建立长连接，打印 chat_id 和你的 open_id
 tsen feishu test            # 飞书：发测试消息和回复
 tsen feishu calendar-setup  # 飞书：建事件日历并共享给你（群聊时加 --open-id ou_xxx）
@@ -279,6 +380,9 @@ tsen feishu sync            # 飞书：立即同步日历、补齐表格、拉�
 `tsen run` 启动时顺带开一个只给本机用的网页，默认 http://127.0.0.1:8765。需要装 `web` 这组依赖；没装、端口被占用或
 `web.enabled: false` 时，启动消息里会写明原因，盯盘照常。
 
+网页有中英文两种界面：右上角的 **中 / EN** 按钮切换（记在浏览器 cookie 里），也可以在网址后面加 `?lang=en`；没选过时跟浏览器的语言。
+界面文字、图表、异动触发说明、事件标题会跟着换；推送正文、简报、归因、对话回答这些生成的内容照原样（中文）显示。
+
 | 页面 | 看什么 |
 |---|---|
 | 总览 `/` | 左边两个选项卡：**对话**（直接提问，见「对话」）和**消息流**（每条推送实时出现，归因挂在对应的异动下面；停在对话时选项卡上显示未读数；每条推送都有“问一下”按钮，带着这条推送的全文提问）。右边：宏观看板（实时快照，每行带最近 24 小时的小走势线，财政部收益率曲线带近 90 天走势，末尾一行议息预期）、今明两天的日程、今天的异动 |
@@ -287,6 +391,10 @@ tsen feishu sync            # 飞书：立即同步日历、补齐表格、拉�
 | 日历 `/calendar` | 月视图和列表视图（14 / 30 / 60 / 100 天）；全部 / 宏观 / 公司 / 持仓筛选；宏观与公司分色，持仓加粗，“预计”的日期虚线框；点开看详情 |
 | 简报 `/briefs` | 推送过的盘前 / 收盘简报和周报，按日期从新到旧；按种类、月份、日期范围、关键词筛选；点开看全文，上一份 / 下一份（← / →）、复制正文、“问一下”（到总览的对话里带着这份简报提问）。没送达的也列出来，标“未送达” |
 | 宏观 `/macro` | 各宏观变量和持仓的趋势图、“谁动了”排行、对比视图、收益率曲线、议息预期（见下） |
+| 持仓 `/holdings` | 现在的持仓、只盯盘的资产、主题；输入代码查名字和交易所 →“找联动”（和 `tsen scope add` 一样找同业、基准、夜间信号并回放预览）或“直接添加” → 确认写入；删除、撤销 |
+| 设置 `/settings` | 通用、大模型、推送、数据源、定时任务、盯盘、高级七组；保存前列出改前 → 改后和哪些要重启，可撤销最近一次；密钥只显示填没填和末 4 位；每个 key、每个大模型档案有“测试”；体检（同 `tsen check`）按组跑 |
+| 首次向导 `/setup` | 基本 → 我的股票 → 大模型 → 推送 → 数据源 → 检查并启动；每步可跳过，以后都能在设置里改（不在导航栏里，随时可以打开重走） |
+| 配置修复 `/setup/repair` | 配置读不通时：完整报错和出错的文件、撤销最近一次修改、直接编辑原文（整套验证通过才写入） |
 | 灵敏度 `/tune` | 每个资产的警报标准（每一项从哪来）、几倍日波动、最近 7 / 30 天推了几条；点开一行按日波动给建议（也可以自己填，写法同 `tsen scope tune`），后台回放对比“原来 / 改后”（同一波只是推送时刻变了的单独列出），确认后写入配置、可撤销。`tsen web --preview` 下只看不写 |
 
 **宏观页**（数据全部来自本地分钟线库，不现取）：
@@ -311,9 +419,10 @@ tsen feishu sync            # 飞书：立即同步日历、补齐表格、拉�
 - **单独打开**：`tsen web [--port N] [--no-open]`。`tsen run` 已经在运行就直接打开浏览器；没在运行时单独起一个网页：不检测、不定时推送，
   但网页上的提问、标注、“现在补抓”照样写进正式库（在网页对话里确认的 `/scope` 改动也照样写入配置）。端口被别的程序占着时会提示换一个端口。
   `tsen web --preview` 用正式库的内存副本，什么都不保存（提问照样能答，补抓不可用），随便点。
+  `tsen web --setup` 是设置模式：不建盯盘、不碰正式库，只开设置、持仓、首次向导和配置修复页，配置读不通也能打开（随机端口）；macOS app 在盯盘没跑时用的就是它。
 - **顶栏小标**：运行中 · 上次检测时间 / 检测出错 / 采集出错 / tsen run 未运行（超过 3 分钟没有检测）；悬停看启动时间、上次检测和分钟线采集。
 - **装成独立应用**：Chrome 菜单“投放、保存和分享 → 将页面作为应用安装”（或地址栏右侧的安装图标）；Safari 菜单“文件 → 添加到程序坞”。
-- 涨跌颜色默认红涨绿跌（`web.up_color: green` 反过来），右上角也能临时切换；浅色 / 深色跟随系统，也能手动切换。
+- 涨跌颜色默认红涨绿跌（`web.up_color: green` 反过来，设置页“通用”里也能改），右上角也能临时切换；浅色 / 深色跟随系统，也能手动切换。
 - 异动走势图先读本地分钟线库，库里没有的才去 Yahoo 现取；Yahoo 的 1 分钟线只保留约 30 天，更早又不在库里的异动只显示数字、不画图。
 - 消息流记录每一条推送（包括没送达的）；有这张表之前的推送从异动和简报记录里补上，标“历史记录”。
 
@@ -422,7 +531,7 @@ indicators:                       # 板块指标：只附在这个板块的异�
 （英伟达和 LITE 剔除大盘后的日收益相关只有 0.29，放进 peers 会把拆分带偏）。同一交易所有两只以上夜间信号时，合成一个等权篮子触发，
 一波行情只推一条；某一只自己动 ≥ 3% 且相对篮子也偏离这么多时才单独推（`overnight_single_pct`；`overnight_basket: false` 改成每只单独推）。
 
-**不想手写**：`tsen scope add 代码`（飞书 `/scope add 代码`）会替你找候选（Yahoo 的相似股票和行业龙头、Finnhub、已有主题），
+**不想手写**：网页的“持仓”页、`tsen scope add 代码`（飞书 `/scope add 代码`）会替你找候选（Yahoo 的相似股票和行业龙头、Finnhub、已有主题），
 取近一年日线逐个打分（同业和基准看最近 120 个交易日，夜间信号看最近 160 个；同业：剔除 SPY 后的残差相关 ≥ 0.5；基准：在行业 ETF 和同业篮子里挑 R² 高的；夜间信号：海外股票当天涨跌和
 它次日开盘跳空的偏相关 ≥ 0.3），按它的日波动换算警报阈值，和已有主题联动够强就并进去。写入前按建议阈值回放几天，告诉你大概推多少条；
 写入先备份到 `data/scope_history/`，`tsen scope undo` 撤销。
@@ -525,7 +634,7 @@ indicators:                       # 板块指标：只附在这个板块的异�
 - 存什么：基础宏观变量和生效主题的板块指标，加上持仓、基准、同业、夜间信号。改了监控范围，新代码自动开始存。
 - 怎么存：`tsen run` 每 120 秒（`bars.collect_seconds`）增量采集一次；新代码在后台补最近 29 天（`bars.backfill_days`）。
   白天用 Yahoo，美股夜盘用 Hyperliquid。财政部收益率曲线每 12 小时取一次，保留 2 年（`bars.treasury_years`）。
-  超过 120 天（`bars.keep_minute_days`）的 1 分钟线每天自动压成 5 分钟线，长期保留。纯程序，不用大模型，也不需要开着网页。
+  1 分钟线默认一直保留（免费来源大多只给最近几十天，过后补不回来）；设了 `bars.keep_minute_days` 时，超过它的每天压成 5 分钟线（省约 3/4 的空间）。纯程序，不用大模型，也不需要开着网页。
 - 占多大：作者的库在补了 29 天、又运行一周后约 41 MB。
 - `bars.enabled: false` 关掉采集。
 
@@ -542,7 +651,7 @@ indicators:                       # 板块指标：只附在这个板块的异�
   锁文件在数据库旁边（`data/tickersentinel.sqlite3.run.lock`），进程退出（含崩溃）时自动释放，不用手工删。
 - **更新代码后**：`git pull` 之后重启 `tsen run`（代码不会热更新；网页的静态文件带版本号，刷新页面就是新的）。
   重启时从数据库恢复冷却状态，当天推过的异动不会重推；依赖有变化时先重新 `uv pip install -e ".[dev,web,feishu]"`。
-- **Mac 上开机自动运行**（可选，下面是一个 launchd 示例，路径换成你自己的；放在 `~/Library/LaunchAgents/` 下，
+- **Mac 上开机自动运行**（用 macOS app 时不用管，app 已经这样托管；从源码运行时可选，下面是一个 launchd 示例，路径换成你自己的；放在 `~/Library/LaunchAgents/` 下，
   用 `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/tickersentinel.plist` 加载）：
 
   ```xml
@@ -593,10 +702,18 @@ uv pip install -e ".[dev,feishu,web]"   # 没装 feishu / web 时，相关的测
 
 测试用合成的行情和假数据源，读的是 `tests/fixtures/config/`（一份冻结的配置，和示例配置互不影响）。
 
-在 git worktree 里开发、主目录照常 `tsen run` 时：worktree 里的 tsen 不读写主目录的数据和配置，默认也不连飞书（`worktree.py`）。
-要用真实数据，先在 worktree 里运行 `tsen sandbox`，把主目录的 `.env`、`config.local/`、`data/` 拷一份（数据库按快照拷贝；
-`data/scope_history/` 不拷，它记的是主目录的路径，在 worktree 里撤销会改到主目录的配置）。
-借用主目录的 `.venv` 时，tsen 命令前要加 `PYTHONPATH=src`（pytest 已在 pyproject 里配好）。
+在 git worktree 里开发时：worktree 里的 tsen 不读写项目文件夹（主检出）、别的 worktree 和正式数据目录（macOS app 的数据文件夹）里的数据和配置，
+默认也不连飞书（`worktree.py`）。要用真实数据，先在 worktree 里运行 `tsen sandbox` 拷一份 `.env`、配置、`data/` 的快照（数据库按快照拷贝，
+正式运行时也一致）：默认从正式运行的数据目录拷——app 的盯盘服务用的那个数据文件夹，没装服务时是 app 的默认位置；那里没有主库时退回项目文件夹；
+`--from DIR` 指定别处，`--refresh` 重拷最新的；输出开头写明从哪拷的。`data/scope_history/` 不拷（它记的是源目录的路径，在 worktree 里撤销会改到正式配置）。
+借用项目文件夹的 `.venv` 时，tsen 命令前要加 `PYTHONPATH=src`（pytest 已在 pyproject 里配好）。
+
+用 macOS app 正式运行时，项目文件夹只放代码：看运行状况只读 app 数据文件夹里的 `logs/` 和库，`tsen export` 对着 app 的数据文件夹跑，
+改完代码合回 `dev`，在项目文件夹里 `python3 packaging/macos/build.py --install`（打包、冒烟，再停止盯盘 → 替换“应用程序”里的 app → 启动盯盘，新版起不来就换回旧版）。命令见 [packaging/README.md](packaging/README.md)「正式运行在 app 时：开发与上线」。
+
+macOS app 的外壳在 `packaging/macos/`（Swift，只要 Xcode 命令行工具）：`swift build`、`swift test` 在那个目录下跑；
+`python3 packaging/macos/build.py --smoke` 打出 `dist/TickerSentinel.app` 并做冒烟检查（`--dmg` 另出 DMG）。怎么打包、怎么发布见
+[packaging/README.md](packaging/README.md)，设计见 [docs/macos-app.md](docs/macos-app.md)。版本号只写在 `src/tickersentinel/__init__.py`。
 
 作者日常运行、跑测试用的组合：Python 3.12、yfinance 1.7.0、pandas 3.0、numpy 2.5、FastAPI 0.162、lark-oapi 1.7.5（macOS）。
 yfinance 限定在 1.x（`>=1.7,<2`）：程序用到它的几个内部接口来区分“取数失败”和“休市”。
@@ -618,6 +735,8 @@ src/tickersentinel/
   feishu/               飞书日历与多维表格同步
   scope/                tsen scope：查看、找候选、写入 / 撤销、调阈值、联动体检、飞书 /scope
   web/                  本机网页：FastAPI + Jinja2 + htmx + Lightweight Charts / ECharts（随包附带，不需要 Node 构建）
+  paths.py, home.py, appinfo.py   数据文件夹的位置、tsen init / migrate、给 macOS app 读的状态
+packaging/macos/        macOS app：Swift 外壳（SwiftUI + WKWebView + 菜单栏）、build.py（打 .app / DMG）、依赖锁
 tests/                  离线测试
 docs/decisions.md       设计决策的细节与实测记录（开发笔记）
 .claude/skills/add-holding/   Claude Code 项目技能：给新持仓准备联动候选

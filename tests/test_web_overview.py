@@ -660,3 +660,74 @@ async def test_macro_panel_without_bar_store_has_no_spark_column(settings, monke
     async with client(ctx) as c:
         r = await c.get("/partials/overview/macro")
     assert r.status_code == 200 and "<svg" not in r.text and "美债10年" in r.text
+
+
+async def test_stream_ends_when_server_starts_exiting(settings):
+    """服务器开始关闭（uvicorn 的 should_exit）时消息流提前醒来、结束：不等客户端断开，也不睡满一轮 poll。"""
+    import time
+    from types import SimpleNamespace
+
+    app = create_app(make_ctx(settings, storage=Storage(":memory:"), now=NOW))
+    app.state.uvicorn_server = SimpleNamespace(should_exit=False)
+
+    async def connected():
+        return False
+
+    gen = page_mod.stream_events(app, 0, connected, poll=30.0, ping=1e9)
+    assert (await gen.__anext__()).startswith("retry:")
+    nxt = asyncio.ensure_future(gen.__anext__())
+    await asyncio.sleep(0.05)
+    t0 = time.monotonic()
+    app.state.uvicorn_server.should_exit = True
+    with pytest.raises(StopAsyncIteration):
+        await asyncio.wait_for(nxt, 2)
+    assert time.monotonic() - t0 < 1.0
+
+
+async def test_embedded_server_stops_cleanly_with_open_stream(settings):
+    """真起一个内嵌网页、开着消息流时停止：在 uvicorn 的宽限期（3 秒）内结束，不打“Exception in ASGI application”的回溯
+    （app 模式下这些 ERROR 进 launchd.log，停一次服务多两段回溯）。"""
+    import logging
+    import socket
+    import time
+
+    import httpx
+
+    from tickersentinel.web.server import WebHandle, start_embedded
+
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    settings.web.host, settings.web.port = "127.0.0.1", port
+    handle = await start_embedded(make_ctx(settings, storage=Storage(":memory:"), now=NOW, mode="embedded"))
+    assert isinstance(handle, WebHandle), handle
+
+    records: list[logging.LogRecord] = []
+
+    class Grab(logging.Handler):
+        def emit(self, record):
+            records.append(record)
+
+    grab = Grab(level=logging.WARNING)
+    uv_log = logging.getLogger("uvicorn.error")  # uvicorn 配日志时会清掉这个 logger 原有的 handler：起好之后再挂
+    uv_log.addHandler(grab)
+    got_first = asyncio.Event()
+
+    async def listen():
+        async with httpx.AsyncClient(timeout=10) as c:
+            async with c.stream("GET", f"http://127.0.0.1:{port}/api/stream") as r:
+                async for _ in r.aiter_text():
+                    got_first.set()
+
+    reader = asyncio.create_task(listen())
+    try:
+        await asyncio.wait_for(got_first.wait(), 5)
+        t0 = time.monotonic()
+        await handle.stop()
+        elapsed = time.monotonic() - t0
+        await asyncio.wait_for(reader, 5)  # 服务器收尾后连接正常结束
+    finally:
+        uv_log.removeHandler(grab)
+        reader.cancel()
+    assert elapsed < 2.5, elapsed
+    assert not [r.getMessage() for r in records if r.levelno >= logging.ERROR]

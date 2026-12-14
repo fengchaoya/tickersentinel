@@ -43,6 +43,15 @@ class Session:
         return self.open <= ts < self.close
 
 
+# exchange_calendars 没收录的临时改时：交易所 → {日期: (当地开盘, 当地收盘)}。韩国高考（수능）那天 KRX 晚开晚收一小时
+# （10:00–16:30），NXT 盘前不开（detect/clock 的 ExchangeClock 不切盘前段），盘后照常到 20:00。高考日期由教育部提前一年多公布、
+# 不是固定的第几个周四（2024、2025 是第二个，2026 是第三个），每年补一行；没补上的那天按平时的 09:00–15:30 切段。
+SPECIAL_HOURS: dict[str, dict[date, tuple[time, time]]] = {
+    "XKRX": {d: (time(10, 0), time(16, 30)) for d in (
+        date(2023, 11, 16), date(2024, 11, 14), date(2025, 11, 13), date(2026, 11, 19), date(2027, 11, 18),
+    )},
+}
+
 EXPIRY_WARN_DAYS = 60  # 交易日历离到期不到这么多天时，启动消息和 tsen check 提醒升级 exchange_calendars
 
 
@@ -108,6 +117,9 @@ class MarketCalendar:
         if not self.is_session(day):
             return None
         bs, be = self._cal.session_break_start(ts), self._cal.session_break_end(ts)
+        if (hours := SPECIAL_HOURS.get(self.exchange, {}).get(day)) is not None:
+            o, c = (datetime.combine(day, t, tzinfo=self.tz).astimezone(UTC) for t in hours)
+            return Session(day=day, open=o, close=c)  # 改时的那几天（高考日）没有午休
         return Session(
             day=day,
             open=self._cal.session_open(ts).to_pydatetime().astimezone(UTC),
@@ -115,6 +127,10 @@ class MarketCalendar:
             break_start=None if pd.isna(bs) else bs.to_pydatetime().astimezone(UTC),
             break_end=None if pd.isna(be) else be.to_pydatetime().astimezone(UTC),
         )
+
+    def special_hours(self, day: date) -> bool:
+        """day 是不是临时改时的交易日（SPECIAL_HOURS；首尔高考日：NXT 盘前不开）。"""
+        return day in SPECIAL_HOURS.get(self.exchange, {})
 
     def holiday_names(self, start: date, end: date) -> dict[date, str]:
         """[start, end] 内的例行休市日 → 英文名称（exchange_calendars 的 regular_holidays；临时休市不在内）。"""

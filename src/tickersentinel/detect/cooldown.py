@@ -71,6 +71,10 @@ class AlertGate:
         推送之后价格反向收复过它幅度的一半以上的，也不算（读者知道的那个位置已经过去了）。"""
         need = ABSORB * (tr.level_pct or 0.0)
         for a_ts, mag, at, pos in self._rapid.get(key, []):
+            if at == alert.ts:
+                # 同一根 K 线上推过的：回放里两者在同一次检测里一起推（不吸收）。实盘可能先按正在形成的那根推了急涨急跌、
+                # 收完时才越过这一档（jobs/monitor._evaluate），照回放的口径单推这一档
+                continue
             same_wave = tr.anchor_ts is None or (a_ts is not None and a_ts >= tr.anchor_ts)
             if same_wave and mag >= need and not self._rebounded(alert, tr.direction, at, pos, mag):
                 return True
@@ -133,6 +137,30 @@ class AlertGate:
                 pos = (alert.price / alert.prev_close - 1) * 100 if alert.prev_close else None
                 self._rapid.setdefault((day, alert.symbol, tr.direction), []).append(
                     (tr.anchor_ts, abs(tr.move_pct), alert.ts, pos))
+
+    def settle(self, alert: Alert, day: date | str) -> list[Trigger]:
+        """实盘推过的急涨急跌 / 个股特异可能是按正在形成的那根 K 线推的（jobs/monitor._evaluate），之后这根 K 线还会变；
+        alert 是同一根 K 线（同一时刻）后来的样子：把那条记录的幅度、窗口、价位换成它的，之后的冷却、“扩大”、全天档位的吸收
+        按它判断——回放记的就是收完的值，不换的话一处差几个点，后面的扩大和吸收会一路分叉。只改记录、不推送；
+        没有同一时刻的记录（这根 K 线没推过，或收完时已不越线、没有这条触发）什么都不做。全天档位只记推过哪一档，不用换。
+        后来的幅度已到“扩大”（escalation_factor 倍）的不换：交给 filter 按扩大推出去（读者只见过形成时那个小得多的数），commit 再记下。
+        返回换过的触发（调用方存进库，重启后 restore 用同样的值，Storage.settle_alert）。"""
+        changed: list[Trigger] = []
+        for tr in alert.triggers:
+            if tr.rule in DAY_RULES:
+                continue
+            k = (day, alert.symbol, tr.rule, tr.direction)
+            last = self._last.get(k)
+            if last is None or last[0] != alert.ts or abs(tr.move_pct) >= self.cfg.escalation_factor * last[1]:
+                continue
+            changed.append(tr)
+            self._last[k] = (alert.ts, abs(tr.move_pct), tr.window_minutes or 0)
+            if tr.rule == "rapid":
+                rk = (day, alert.symbol, tr.direction)
+                pos = (alert.price / alert.prev_close - 1) * 100 if alert.prev_close else None
+                self._rapid[rk] = [(tr.anchor_ts, abs(tr.move_pct), at, pos) if at == alert.ts else row
+                                   for row in self._rapid.get(rk, []) for at in (row[2],)]
+        return changed
 
     def restore(self, alerts: list[Alert], day: date | str) -> None:
         for a in sorted(alerts, key=lambda x: x.ts):

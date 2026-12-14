@@ -11,6 +11,11 @@ __pycache__/
 build/
 dist/
 
+# macOS app 打包（packaging/macos/build.py）：SwiftPM 的编译目录、build.py 的中间文件（图标缓存、wheel、DMG 暂存）
+packaging/macos/.build/
+packaging/macos/.build-app/
+packaging/macos/.swiftpm/
+
 # 系统
 .DS_Store
 
@@ -18,7 +23,8 @@ dist/
 .env.*
 !.env.example
 
-# 本地数据库、日志（data/ 之外的也不提交）
+# 本地数据库、日志（data/ 之外的也不提交；logs/ 是 tsen init 建的滚动日志目录，tsen.log.1 之类不以 .log 结尾）
+logs/
 *.sqlite3
 *.sqlite3-wal
 *.sqlite3-shm

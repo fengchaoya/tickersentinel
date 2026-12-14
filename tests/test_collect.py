@@ -254,9 +254,23 @@ async def test_reload_picks_up_new_scope(settings, calendar):
     assert "SNDK" not in col.targets() and "MU" in col.targets()
 
 
+async def test_no_compaction_by_default(settings, calendar):
+    """keep_minute_days 默认 null：再旧的 1 分钟线也不压（研究要用，过后补不回来）。"""
+    isolate(settings, ("MU",))
+    assert settings.bars.keep_minute_days is None
+    col, store, day = make(settings, calendar, macro=FakeMacro())
+    old = NOW - timedelta(days=400)
+    store.upsert("MU", frame(old, old + timedelta(minutes=10)))
+    await col.collect()
+    await col.wait_backfill()
+    assert store.coverage("MU").rows_5m == 0
+    assert store.series(["MU"], old, old + timedelta(minutes=10))["MU"].shape[0] == 10
+
+
 async def test_curve_and_compaction_housekeeping(settings, calendar):
     isolate(settings, ("MU",))
     settings.bars.treasury_years = 2
+    settings.bars.keep_minute_days = 120
     macro = FakeMacro()
     col, store, day = make(settings, calendar, macro=macro)
     old = NOW - timedelta(days=settings.bars.keep_minute_days + 1)

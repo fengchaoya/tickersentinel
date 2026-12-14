@@ -1,6 +1,8 @@
 """网页底座：只限本机的安全检查、推送正文的 Markdown、推送记录、心跳与运行状态、页面骨架。全部离线。"""
 
 import json
+import os
+import sys
 from datetime import timedelta
 
 import pytest
@@ -49,6 +51,17 @@ async def test_rejects_foreign_host_and_unauthenticated_writes(settings):
         assert (await c.post("/api/ping", headers=write_headers(ctx))).status_code == 405
     async with client(ctx, base_url="http://localhost:8765") as c:
         assert (await c.get("/api/ping")).status_code == 200
+
+
+async def test_every_response_forbids_framing(settings):
+    """防点击劫持：页面、接口、静态文件、被拒的请求都带 X-Frame-Options: DENY 和 CSP frame-ancestors 'none'。"""
+    ctx = make_ctx(settings, now=NOW)
+    async with client(ctx) as c:
+        for r in [await c.get("/"), await c.get("/settings"), await c.get("/api/ping"), await c.get("/api/status"),
+                  await c.post("/api/ping"), await c.get("/api/ping", headers={"Host": "evil.example"})]:
+            assert r.headers.get("x-frame-options") == "DENY", r.url
+            assert r.headers.get("content-security-policy") == "frame-ancestors 'none'", r.url
+            assert len(r.headers.get_list("x-frame-options")) == 1
 
 
 def test_web_host_must_be_loopback():
@@ -115,7 +128,7 @@ def test_messages_table_added_to_old_database(tmp_path):
 # ───────── 心跳与运行状态 ─────────
 
 
-async def test_runtime_status_from_heartbeat(settings):
+async def test_runtime_status_from_heartbeat(settings, tmp_path):
     st = Storage(":memory:")
     ctx = make_ctx(settings, storage=st, now=NOW)
     assert ctx.runtime()["running"] is False
@@ -130,6 +143,15 @@ async def test_runtime_status_from_heartbeat(settings):
         assert "运行中" in dot and "dot-ok" in dot
         data = (await c.get("/api/status")).json()
         assert data["running"] is True and {s["key"] for s in data["segments"]} >= {"us"}
+        # macOS app 的外壳靠这几项认出端口上的网页是不是这个数据文件夹、这个进程的，后台服务是不是旧版本
+        from tickersentinel import __version__, paths
+        from tickersentinel.web.factory import EXECUTABLE_ID, executable_id
+
+        assert data["pid"] == os.getpid() and data["home"] == str(paths.HOME) and data["version"] == __version__
+        assert data["executable"] == EXECUTABLE_ID == executable_id(sys.executable)
+        exe = os.stat(os.path.realpath(sys.executable))
+        assert EXECUTABLE_ID == f"{exe.st_dev}:{exe.st_ino}"
+        assert executable_id(str(tmp_path / "no-such-python")) is None
     hb["at"] = (NOW - timedelta(minutes=10)).isoformat()  # 心跳停了
     st.kv_set(HEARTBEAT_KEY, json.dumps(hb))
     async with client(ctx) as c:

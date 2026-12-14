@@ -23,6 +23,8 @@ import threading
 import time
 from typing import Any
 
+import httpx
+
 from tickersentinel.agents.chat import IncomingMessage
 from tickersentinel.models import Message
 from tickersentinel.notify.base import InboundHandler, Notifier
@@ -47,12 +49,37 @@ def valid_owner_open_id(value: str | None) -> str | None:
 
 _BAD_OWNER_WARNED: set[str] = set()
 
-GROUP_NO_OWNER_HINT = ("这个会话是群聊，机器人只回答主人的提问，但还不知道主人是谁：请在 .env 填 FEISHU_OWNER_OPEN_ID=ou_...\n"
-                       "（open_id 可以用 tsen feishu setup 查：给机器人发一句话，终端会打印“发送人 open_id”），然后重启 tsen run。")
+GROUP_NO_OWNER_HINT = ("这个会话是群聊，机器人只回答主人的提问，但还不知道主人是谁：请在本机网页的“设置 → 推送”里填“飞书主人 open_id”"
+                       "（ou_ 开头），保存后重启盯盘。\n不知道自己的 open_id：在设置里用和机器人的单聊“绑定会话”一次（会记下你），"
+                       "再把这个群绑回来；或者用命令 tsen feishu setup 查。不用 app 的：在 .env 填 FEISHU_OWNER_OPEN_ID=ou_...，再重启 tsen run。")
 
 
 class ConnectTimeout(RuntimeError):
     """规定时间内没连上，但 SDK 的后台线程还在重连（它对网络错误无限重试）。"""
+
+
+class LongConnectionBusy(RuntimeError):
+    """这个进程里已经有一条飞书长连接在跑：SDK 的长连接模块只有一个模块级事件循环（lark_oapi.ws.client.loop），
+    再开一条会把它换掉，原来那条收到的消息、重连、关闭都会跑到新连接的循环上（新连接关掉后原来那条就收不到消息了）。"""
+
+
+# 现在占着 lark_oapi.ws.client.loop 的长连接：(channel 的弱引用, 它的专用循环)；见 start_long_connection
+_OWNER: tuple[Any, asyncio.AbstractEventLoop] | None = None
+
+
+def long_connection_busy() -> bool:
+    """这个进程里是否已有一条飞书长连接在跑（专用线程还活着、模块级循环还是它的）。"""
+    import sys
+
+    if _OWNER is None:
+        return False
+    ref, loop = _OWNER
+    channel = ref()
+    thread = getattr(channel, "_tsen_ws_thread", None) if channel is not None else None
+    if thread is None or not thread.is_alive() or loop.is_closed():
+        return False
+    ws_module = sys.modules.get("lark_oapi.ws.client")
+    return ws_module is None or getattr(ws_module, "loop", None) is loop
 
 
 def make_channel(app_id: str, app_secret: str, domain: str = "feishu") -> Any:
@@ -65,6 +92,52 @@ def make_channel(app_id: str, app_secret: str, domain: str = "feishu") -> Any:
     return FeishuChannel(app_id=app_id, app_secret=app_secret, domain=DOMAINS[domain], log_level=LogLevel.WARNING)
 
 
+class FeishuAuthError(RuntimeError):
+    """App ID / Secret 换不到 tenant token（凭证不对、应用停用）。消息里不含密钥。"""
+
+
+async def fetch_bot_identity(app_id: str, app_secret: str, domain: str = "feishu", *,
+                             client: httpx.AsyncClient | None = None, timeout: float = 15.0) -> dict[str, Any] | None:
+    """用这对 App ID / Secret 现取一次 tenant token，再读 /open-apis/bot/v3/info，返回 {"open_id","name","app_id"}；
+    读不到机器人信息（没开通机器人能力、没发布版本）返回 None；凭证不对抛 FeishuAuthError，网络错抛 httpx.HTTPError。
+
+    **不经过 SDK**（2026-12-13 审查）：SDK 取 tenant token 用的是同步的 requests（每步 30 秒超时，在事件循环里会把整个
+    tsen run 卡住，外面的 wait_for 打断不了），而且 token 按 app_id 存在进程级的缓存里——正在运行的推送渠道已经缓存了
+    正确的 token 时，同一个 app_id 配一个填错的 secret 也会“测试通过”。这里全程异步、每次都用这对凭证现取。"""
+    base = DOMAINS.get(domain, DOMAINS["feishu"])
+    own = client is None
+    client = client or httpx.AsyncClient(timeout=timeout)
+    try:
+        resp = await client.post(f"{base}/open-apis/auth/v3/tenant_access_token/internal",
+                                 json={"app_id": app_id, "app_secret": app_secret})
+        try:
+            body = resp.json()
+        except ValueError:
+            raise FeishuAuthError(f"取 tenant token 失败（HTTP {resp.status_code}）") from None
+        token = body.get("tenant_access_token") if isinstance(body, dict) else None
+        if not isinstance(body, dict) or body.get("code") not in (0, None) or not token:
+            code = body.get("code") if isinstance(body, dict) else None
+            msg = str(body.get("msg") or "") if isinstance(body, dict) else ""
+            raise FeishuAuthError(f"App ID / Secret 不对（code {code}{'：' + msg if msg else ''}）")
+        resp = await client.get(f"{base}/open-apis/bot/v3/info", headers={"Authorization": f"Bearer {token}"})
+        try:
+            body = resp.json()
+        except ValueError:
+            return None
+        if not isinstance(body, dict) or body.get("code") not in (0, None):
+            return None
+        data = body.get("data") if isinstance(body.get("data"), dict) else body
+        bot = data.get("bot") if isinstance(data.get("bot"), dict) else data
+        open_id = bot.get("open_id") or bot.get("openid") or ""
+        if not open_id:
+            return None
+        return {"open_id": open_id, "name": bot.get("app_name") or bot.get("name") or "",
+                "app_id": bot.get("app_id") or app_id}
+    finally:
+        if own:
+            await client.aclose()
+
+
 async def start_long_connection(channel: Any, timeout: float = 30.0) -> None:
     """在专用线程里建立长连接，连上后返回；失败（凭证错误、网络不通、超时）抛 RuntimeError。
 
@@ -73,11 +146,22 @@ async def start_long_connection(channel: Any, timeout: float = 30.0) -> None:
     于是报 “This event loop is already running”（2026-10-21 实测，lark-oapi 1.7.5）。
     这里给它换上一个专用循环，并在同一个线程里把它设为当前循环（SDK 内部缓存也会用它）；
     SDK 的 stop() 关闭长连接时用的也是这个模块级变量，所以 channel.disconnect() 照常有效。
+    正因为是模块级变量，**一个进程只能有一条长连接**：已有一条在跑时抛 LongConnectionBusy（2026-12-13 审查：网页上绑定飞书时
+    在 tsen run 里另开临时连接，会把正在运行的那条的循环换掉，临时连接关掉后机器人就不再回答）。
     """
+    import weakref
+
     import lark_oapi.ws.client as ws_module
 
+    global _OWNER
+    if long_connection_busy() and (_OWNER is None or _OWNER[0]() is not channel):
+        raise LongConnectionBusy("这个进程里已经有一条飞书长连接（SDK 只支持一个进程一条）：先停掉它，或者重启程序")
     loop = asyncio.new_event_loop()
     ws_module.loop = loop
+    try:
+        _OWNER = (weakref.ref(channel), loop)
+    except TypeError:  # 不能弱引用的对象（测试里的假 channel 一般可以）：不登记
+        _OWNER = None
     errors: list[BaseException] = []
 
     def run() -> None:
@@ -137,6 +221,21 @@ def post(markdown: str, title: str = "") -> Any:
     return OutboundPost(markdown=markdown, title=title or None)
 
 
+BIND_ACK = "已收到。回到 TickerSentinel 点“确认”完成绑定。"  # 网页上绑定飞书会话时，机器人收到第一条消息后回的话
+
+
+async def send_test_messages(notifier: "FeishuNotifier", tz: Any) -> str | None:
+    """发一条测试消息（带列表和链接）和一条挂在它下面的回复（异动归因就这样显示）；返回第一条的 message_id。
+    tsen feishu test 和网页上的“发测试消息”（/api/feishu/test）共用。发送失败抛 RuntimeError。"""
+    from tickersentinel.timeutil import fmt_local, utcnow
+
+    now = fmt_local(utcnow(), tz, "%m-%d %H:%M")
+    mid = await notifier.send(Message(title="🧪 tickersentinel 测试消息", kind="info",
+                                      body=f"**连接成功**（{now}）\n- 这是一条列表\n- 链接：[SEC EDGAR](https://www.sec.gov)"))
+    await notifier.send(Message(title="", body="↳ 这是挂在上一条下面的回复（异动归因会这样显示）", reply_to=mid))
+    return mid
+
+
 class FeishuNotifier(Notifier):
     name = "feishu"
 
@@ -146,6 +245,7 @@ class FeishuNotifier(Notifier):
             raise ValueError("使用飞书推送需要在 .env 中填写 FEISHU_APP_ID、FEISHU_APP_SECRET 和 FEISHU_CHAT_ID"
                              "（chat_id 可以用 tsen feishu setup 查出来）")
         self.chat_id = chat_id
+        self._creds = (app_id, app_secret, domain)  # bot_name 用：不走 SDK 的同步取 token（见 fetch_bot_identity）
         self.ack = ack  # 收到消息先回的一句话（大模型回答要几十秒）；空字符串表示不回
         self._channel = channel if channel is not None else make_channel(app_id, app_secret, domain)
         self._on_message: InboundHandler | None = None
@@ -246,9 +346,10 @@ class FeishuNotifier(Notifier):
             await self._reply(answer, m.message_id, "回答")
 
     async def bot_name(self) -> str | None:
-        """机器人的名字（tsen check 用来确认 App ID / Secret 正确、机器人能力已开通）。"""
-        identity = await self._channel.resolve_bot_identity()
-        return getattr(identity, "name", None) if identity else None
+        """机器人的名字（tsen check 用来确认 App ID / Secret 正确、机器人能力已开通）；拿不到机器人信息返回 None。
+        凭证不对抛 FeishuAuthError。全程异步、不经过 SDK 的 token 缓存（见 fetch_bot_identity）。"""
+        identity = await fetch_bot_identity(*self._creds)
+        return identity["name"] if identity else None
 
     async def stop(self) -> None:
         thread = getattr(self._channel, "_tsen_ws_thread", None)

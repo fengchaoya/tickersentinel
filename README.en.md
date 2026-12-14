@@ -8,8 +8,10 @@ news, filings and the event calendar for the most likely cause; it sends schedul
 upcoming earnings and macro events. Messages go to Feishu (Lark), and you can ask questions in Feishu or in a local web UI.
 Holdings and sector linkages live entirely in config files — no industry or ticker is hard-coded.
 
-> **Language note**: the program's push messages, web UI and CLI output are all in **Chinese**, and so are the design notes in
-> [CLAUDE.md](CLAUDE.md) and [docs/decisions.md](docs/decisions.md). This README is the English guide to setting it up and running it.
+> **Language note**: the **web UI is bilingual** — switch between Chinese and English with the 中 / EN button in the top bar (or open
+> `http://127.0.0.1:8765/?lang=en`; without a choice it follows your browser's language). Push messages, briefs, LLM attributions, chat
+> answers and CLI output are in **Chinese**, and so are the design notes in [CLAUDE.md](CLAUDE.md) and [docs/decisions.md](docs/decisions.md);
+> in the English UI that generated content still appears in Chinese. This README is the English guide to setting it up and running it.
 
 - **Round-the-clock anomaly monitoring**: checks every 60 seconds by default and **pushes only on sharp moves** — no move, no message.
   US stocks are watched 24x5 (Sunday 20:00 to Friday 20:00 ET): pre-market, regular and after-hours use Yahoo minute bars; the
@@ -27,9 +29,13 @@ Holdings and sector linkages live entirely in config files — no industry or ti
   the bot to ask a question; it looks up macro data, intraday moves, news, alert history and the calendar before answering.
   Optional: sync the event calendar into a Feishu calendar and write every alert into a Feishu Bitable for labelling the true cause later.
 - **Local web UI**: overview (chat, message feed, macro board), alert list and details, brief archive, event calendar, macro trends page
-  (with rate-decision odds), sensitivity tuning. Localhost only; can be installed as a standalone app from Chrome / Safari.
+  (with rate-decision odds), holdings, sensitivity tuning and settings (LLMs, push channel, keys… are all editable in the browser, with a
+  first-run wizard). Localhost only; can be installed as a standalone app from Chrome / Safari.
 - **Local minute-bar store**: 1-minute bars for macro variables and holdings are saved every two minutes, so you are not limited by
   Yahoo keeping only about 30 days of 1-minute data.
+- **macOS app**: on an Apple Silicon Mac, download the DMG and go — no Python install needed. Monitoring runs in the background under
+  the system's service manager, the menu bar shows its status, and the app window is the local web UI. Running from source or as a
+  command-line tool still works (on Linux too).
 - **Local LLM by default**: Qwen 27B in LM Studio — free, and your data stays on your machine; any task can be switched to Claude or
   OpenAI. Without an LLM everything still runs; briefs and attributions degrade to news lists.
 
@@ -42,7 +48,97 @@ Design details, the reasoning behind each decision and measured numbers are in [
 
 ## Quick start
 
-No keys required: prices, news, filings and the macro calendar all have free sources. Requires Python ≥ 3.11 (3.12 recommended).
+There are two ways to install it, with the same features:
+
+- **macOS app** (Apple Silicon, macOS 14+): download the DMG, drag it into Applications and you're done. No Python or developer tools
+  needed; monitoring runs in the background under the system's service manager, and the app window shows the local web UI.
+  See "macOS app" below.
+- **Command line / from source** (macOS, Linux): the `tsen` command-line tool, for people who want to change the code, run it on a server,
+  or simply prefer the terminal. See "Command line / from source".
+
+Neither needs any API keys: prices, news, filings and the macro calendar all have free sources.
+
+### macOS app
+
+Requires a Mac with Apple Silicon (M-series chip) and macOS 14 or later. Python and every dependency ship inside the app.
+
+1. **Download and install**: grab `TickerSentinel-<version>-arm64.dmg` from [Releases](https://github.com/fengchaoya/tickersentinel/releases),
+   open it, drag **TickerSentinel** into Applications, and **launch it from Applications**. If you open it straight from the disk image, it
+   refuses to start monitoring (the background service would lose track of the app once the disk image is ejected).
+2. **If macOS blocks the first launch**: the app is ad-hoc signed and not notarized by Apple, so the first launch is blocked with a message
+   that macOS cannot verify it. Open **System Settings → Privacy & Security**, scroll down to the TickerSentinel entry, click **Open Anyway**,
+   and confirm. macOS won't ask again. Alternatively, remove the quarantine flag that the download added:
+
+   ```bash
+   xattr -dr com.apple.quarantine /Applications/TickerSentinel.app
+   ```
+
+3. **First-run setup**: the window explains where your data will live (`~/Library/Application Support/TickerSentinel` by default; you can pick
+   another folder first). Click **Initialize** to create the data folder from the example configuration; the **first-run wizard** follows:
+   Basics (time zone, up/down colors) → My stocks → LLM → Notifications (you can bind Feishu right in the page) → Data sources (optional keys) →
+   Check and start. Every step can be skipped and changed later; with no changes at all it still runs: the example config holds LITE, and
+   pushes show up in the message feed on the web UI's overview page. If you already use the command-line version, click
+   **Choose Folder to Import…** instead (see "Migrating from a source checkout" below).
+4. **Changing the configuration later**: do it in the app, no file editing needed. Settings live under **Monitor Settings…** in the menu
+   (⌘⇧,; this is the web UI's settings page: LLMs, push channel, data-source keys, schedules…), holdings and sector linkage on the web UI's
+   Holding page, alert thresholds on the Sensitivity page. Most settings take effect as soon as you save; for the ones that need a restart,
+   the page shows a "Restart now" banner. If a config file gets broken (monitoring won't start), the window opens the config repair page:
+   undo the last change, or edit the broken file directly.
+   You can still edit the files by hand (menu bar icon → **Open Config Folder**; formats in "Configuration" below): changes to `assets.yaml`
+   and `themes/` take effect within a minute, most items in `settings.yaml` and `.env` are picked up automatically too, and the ones that need
+   a restart are flagged in the web UI the same way.
+5. **Start monitoring**: the last wizard step, or **Start** in the toolbar. From then on the system (launchd) runs it in the background: it
+   keeps going when you close the window or quit the app, starts again after you log in, and restarts itself after a crash. Use
+   **Stop Monitoring** (or **Stop Monitoring and Quit** in the menu) to stop it. The window shows the local web UI (or use **Open in Browser**).
+
+The menu bar icon also gives you the status and last heartbeat, **View Log**, **Install Command-Line Tool…**, **Check for Updates…**, and
+**Settings…** (language, data folder, prevent idle sleep while monitoring, open window at login). The app is available in English and
+Chinese; it follows the system language by default, can be switched in Settings, and stays in sync with the 中 / EN switch in the web UI.
+
+**Where your data lives, and how to move it**: the data folder is laid out exactly like a source checkout:
+
+| Path | Contents |
+|---|---|
+| `config/` | `settings.yaml`, `assets.yaml`, `themes/` (copied from the example at setup; from then on it's your own configuration) |
+| `.env` | Keys (permissions 600; see "Secrets: `.env`") |
+| `data/` | The main database, the minute-bar database, etc. (see "Data and storage") |
+| `logs/` | `tsen.log` (the run log, rotated at 5 MB × 5) and `launchd.log` (warnings, errors and crash tracebacks only) |
+
+To use a different folder: Settings → General → Data Folder → **Change…** (stop monitoring first). This switches folders; it does not move
+your data. To take your data along, stop monitoring, move the whole folder in Finder, then select it in Settings. Picking an empty folder takes
+you through first-run setup again. **Use Default** switches back to the default location. Stick with the default location if you can: avoid
+folders inside Documents, Desktop, Downloads, iCloud Drive, cloud-storage providers or external volumes. The background service needs separate
+permission to use those, and because the app is ad-hoc signed the permission has to be granted again after every update; until then monitoring
+keeps crashing (the app warns you when you pick such a folder). If you installed the command-line tool, `tsen` follows the new folder too.
+
+**Migrating from a source checkout**: first stop the old `tsen run` (including any launchd job you set up yourself, otherwise both would push
+every alert), then click **Choose Folder to Import…** during first-run setup and pick the old project directory (or, from the command line,
+`tsen migrate --from ~/path/to/tickersentinel`). This copies `.env`, `config.local/` (and `config/` if you edited it) and `data/`. Databases are
+copied as consistent snapshots; the old directory is only read, never modified. `data/scope_history/` is skipped because it records paths
+inside the old directory. A `TICKERSENTINEL_SETTINGS=config.local/settings.yaml` line in `.env` keeps working after the move. If the data folder
+already has a main database, the import is refused rather than overwriting it. From then on, the app's data folder is the only live one: the
+source checkout just holds code, and its `data/` stops updating (keep it as a backup). Point your terminal's `tsen` at the app (see
+**Command-line tool** below), and don't run `tsen run` or `tsen web` in the checkout any more: it would push every alert a second time and fight
+the app for port 8765 (while the app's service is running, `tsen run` in the checkout refuses to start and `tsen web` prints a warning). If you keep working on the code, see "正式运行在 app 时：开发与上线" in [packaging/README.md](packaging/README.md)
+(in Chinese) for how to develop against and deploy to the app.
+
+**Command-line tool**: **Install Command-Line Tool…** writes a small `~/.local/bin/tsen` script that runs the app's own Python against the
+app's data folder, so commands such as `tsen check`, `tsen replay` and `tsen scope add` keep working (`~/.local/bin` must be on your PATH).
+If a different `tsen` is already there (say, a symlink into a source checkout's `.venv`), it is left alone; remove it yourself first. After
+migrating from a source checkout this matters: such a symlink still reads and writes the checkout's old data. If `ls -l ~/.local/bin/tsen`
+shows `-> …/.venv/bin/tsen`, run `rm ~/.local/bin/tsen` and then **Install Command-Line Tool…**. When working on the code, use the checkout's
+`.venv/bin/tsen` or `python -m tickersentinel` instead. If you move the app, open it once more and the script is updated to the new location.
+
+**Updating**: **Check for Updates…** compares your version with the latest GitHub release and offers to open the Releases page (it never
+downloads anything itself). Click **Stop Monitoring and Quit**, replace the app in Applications with the one from the new DMG, then open it
+and start monitoring again. Your data folder is not touched. If you replaced the app without stopping first, the window shows "Monitoring is
+still running the old version…"; click **Restart Monitoring** to switch to the new one.
+
+**Uninstalling**: **Stop Monitoring and Quit**, then move the app to the Trash. Whether to keep the data folder is up to you.
+
+### Command line / from source
+
+Requires Python ≥ 3.11 (3.12 recommended). To run from source (the way to go if you want to change the code or run the tests):
 
 ```bash
 git clone https://github.com/fengchaoya/tickersentinel.git && cd tickersentinel
@@ -54,18 +150,36 @@ cp .env.example .env               # runs fine empty; filling SEC_EDGAR_USER_AGE
 ```
 
 The example config in the repo holds one optical-module stock (Lumentum, LITE) and uses the `console` push channel (prints to the
-terminal and also writes to `data/outbox.log`). To use your own holdings and connect Feishu and a local LLM, see "Configuration" below.
+terminal and also writes to `data/outbox.log`). To use your own holdings and connect Feishu and a local LLM, use the Holding and Settings
+pages of the web UI (the one `tsen run` serves; to do it before running anything, `tsen web --setup` opens only the settings, holdings and
+first-run wizard pages without monitoring), or edit the files as described in "Configuration" below.
+
+If you just want to use it without touching the code, you can also install it as a command-line tool (data goes in the platform's default
+data folder, which on macOS is the same one the app uses; see below):
+
+```bash
+uv tool install "tickersentinel[web,feishu] @ git+https://github.com/fengchaoya/tickersentinel"
+tsen init                          # create the data folder: config/ (example config), .env (blank template), data/, logs/; never overwrites existing files
+tsen check
+```
 
 - [uv](https://docs.astral.sh/uv/) downloads a suitable Python automatically (`brew install uv`, or `curl -LsSf https://astral.sh/uv/install.sh | sh`).
   Without uv: `python3 -m venv .venv && .venv/bin/pip install -e ".[dev,web]"`.
 - There are four optional dependency groups: `web` (local web UI), `feishu` (Feishu push, chat, calendar / Bitable sync), `dev` (tests),
   `telegram` (not implemented yet). Without `web`, `tsen run` works normally, just without the web UI; without `feishu`, Feishu push
   falls back to printing in the terminal.
-- **Install with `-e` inside the cloned directory**: the program locates the project directory (`config/`, `.env`, `data/`) from where the
-  package lives, so you can run `tsen` from any directory. If the package is installed elsewhere, point the environment variable
-  `TICKERSENTINEL_HOME` at the project directory (set it in the shell, not in `.env`: `.env` itself is looked up in the project directory).
+- **The data folder** (where `config/`, `.env`, `data/` and `logs/` live; also called "the project directory" below) is resolved in this order:
+  the environment variable `TICKERSENTINEL_HOME` (set it in the shell, not in `.env`, since `.env` itself lives in that folder) > the cloned
+  directory when installed with `-e` from it (so you can run `tsen` from anywhere) > the platform default (`~/Library/Application Support/TickerSentinel`
+  on macOS, `~/.local/share/tickersentinel` on Linux). The first line of `tsen check` shows which one is in use. Several installs can share one
+  data folder, but only one `tsen run` can run on it at a time.
 
 ## Configuration
+
+With the macOS app, everyday configuration happens in the UI: LLMs, push (including Feishu binding), data-source keys, schedules and
+advanced options under **Monitor Settings…** (the web UI's `/settings`), holdings and sector linkage on the Holding page, alert thresholds on
+the Sensitivity page, plus a first-run wizard. Running from source, the same pages are there (the web UI of `tsen run`, or `tsen web --setup`).
+This section documents the config files themselves, for people who prefer to edit them or want to know where each setting lives.
 
 ### Three config locations
 
@@ -80,7 +194,11 @@ Tokyo overnight signals already set up) is a spare module that no holding refere
 lines in `assets.yaml`. `tsen scope` shows the current monitoring scope on one screen.
 
 Any misspelled field name is an immediate error (never silently ignored). Changes to `assets.yaml` and `themes/` are picked up by a
-running `tsen run` within a minute, with a "监控范围已更新" (scope updated) push; changes to `settings.yaml` need a restart.
+running `tsen run` within a minute, with a "监控范围已更新" (scope updated) push. `settings.yaml` and `.env` are also picked up within a
+minute: LLMs, brief / digest times and the attribution and chat switches take effect immediately; the rest (time zone, push channel, data
+sources, detection parameters, web port…) need a restart of `tsen run`, and the web UI shows a banner listing them. If an edit can't be
+parsed, `tsen run` keeps running on the previous config and reminds you once; with monitoring stopped, the web UI's config repair page
+(`/setup/repair`) can undo the last change or edit the raw file.
 
 **Using your own holdings**: copy the whole `config/` to `config.local/` (already in `.gitignore`) and point the program at it. Your
 holdings then never go public with git, pulls won't conflict with the example config, and `tsen scope add / tune` write there too.
@@ -98,8 +216,10 @@ Which config is read: CLI `tsen --config path` > environment variable `TICKERSEN
 
 ### Secrets: `.env`
 
-Secrets and personal information go only in `.env` at the project root (not in git; `.env.example` is a blank template). Put the value
-right after the equals sign. **Everything runs with none of them filled in**; the corresponding features are skipped or degraded:
+Secrets and personal information go only in `.env` at the project root (the data folder; not in git; `.env.example` is a blank template).
+Put the value right after the equals sign, or fill them in on the web UI's settings page under "LLM", "Notifications" and "Data sources" (written back to
+`.env` with permissions 600 and no backups; the page only shows whether a key is set and its last 4 characters, and each key has a "Test"
+button). **Everything runs with none of them filled in**; the corresponding features are skipped or degraded:
 
 | Variable | Purpose | If left empty |
 |---|---|---|
@@ -118,7 +238,7 @@ right after the equals sign. **Everything runs with none of them filled in**; th
 
 | Section | Default |
 |---|---|
-| `timezone` | Your local time zone (IANA name). The example says `America/New_York`; change it to yours first. It affects when briefs, event refreshes and the nightly digest run, what "tomorrow" means, times shown in pushes and the web UI, and the Feishu Bitable time zone. Anomaly detection follows each exchange's own calendar and is unaffected |
+| `timezone` | Your local time zone (IANA name). The example says `America/New_York`; change it to yours first (the first-run wizard pre-fills your computer's time zone). It affects when briefs, event refreshes and the nightly digest run, what "tomorrow" means, times shown in pushes and the web UI, and the Feishu Bitable time zone. Anomaly detection follows each exchange's own calendar and is unaffected |
 | `briefs` | Pre-market 07:30 (trading days only), 15 minutes after the close (moves earlier on early-close days), weekly on Saturday 09:00 (with a "linkage check-up" appended when there are suggestions) |
 | `monitor` | Check every 60 seconds (`interval_seconds`); merge same-theme pushes for 10 minutes (`merge_minutes`, 0 = push each separately); 15-minute cooldown and other detection parameters under `monitor.price` |
 | `events` | Refresh daily at 06:40 and 18:30, digest at 20:00; collect 100 days ahead (`lookahead_days`); macro calendar `events.macro`; manual entries `events.manual` |
@@ -150,8 +270,9 @@ By default every LLM task (briefs, attribution, event digest, chat) uses `qwen/q
    Measured on the author's machine (M5 Pro / 64 GB): about 15 seconds per attribution, about 40 seconds per brief, ten-odd to fifty
    seconds per chat answer.
 
-- To change the model: edit `llm.providers.local.model`. For Ollama or another OpenAI-compatible service: change `base_url` and `model`
-  and delete the `lmstudio` block.
+- To change the model: the "LLM" group of the settings page lists the models downloaded in LM Studio (installed or not, running or not,
+  which one is loaded); pick one and click "Test". By hand, edit `llm.providers.local.model`. For Ollama or another OpenAI-compatible
+  service: change `base_url` and `model` and delete the `lmstudio` block (or add an "OpenAI-compatible" profile on the settings page).
 - The local model cannot search the web; attribution relies only on the news and filings the program collects. To let Claude add web
   search: set `llm.tasks.attribution` to `[anthropic]` (Claude only) or `[local, anthropic]` (Claude only when local fails), and fill
   `ANTHROPIC_API_KEY` in `.env`.
@@ -160,7 +281,18 @@ By default every LLM task (briefs, attribution, event digest, chat) uses `qwen/q
 ### Push: Feishu
 
 Pushes and replies go through a Feishu bot that receives messages over a long connection — **no public address or server needed**.
-One-time setup takes about 15 minutes:
+One-time setup takes about 15 minutes.
+
+**Binding in the web UI** (the "Notifications" step of the first-run wizard, or "Bind chat" in the Notifications group of the settings page): the page lists
+what to do in the Feishu console (steps 1–7 below, each with a link). Paste the App ID / App Secret and the page opens the long connection
+itself (replacing `tsen feishu setup` in step 5); send the bot a message in Feishu, the page shows which chat it came from and who sent it,
+and confirming writes `FEISHU_CHAT_ID` (plus your open_id in a one-on-one chat) and switches the push channel to Feishu (replacing steps 8
+and 10). Group chats don't record you automatically: fill in "Feishu owner open_id" under Settings → Notifications, or bind a one-on-one chat first.
+If monitoring is already using the same Feishu app, bind from the app's main window (it reuses the running connection) or stop monitoring first.
+> Web binding has only been tested offline (against a simulated Feishu connection); watch the page's messages the first time you use it on
+> real Feishu, and fall back to the command-line steps below if it doesn't work.
+
+**Command-line steps**:
 
 0. **Install the SDK**: `uv pip install -e ".[feishu]"`. For the international Lark, set `notify.feishu_domain` to `lark` (shared by push and calendar / Bitable sync).
 1. **Create an app**: [Feishu Open Platform developer console](https://open.feishu.cn/app) (Lark: open.larksuite.com/app) → "Create custom app".
@@ -227,7 +359,8 @@ Other options (all under `notify.feishu_sync`): `calendar_name`, `bitable_name`,
 
 ### Make `tsen` findable in your terminal
 
-`tsen` is installed in the project's `.venv`, which a new terminal doesn't see by default. Pick one:
+`tsen` is installed in the project's `.venv`, which a new terminal doesn't see by default. Pick one (if you use the macOS app, skip the
+symlink below and use the app's **Install Command-Line Tool…** instead; see "macOS app" above):
 
 ```bash
 # one-time setup, works from any terminal afterwards (run inside the project directory)
@@ -293,8 +426,9 @@ tsen scope tune LITE        # tune alert thresholds: suggested from daily volati
 tsen scope prompt LITE      # print the context for Claude Code to prepare linkage candidates (used by the add-holding project skill)
 tsen ask "LITE 今天为什么跌？"  # ask a question in the terminal (read-only preview, nothing saved); --keep uses the real database and remembers context (--keep /new clears it)
 tsen web                    # open the local web UI (see below)
+tsen web --setup            # settings mode: no monitoring, only settings, holdings, first-run wizard and config repair (opens even when the config is broken)
 tsen bars                   # minute-bar store: how far each ticker is stored
-tsen bars --backfill        # backfill the last 29 days without tsen run (--days N, --symbols A,B); --compact compresses old data now
+tsen bars --backfill        # backfill the last 29 days without tsen run (--days N, --symbols A,B); --compact compresses old data now (needs keep_minute_days)
 tsen feishu setup           # Feishu: open the long connection, print the chat_id and your open_id
 tsen feishu test            # Feishu: send a test message and reply
 tsen feishu calendar-setup  # Feishu: create the event calendar and share it with you (in group chats add --open-id ou_xxx)
@@ -314,6 +448,10 @@ the replay length (0 = no replay).
 `tsen run` also starts a localhost-only web UI, by default at http://127.0.0.1:8765. It needs the `web` dependency group; if it isn't
 installed, the port is taken, or `web.enabled: false`, the startup message says why and monitoring continues as usual.
 
+The UI is available in English and Chinese: use the **中 / EN** button at the top right (remembered in a cookie), or add `?lang=en` to any
+URL. Labels, charts, trigger descriptions and event titles switch language; content generated in Chinese (push text, briefs, attributions,
+chat answers) is shown as written.
+
 | Page | What's there |
 |---|---|
 | Overview `/` | Two tabs on the left: **Chat** (ask directly, see "Chat") and **Feed** (every push appears live, with attributions under their alerts; while you're on Chat, the tab shows an unread count; every push has an "ask about this" button that asks with that push's full text). On the right: macro board (live snapshot, each row with a 24-hour sparkline; the Treasury yield curve with a 90-day trend, and one row of rate-decision odds at the end), today's and tomorrow's events, today's alerts |
@@ -322,6 +460,10 @@ installed, the port is taken, or `web.enabled: false`, the startup message says 
 | Calendar `/calendar` | Month view and list view (14 / 30 / 60 / 100 days); filter all / macro / company / holdings; macro and company in different colors, holdings in bold, "estimated" dates in dashed boxes; click for details |
 | Briefs `/briefs` | Past pre-market / close briefs and weekly reports, newest first; filter by kind, month, date range, keyword; open one for the full text with previous / next (← / →), copy, and "ask about this" (opens the overview chat with that brief as context). Undelivered ones are listed too and marked "未送达" (undelivered) |
 | Macro `/macro` | Trend charts for every macro variable and holding, a "who moved" ranking, a comparison view, the yield curve, rate-decision odds (see below) |
+| Holding `/holdings` | Current holdings, watch-only assets and themes; type a ticker to look up its name and exchange → "Find linkages" (same as `tsen scope add`: peers, benchmark, overnight signals, with a replay preview) or "Add directly" → confirm to write; remove, undo |
+| Settings `/settings` | Seven groups: general, LLM, notifications, data sources, scheduled jobs, monitoring, advanced; before saving it lists before → after and which changes need a restart, with undo of the last save; keys only show whether they are set and their last 4 characters; every key and LLM profile has a "Test"; health checks (same as `tsen check`) run group by group |
+| First-run wizard `/setup` | Basics → My stocks → LLM → Notifications → Data sources → Check and start; every step can be skipped and changed later in Settings (not in the nav bar; open it any time to go through it again) |
+| Config repair `/setup/repair` | When the config can't be read: the full error and the broken file, undo of the last change, direct editing of the raw file (only written once the whole config validates) |
 | Sensitivity `/tune` | Every asset's alert thresholds (and where each value comes from), as multiples of daily volatility, and how many alerts it pushed in the last 7 / 30 days; open a row for a suggestion based on daily volatility (or type your own, same syntax as `tsen scope tune`), a background replay comparing "before / after" (same wave, only the push time shifted, listed separately), then confirm to write the config, with undo. Read-only under `tsen web --preview` |
 
 **Macro page** (all data comes from the local minute-bar store, nothing is fetched live):
@@ -356,11 +498,13 @@ installed, the port is taken, or `web.enabled: false`, the startup message says 
   web-only instance: no checks, no scheduled jobs and no scheduled pushes, but questions, labels and "fetch now" from the web UI are still
   written to the real database (and `/scope` changes confirmed in the web chat are still written to the config). If another program holds the port, it tells you to pick another one.
   `tsen web --preview` uses an in-memory copy of the real database and saves nothing (questions still get answers; "fetch now" is unavailable) — click around freely.
+  `tsen web --setup` is settings mode: no monitoring and no writes to the real database, only the settings, holdings, first-run wizard and
+  config repair pages; it opens even when the config is broken (random port). The macOS app uses it whenever monitoring isn't running.
 - **Status badge** in the top bar: running · last check time / check errors / collection errors / tsen run not running (no check for over
   3 minutes); hover to see the start time, last check and minute-bar collection.
 - **Install as an app**: Chrome menu "Cast, save, and share → Install page as app" (or the install icon at the right of the address bar);
   Safari menu "File → Add to Dock".
-- Up/down colors default to red = up, green = down (`web.up_color: green` reverses it), and can be toggled temporarily at the top right;
+- Up/down colors default to red = up, green = down (`web.up_color: green` reverses it, also under General in the settings page), and can be toggled temporarily at the top right;
   light / dark follows the system and can also be toggled manually.
 - Alert charts read the local minute-bar store first and only fetch from Yahoo what isn't there; Yahoo keeps 1-minute bars for only about
   30 days, so older alerts not in the store show numbers only, without a chart.
@@ -492,7 +636,7 @@ daily return correlation with LITE is only 0.29, and putting it in peers would s
 signals, they are combined into an equal-weight basket that triggers once per wave; a single name is pushed on its own only if it moves
 ≥ 3% itself and deviates from the basket by as much (`overnight_single_pct`; `overnight_basket: false` pushes each separately).
 
-**If you'd rather not write it by hand**: `tsen scope add <ticker>` (Feishu `/scope add <ticker>`) finds candidates for you (Yahoo similar
+**If you'd rather not write it by hand**: the web UI's Holding page, `tsen scope add <ticker>` (Feishu `/scope add <ticker>`) find candidates for you (Yahoo similar
 stocks and industry leaders, Finnhub, existing themes), scores each on daily data (peers and benchmark over the last 120 trading days,
 overnight signals over the last 160; peers: residual correlation after removing SPY ≥ 0.5; benchmark: the higher R² of the industry ETF and
 the peer basket; overnight signals: partial correlation of the foreign stock's same-day move with the holding's next-day opening gap ≥ 0.3),
@@ -612,8 +756,8 @@ Add or remove items under `events` in `settings.yaml`:
   When the monitoring scope changes, new tickers start being stored automatically.
 - How: `tsen run` collects incrementally every 120 seconds (`bars.collect_seconds`); new tickers are backfilled for the last 29 days in the
   background (`bars.backfill_days`). Yahoo during the day, Hyperliquid for the US overnight session. The Treasury yield curve is fetched every
-  12 hours and kept for 2 years (`bars.treasury_years`). 1-minute bars older than 120 days (`bars.keep_minute_days`) are compressed daily into
-  5-minute bars and kept indefinitely. Pure code, no LLM, and the web UI need not be open.
+  12 hours and kept for 2 years (`bars.treasury_years`). 1-minute bars are kept indefinitely by default (free sources mostly serve only the last
+  few weeks, so they can't be re-fetched later); if you set `bars.keep_minute_days`, older ones are compressed daily into 5-minute bars (about 3/4 smaller). Pure code, no LLM, and the web UI need not be open.
 - Size: the author's store was about 41 MB after a 29-day backfill plus a week of running.
 - `bars.enabled: false` turns collection off.
 
@@ -635,7 +779,7 @@ use `tsen bars --backfill` or "fetch now" in the web UI.
 - **After updating the code**: restart `tsen run` after `git pull` (code doesn't hot-reload; the web UI's static files are versioned, so a
   page refresh gets the new ones). On restart the cooldown state is restored from the database, so alerts already pushed today aren't
   repeated; if dependencies changed, run `uv pip install -e ".[dev,web,feishu]"` again first.
-- **Auto-start at login on a Mac** (optional; below is a launchd example — replace the paths with yours, put it under
+- **Auto-start at login on a Mac** (the macOS app already does this for you; when running from source it's optional — below is a launchd example — replace the paths with yours, put it under
   `~/Library/LaunchAgents/`, and load it with `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/tickersentinel.plist`):
 
   ```xml
@@ -687,11 +831,25 @@ uv pip install -e ".[dev,feishu,web]"   # without feishu / web installed, the re
 
 Tests use synthetic market data and fake data sources and read `tests/fixtures/config/` (a frozen config, independent of the example config).
 
-When you develop in a git worktree while the main checkout keeps running `tsen run`, tsen in the worktree never reads or writes the main
-checkout's data or config, and does not connect to Feishu by default (`worktree.py`). To work with real data, first run `tsen sandbox` in the
-worktree: it copies the main checkout's `.env`, `config.local/` and `data/` (databases as consistent snapshots; `data/scope_history/` is
-skipped, because its records point at the main checkout's config and undoing them in the worktree would change the main checkout). If you borrow the main
-checkout's `.venv`, prefix tsen commands with `PYTHONPATH=src` (pytest is already configured in pyproject).
+When you develop in a git worktree, tsen in the worktree never reads or writes the data or config of the main checkout, of other worktrees,
+or of the live data folder (the macOS app's), and it does not connect to Feishu by default (`worktree.py`). To work with real data, first run
+`tsen sandbox` in the worktree to copy a snapshot of `.env`, the config and `data/` (databases are copied as consistent snapshots even while
+monitoring is running). By default it copies from the live data folder: the one the app's monitoring service uses, or the app's default
+location if no service is installed; if that folder has no main database, it falls back to the main checkout. `--from DIR` picks another
+source, `--refresh` re-copies the latest data, and the first lines of the output say where the copy came from. `data/scope_history/` is
+skipped: its records point at the source folder's config, and undoing them in the worktree would change the live config. If you borrow the
+main checkout's `.venv`, prefix tsen commands with `PYTHONPATH=src` (pytest is already configured in pyproject).
+
+When the macOS app does the live monitoring, the main checkout only holds code: check on the live run by reading (only reading) the app data
+folder's `logs/` and databases, run `tsen export` against the app's data folder, and ship a change by merging it into `dev` and running
+`python3 packaging/macos/build.py --install` in the main checkout (it builds and smoke-tests the app, then stops monitoring, swaps in the new
+app in Applications and starts monitoring again, rolling back to the old app if the new one fails to start). Details are in
+"正式运行在 app 时：开发与上线" in [packaging/README.md](packaging/README.md) (in Chinese).
+
+The macOS app's shell lives in `packaging/macos/` (Swift; the Xcode Command Line Tools are enough): run `swift build` and `swift test` in that
+directory, and `python3 packaging/macos/build.py --smoke` to build `dist/TickerSentinel.app` and smoke-test it (`--dmg` also produces the DMG).
+See [packaging/README.md](packaging/README.md) for building and releasing, and [docs/macos-app.md](docs/macos-app.md) for the design (both in Chinese).
+The version number lives only in `src/tickersentinel/__init__.py`.
 
 The combination the author runs daily and tests with: Python 3.12, yfinance 1.7.0, pandas 3.0, numpy 2.5, FastAPI 0.162, lark-oapi 1.7.5
 (macOS). yfinance is pinned to 1.x (`>=1.7,<2`) because the program uses a few of its internal APIs to tell "fetch failed" apart from
@@ -714,6 +872,8 @@ src/tickersentinel/
   feishu/               Feishu calendar and Bitable sync
   scope/                tsen scope: view, find candidates, write / undo, tune thresholds, linkage check-up, Feishu /scope
   web/                  local web UI: FastAPI + Jinja2 + htmx + Lightweight Charts / ECharts (bundled, no Node build needed)
+  paths.py, home.py, appinfo.py   data folder location, tsen init / migrate, status for the macOS app to read
+packaging/macos/        macOS app: Swift shell (SwiftUI + WKWebView + menu bar), build.py (builds the .app / DMG), dependency lock
 tests/                  offline tests
 docs/decisions.md       design decision notes and measurement records (in Chinese)
 .claude/skills/add-holding/   Claude Code project skill: prepares linkage candidates for a new holding

@@ -3,6 +3,7 @@
 采哪些代码（targets）：
 - 宏观变量：settings.yaml 的 macro.indicators 和生效主题的 indicators（symbol 与 off_hours_symbol 都采，盘前盘后都要）；
 - 监控分组（jobs/monitor.build_groups）里每组要取的代码：持仓、基准、同业、夜间信号、篮子成分；hours: 24x5 的持仓另取夜盘；
+- bars.extra_symbols：额外要存的代码（研究用的指数 ETF 之类；盘前盘后都要）；
 - 议息概率（macro.fed_odds）要用的 30 天联邦基金期货：本月起 2 × 会议数 + 1 个月的 ZQ 合约（fedwatch.rolling_contracts），
   跨月时自动换一组（上个月的合约到期了，不再采；库里的留着）。网页的议息概率小图读这些分钟线现算。
 监控范围热更新（App.apply_scope）时 reload()，新加的代码自动补历史。
@@ -23,7 +24,8 @@
 夜盘（Hyperliquid）有自己的游标（_night_checked），只在夜盘取成功时推进；失败计入失败轮数，补历史时夜盘失败也进 _failed 重补。
 游标只在内存里，刚启动时从库里最后一根 hyperliquid 来源的 K 线接上（最多往前 NIGHT_CATCHUP），Hyperliquid 断开期间重启也能补回那段夜盘。
 
-顺带：财政部收益率曲线每 12 小时刷新一次（全年逐日，画日线）；超过 keep_minute_days 的 1 分钟线每天压一次成 5 分钟线。
+顺带：财政部收益率曲线每 12 小时刷新一次（全年逐日，画日线）；设了 keep_minute_days 时，超过它的 1 分钟线每天压一次成 5 分钟线（默认不压）；
+每 30 分钟查一次最近几个美股交易日有没有还没用 Alpaca SIP 修过成交量的（jobs/sip_repair.py，要 Alpaca key）。
 失败记日志和状态（App 写进心跳，网页顶栏小标悬停能看到）；连续失败 bars.alert_after_failures 轮推一条提醒（App.collect_bars），
 每段连续失败只推一次。分钟线库只服务网页，盯盘自己取数，不受影响。
 """
@@ -60,6 +62,7 @@ SPLIT_EVERY = timedelta(hours=6)  # 多久查一次拆股（Yahoo 拆股当天�
 RESCAN_DAYS = 40  # 这么多天以内的拆股每次查都重扫：补历史（29 天）时混进来的旧价格（夜盘成交历史不换算）也换掉
 _NO_SPLITS = ("=", "^", "-USD", ":")  # 期货、汇率、指数、加密货币、伪代码：不会拆股，不去查
 _FUTURES_SUFFIX = (".CBT", ".CME", ".NYM", ".CMX", ".NYB")
+REPAIR_EVERY = timedelta(minutes=30)  # 多久查一次有没有该用 SIP 修的美股交易日（jobs/sip_repair.py）
 
 
 def may_split(symbol: str) -> bool:
@@ -116,6 +119,8 @@ def collect_targets(settings: "Settings", calendar: "MarketCalendar", now: datet
 
             for sym in rolling_contracts(now or utcnow(), settings.macro.fed_odds.meetings):
                 add(sym, True, False)
+    for sym in settings.bars.extra_symbols:
+        add(sym, True, False)
     try:
         groups = build_groups(settings, calendar)
     except Exception as exc:  # 配置或交易日历出问题：至少把宏观变量存下来
@@ -130,7 +135,8 @@ def collect_targets(settings: "Settings", calendar: "MarketCalendar", now: datet
 class BarCollector:
     def __init__(self, settings: "Settings", calendar: "MarketCalendar", store: "BarStore", *,
                  day: "PriceSource | None" = None, night: "PriceSource | None" = None,
-                 macro: "MacroSource | None" = None, korea: "PriceSource | None" = None, clock=utcnow):
+                 macro: "MacroSource | None" = None, korea: "PriceSource | None" = None,
+                 sip: "PriceSource | None" = None, clock=utcnow):
         from tickersentinel.sources.prices_yfinance import YFinancePriceSource
 
         self.settings = settings
@@ -139,6 +145,7 @@ class BarCollector:
         self.day = day or YFinancePriceSource()
         self.night = night
         self.korea = korea  # sources.prices.korea: naver 时的 Naver 源（sources.korea_source），首尔股票用它采
+        self.sip = sip  # Alpaca SIP（jobs/sip_repair.sip_source）：收盘后修补美股分钟线的成交量；None = 不修
         self.macro = macro
         self.clock = clock
         self.status = CollectStatus()
@@ -154,6 +161,7 @@ class BarCollector:
         self._curve_done: set[int] = set()  # 这个进程里已经在次年取过整年的往年（库里没到年末最后一个工作日也不再取）
         self._compact_at: datetime | None = None
         self._split_at: datetime | None = None
+        self._repair_at: datetime | None = None
         self._lock = asyncio.Lock()
 
     @property
@@ -414,7 +422,13 @@ class BarCollector:
                 self._split_at = now - SPLIT_EVERY + timedelta(hours=1)
             except Exception:  # pragma: no cover - 查拆股出错不影响采集
                 log.exception("查拆股出错")
-        if self._compact_at is None or now - self._compact_at >= COMPACT_EVERY:
+        if self.sip is not None and (self._repair_at is None or now - self._repair_at >= REPAIR_EVERY):
+            self._repair_at = now
+            try:
+                await self.repair_volume(now)
+            except Exception:  # pragma: no cover - 修补出错不影响采集
+                log.exception("分钟线库：SIP 修补出错")
+        if self.cfg.keep_minute_days is not None and (self._compact_at is None or now - self._compact_at >= COMPACT_EVERY):
             self._compact_at = now
             try:
                 n = await asyncio.to_thread(self.store.compact, now - timedelta(days=self.cfg.keep_minute_days))
@@ -422,6 +436,19 @@ class BarCollector:
                     log.info("分钟线库：%d 行超过 %d 天的 1 分钟线压成了 5 分钟线", n, self.cfg.keep_minute_days)
             except Exception:  # pragma: no cover - 压缩失败不影响采集
                 log.exception("分钟线库压缩失败")
+
+    async def repair_volume(self, now: datetime | None = None, *, days: list[date] | None = None,
+                            symbols: list[str] | None = None, force: bool = False):
+        """用 SIP 整天替换美股分钟线（jobs/sip_repair.py）。days 不给时修最近 bars.sip_repair_days 个已经结束的美股交易日；
+        symbols 不给时修库里和采集清单里所有像美股的代码。没有 SIP 源时什么都不做（返回 None）。"""
+        from tickersentinel.jobs.sip_repair import due_days, repair
+
+        if self.sip is None:
+            return None
+        now = now or self.clock()
+        days = days if days is not None else due_days(self.calendar, now, self.cfg.sip_repair_days)
+        syms = symbols if symbols is not None else list(dict.fromkeys([*self.targets(), *self.store.symbols()]))
+        return await repair(self.store, self.sip, syms, days, force=force, now=now)
 
     async def check_splits(self, now: datetime | None = None) -> dict[str, int]:
         """库里股票 / ETF 的拆股：查 Yahoo，按它换算过拆股的日收盘把还是旧价格的 K 线换算成新价格（BarStore.apply_split）。
@@ -471,6 +498,8 @@ class BarCollector:
         if self._backfill_task is not None and not self._backfill_task.done():
             self._backfill_task.cancel()
             await asyncio.gather(self._backfill_task, return_exceptions=True)
+        if self.sip is not None:
+            await self.sip.aclose()
 
 
 def _last_weekday(year: int) -> date:

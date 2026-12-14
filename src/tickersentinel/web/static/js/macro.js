@@ -25,6 +25,10 @@
   if (!root || root.getAttribute("data-store") !== "1") return;
   var LW = window.LightweightCharts;
   var T = window.tsen || {};
+  var L = window.tsen.t;  // 界面文案（英文时查词表）
+  var EN = window.tsen.lang === "en";
+  var MONTH_FMT = new Intl.DateTimeFormat(EN ? "en-US" : "zh-CN", { month: "short", timeZone: "UTC" });
+  var DAY_FMT = new Intl.DateTimeFormat(EN ? "en-US" : "zh-CN", { day: "numeric", timeZone: "UTC" });
   var TZ = root.getAttribute("data-tz") || undefined;
   var QUERY = root.getAttribute("data-query") || "window=24h";
   var MINUS = "−";
@@ -159,7 +163,7 @@
     var d = new Date(iso);
     if (isNaN(d.getTime())) return iso;
     try {
-      return new Intl.DateTimeFormat("zh-CN", { timeZone: TZ, month: "2-digit", day: "2-digit", hour: "2-digit",
+      return new Intl.DateTimeFormat(EN ? "en-US" : "zh-CN", { timeZone: TZ, month: "2-digit", day: "2-digit", hour: "2-digit",
                                                  minute: "2-digit", hour12: false }).format(d);
     } catch (e) {
       return d.toLocaleString();
@@ -285,7 +289,7 @@
   /** 日期标签：1 号写“11月”，其余“6日”（和原来的图一致）。v = 毫秒（本地墙上时间按 UTC 记）。 */
   function dayLabel(v) {
     var d = new Date(v);
-    return d.getUTCDate() === 1 ? (d.getUTCMonth() + 1) + "月" : d.getUTCDate() + "日";
+    return d.getUTCDate() === 1 ? MONTH_FMT.format(d) : DAY_FMT.format(d);  // 中文“11月”“6日”，英文“Nov”“6”
   }
 
   function hhmm(v) { var d = new Date(v); return pad(d.getUTCHours()) + ":" + pad(d.getUTCMinutes()); }
@@ -401,7 +405,7 @@
         var t = Math.round(p.axisValue / 1000);
         var rows = o.lines.filter(function (l) { return l.val !== null; }).map(function (l) {
           return '<div><span style="display:inline-block;width:10px;height:2px;margin-right:6px;vertical-align:middle;background:' +
-                 l.color + '"></span>' + esc(l.label) + "　<b>" + esc(readout(l, t)) + "</b></div>";
+                 l.color + '"></span>' + esc(l.label) + "\u3000<b>" + esc(readout(l, t)) + "</b></div>";
         });
         return '<div style="color:' + c.muted + ';margin-bottom:2px">' + esc(wall(t, true)) + "</div>" + rows.join("");
       }
@@ -463,7 +467,7 @@
     if (emptyBox) emptyBox.classList.toggle("hidden", any);
     S.slots = buildSlots(d);
     var stepEl = $("tr-step");
-    if (stepEl) stepEl.textContent = (d.name || "") + " · 每 " + d.step_minutes + " 分钟一个点";
+    if (stepEl) stepEl.textContent = (d.name || "") + " · " + L("每 {n} 分钟一个点", { n: d.step_minutes });
     renderAlerts(d.alerts || []);
     if (S.layout === "compare") renderCompare(); else renderGrid();
   }
@@ -490,19 +494,19 @@
     name.title = it.name;
     head.appendChild(name);
     if (it.futures) {
-      var tag = el("span", "tag", it.sub_tag || "期货");
+      var tag = el("span", "tag", it.sub_tag || L("期货"));
       tag.title = it.sub_tag === "ETF"
-        ? "窗口不全在美股盘中：换成盘前盘后也交易的 " + it.symbol + "（美东 04:00–20:00），数值是 ETF 的价格"
-        : "窗口不全在美股盘中：股指换成 24 小时交易的期货";
+        ? L("窗口不全在美股盘中：换成盘前盘后也交易的 {s}（美东 04:00–20:00），数值是 ETF 的价格", { s: it.symbol })
+        : L("窗口不全在美股盘中：股指换成 24 小时交易的期货");
       head.appendChild(tag);
     }
     var vals = el("span", "tr-vals");
     var cur = el("span", "tr-val", fmtValue(it.value, it.kind));
-    cur.title = it.value_implied ? "最新值是按 " + it.proxy + " 期货折算的" : "窗口里最后一个值";
+    cur.title = it.value_implied ? L("最新值是按 {p} 期货折算的", { p: it.proxy }) : L("窗口里最后一个值");
     vals.appendChild(cur);
     var chg = el("span", "tr-chg " + ud(it.change, it.unit), fmtChange(it.change, it.unit));
-    chg.title = "较窗口起点（" + fmtValue(it.base, it.kind) + "）" +
-                (it.proxy ? "；起点或终点落在收益率没有数据的时段，含 " + it.proxy + " 期货折算" : "");
+    chg.title = L("较窗口起点（{v}）", { v: fmtValue(it.base, it.kind) }) +
+                (it.proxy ? L("；起点或终点落在收益率没有数据的时段，含 {p} 期货折算", { p: it.proxy }) : "");
     vals.appendChild(chg);
     head.appendChild(vals);
     box.appendChild(head);
@@ -519,12 +523,12 @@
     box.appendChild(sub);
 
     if (!(it.points && it.points.length) && !(it.fill && it.fill.length)) {
-      box.appendChild(el("div", "tr-nodata", "这段时间没有数据"));
+      box.appendChild(el("div", "tr-nodata", L("这段时间没有数据")));
       return box;
     }
     var chartBox = el("div", "tr-chart");
     box.appendChild(chartBox);
-    if (!EC) { message(chartBox, "图表库没有加载", "刷新页面再试", true); return box; }
+    if (!EC) { message(chartBox, L("图表库没有加载"), L("刷新页面再试"), true); return box; }
 
     var pv = pointsOf(it), real = {};
     it.points.forEach(function (p) { real[p[0]] = p[1]; });
@@ -549,8 +553,8 @@
       it.fill.forEach(function (p) { fv[p[0]] = p[1]; });
       series.push({ type: "line", data: lineData(fv, pv.times), showSymbol: false, silent: true, emphasis: { disabled: true },
                     lineStyle: { width: 1, type: "dashed", color: lineColor }, itemStyle: { color: lineColor } });
-      var note = el("div", "tr-proxy", "虚线：收益率没有数据的时段，按 " + it.proxy + " 期货折算" +
-                    (it.beta_bp !== null && it.beta_bp !== undefined ? "（期货涨 1% ≈ " + fmtChange(it.beta_bp, "bp", 1) + "）" : ""));
+      var note = el("div", "tr-proxy", L("虚线：收益率没有数据的时段，按 {p} 期货折算", { p: it.proxy }) +
+                    (it.beta_bp !== null && it.beta_bp !== undefined ? L("（期货涨 1% ≈ {x}）", { x: fmtChange(it.beta_bp, "bp", 1) }) : ""));
       box.appendChild(note);
     }
     series.push(selSeries(c));
@@ -577,10 +581,10 @@
     var at = pointAt(o, t);
     // 窗口跨过一天（24 小时、5 天、1 个月）时带上月-日：只写时分的话每天都是同样的“10:35”，看不出是哪一天
     var d = S.series, withDate = !!d && !sameDay(d.start_local, d.end_local);
-    if (at === undefined) { o.hover.textContent = wall(t, withDate) + " 没有交易"; return; }
+    if (at === undefined) { o.hover.textContent = wall(t, withDate) + " " + L("没有交易"); return; }
     var v = o.values[at];
     o.hover.textContent = wall(at, withDate) + " " + fmtValue(v, o.item.kind) + " " + fmtChange(changeOf(o.item, v), o.item.unit) +
-                          (o.implied && o.implied[at] ? "（期货折算）" : "");
+                          (o.implied && o.implied[at] ? L("（期货折算）") : "");
   }
 
   /** 十字线联动：按时间同步，不用 echarts.connect（它传的是“第几个点”，各图点数不同、横轴范围不同，审查发现点少的图收不到、
@@ -807,18 +811,18 @@
   function cmpButtonState(btn, key) {
     var side = S.cmode === "dual" ? dualSide(key) : null;
     var on = S.cmode === "dual" ? !!side : S.cmp.indexOf(key) >= 0;
-    btn.textContent = side ? "✓ " + SIDE_NAME[side] : on ? "✓ 对比" : "＋对比";
+    btn.textContent = side ? "✓ " + SIDE_NAME[side] : on ? L("✓ 对比") : L("＋对比");
     btn.classList.toggle("on", on);
     btn.title = S.cmode === "dual"
-      ? (side ? "已在对比图的" + SIDE_NAME[side] + "，点一下拿掉" : "放进双轴对比图（先左轴、再右轴；两边都有时换掉右轴）")
-      : (on ? "已在对比图里，点一下拿掉" : "加进对比图（最多 " + MAX_CMP + " 个）");
+      ? (side ? L("已在对比图的{s}，点一下拿掉", { s: SIDE_NAME[side] }) : L("放进双轴对比图（先左轴、再右轴；两边都有时换掉右轴）"))
+      : (on ? L("已在对比图里，点一下拿掉") : L("加进对比图（最多 {n} 个）", { n: MAX_CMP }));
     btn.setAttribute("aria-pressed", on ? "true" : "false");
   }
 
   // ───── 双轴 ─────
 
   var SIDES = ["left", "right"];
-  var SIDE_NAME = { left: "左轴", right: "右轴" };
+  var SIDE_NAME = { left: L("左轴"), right: L("右轴") };
 
   function dualSide(key) {
     return S.dual.left === key ? "left" : S.dual.right === key ? "right" : null;
@@ -848,7 +852,7 @@
     } else {
       setSide("right", key);
       var it = itemByKey(key);
-      if (T.toast && it) T.toast("右轴换成了“" + it.name + "”");
+      if (T.toast && it) T.toast(L("右轴换成了“{n}”", { n: it.name }));
     }
     S.dualTouched = true;
     cmpChanged();
@@ -860,7 +864,7 @@
       toggleDual(key);
       var it = itemByKey(key);
       if (S.layout !== "compare" && T.toast && it && dualSide(key)) {
-        T.toast("已把“" + it.name + "”放进对比图的" + SIDE_NAME[dualSide(key)]);
+        T.toast(L("已把“{n}”放进对比图的{s}", { n: it.name, s: SIDE_NAME[dualSide(key)] }));
       }
       return;
     }
@@ -886,10 +890,10 @@
     if (i >= 0) {
       setCmp(S.cmp.slice(0, i).concat(S.cmp.slice(i + 1)));
     } else {
-      if (S.cmp.length >= MAX_CMP) { if (T.toast) T.toast("最多对比 " + MAX_CMP + " 个，先拿掉一个"); return; }
+      if (S.cmp.length >= MAX_CMP) { if (T.toast) T.toast(L("最多对比 {n} 个，先拿掉一个", { n: MAX_CMP })); return; }
       setCmp(S.cmp.concat([key]));
       var it = itemByKey(key);
-      if (S.layout !== "compare" && T.toast && it) T.toast("已把“" + it.name + "”加进对比图（" + S.cmp.length + " 个）");
+      if (S.layout !== "compare" && T.toast && it) T.toast(L("已把“{n}”加进对比图（{k} 个）", { n: it.name, k: S.cmp.length }));
     }
     S.cmpTouched = true;
     cmpChanged();
@@ -941,8 +945,8 @@
   }
 
   function tagOf(it) {
-    if (it.holding) return "持仓";
-    if (it.futures) return it.sub_tag || "期货";
+    if (it.holding) return L("持仓");
+    if (it.futures) return it.sub_tag || L("期货");
     return null;
   }
 
@@ -960,15 +964,15 @@
         b.type = "button";
         b.disabled = !ok && !on;
         b.setAttribute("aria-pressed", on ? "true" : "false");
-        b.title = !ok ? "这段时间没有数据"
-          : dual ? (side ? "在" + SIDE_NAME[side] + "，点一下拿掉"
-                         : (!S.dual.left ? "放到左轴" : !S.dual.right ? "放到右轴" : "换掉右轴"))
-                 : (on ? "点一下从对比图里拿掉" : "加进对比图");
+        b.title = !ok ? L("这段时间没有数据")
+          : dual ? (side ? L("在{s}，点一下拿掉", { s: SIDE_NAME[side] })
+                         : (!S.dual.left ? L("放到左轴") : !S.dual.right ? L("放到右轴") : L("换掉右轴")))
+                 : (on ? L("点一下从对比图里拿掉") : L("加进对比图"));
         var dot = el("i", "cmp-dot");
         if (on) dot.style.background = dual ? axisColor(c, side) : cmpColor(c, it.key);
         b.appendChild(dot);
         b.appendChild(el("span", "", it.name));
-        if (side) b.appendChild(el("span", "cmp-side", side === "left" ? "左" : "右"));
+        if (side) b.appendChild(el("span", "cmp-side", side === "left" ? L("左") : L("右")));
         b.addEventListener("click", function () { pickCmp(it.key); });
         row.appendChild(b);
       });
@@ -1021,11 +1025,11 @@
     });
     var items = S.cmp.map(itemByKey).filter(function (it) { return it && hasData(it); });
     if (!items.length) {
-      message(box, S.cmp.length ? "选的变量这段时间都没有数据" : "还没有选变量",
-              "点上面的标签，把想比较的变量加进来（最多 " + MAX_CMP + " 个）");
+      message(box, S.cmp.length ? L("选的变量这段时间都没有数据") : L("还没有选变量"),
+              L("点上面的标签，把想比较的变量加进来（最多 {n} 个）", { n: MAX_CMP }));
       return;
     }
-    if (!EC) { message(box, "图表库没有加载", "刷新页面再试", true); return; }
+    if (!EC) { message(box, L("图表库没有加载"), L("刷新页面再试"), true); return; }
     var drawn = items.filter(function (it) { return !sigma || it.sigma_day > 0; });
     var hasLeft = !sigma && drawn.some(function (it) { return it.unit === "bp"; });
     var hasRight = drawn.some(function (it) { return sigma || it.unit !== "bp"; });
@@ -1071,19 +1075,19 @@
       sw.style.borderTopStyle = bp ? "dashed" : "solid";
       li.appendChild(sw);
       var tag = tagOf(it);
-      var label = it.name + (tag && it.name.indexOf(tag) < 0 ? "（" + tag + "）" : "");
+      var label = it.name + (tag && it.name.indexOf(tag) < 0 ? L("（{x}）", { x: tag }) : "");
       li.appendChild(el("span", "", label));
       var val = el("span", "lg-val", "");
       li.appendChild(val);
       var x = el("button", "cmp-x", "×");
       x.type = "button";
-      x.title = "从对比图里拿掉";
-      x.setAttribute("aria-label", "拿掉 " + it.name);
+      x.title = L("从对比图里拿掉");
+      x.setAttribute("aria-label", L("拿掉 {n}", { n: it.name }));
       x.addEventListener("click", function () { toggleCmp(it.key); });
       li.appendChild(x);
       legend.appendChild(li);
       if (sigma && !(it.sigma_day > 0)) {
-        val.textContent = "算不出平常的波动（历史太短），没画";
+        val.textContent = L("算不出平常的波动（历史太短），没画");
         return;
       }
       var pv = valuesOf[it.key];
@@ -1138,15 +1142,15 @@
     lbl.style.color = axisColor(c, side);
     li.appendChild(lbl);
     if (!it) {
-      li.appendChild(el("span", "muted", side === "left" || S.dual.left ? "点上面的标签选一个" : "—"));
+      li.appendChild(el("span", "muted", side === "left" || S.dual.left ? L("点上面的标签选一个") : "—"));
       return { li: li, val: null };
     }
     var tag = tagOf(it);
-    li.appendChild(el("span", "cmp-name", it.name + (tag && it.name.indexOf(tag) < 0 ? "（" + tag + "）" : "")));
+    li.appendChild(el("span", "cmp-name", it.name + (tag && it.name.indexOf(tag) < 0 ? L("（{x}）", { x: tag }) : "")));
     var val = el("span", "lg-val", "");
     li.appendChild(val);
     var inv = el("label", "cmp-inv");
-    inv.title = "把这根纵轴上下颠倒：反向关系（VIX 对标普、美元/韩元对 KOSPI）反转后两条线同向";
+    inv.title = L("把这根纵轴上下颠倒：反向关系（VIX 对标普、美元/韩元对 KOSPI）反转后两条线同向");
     var cb = el("input");
     cb.type = "checkbox";
     cb.checked = !!S.inv[side];
@@ -1156,12 +1160,12 @@
       renderCompare();
     });
     inv.appendChild(cb);
-    inv.appendChild(el("span", "", "反转"));
+    inv.appendChild(el("span", "", L("反转")));
     li.appendChild(inv);
     var x = el("button", "cmp-x", "×");
     x.type = "button";
-    x.title = "从" + SIDE_NAME[side] + "拿掉";
-    x.setAttribute("aria-label", "拿掉 " + it.name);
+    x.title = L("从{s}拿掉", { s: SIDE_NAME[side] });
+    x.setAttribute("aria-label", L("拿掉 {n}", { n: it.name }));
     x.addEventListener("click", function () { setSide(side, null); S.dualTouched = true; cmpChanged(); });
     li.appendChild(x);
     return { li: li, val: val };
@@ -1172,7 +1176,7 @@
   function dualReading(it, v) {
     if (v === null || v === undefined || !isFinite(v)) return "—";
     var ch = changeOf(it, v);
-    return fmtValue(v, it.kind) + (ch === null ? "" : "（" + fmtChange(ch, it.unit) + "）");
+    return fmtValue(v, it.kind) + (ch === null ? "" : L("（{x}）", { x: fmtChange(ch, it.unit) }));
   }
 
   function renderDual(c, box, legend) {
@@ -1183,14 +1187,14 @@
       legend.appendChild(slots[side].li);
     });
     var drawn = SIDES.filter(function (s) { return its[s] && hasData(its[s]); });
-    SIDES.forEach(function (s) { if (its[s] && !hasData(its[s]) && slots[s].val) slots[s].val.textContent = "这段时间没有数据"; });
+    SIDES.forEach(function (s) { if (its[s] && !hasData(its[s]) && slots[s].val) slots[s].val.textContent = L("这段时间没有数据"); });
     loadPair();
     if (!drawn.length) {
-      message(box, its.left || its.right ? "选的变量这段时间没有数据" : "还没有选变量",
-              "点上面的标签：第一个放左轴，第二个放右轴");
+      message(box, its.left || its.right ? L("选的变量这段时间没有数据") : L("还没有选变量"),
+              L("点上面的标签：第一个放左轴，第二个放右轴"));
       return;
     }
-    if (!EC) { message(box, "图表库没有加载", "刷新页面再试", true); return; }
+    if (!EC) { message(box, L("图表库没有加载"), L("刷新页面再试"), true); return; }
     var host = el("div", "cmp-host");
     box.appendChild(host);
     var axisSlots = cmpSlots(drawn.map(function (s) { return its[s]; }));  // （slots 是上面两边的图例）
@@ -1207,7 +1211,7 @@
       // 不定死范围：缩放滑块拉到一段时（filterMode filter），两根纵轴按看得见的部分重算
       yAxes.push(valueAxis(c, { position: side, color: color, inverse: !!S.inv[side], fmt: fmt, split: yi === 0 }));
       var tag = tagOf(it);
-      var label = it.name + (tag && it.name.indexOf(tag) < 0 ? "（" + tag + "）" : "");
+      var label = it.name + (tag && it.name.indexOf(tag) < 0 ? L("（{x}）", { x: tag }) : "");
       var data = lineData(real, axisSlots);
       series.push({
         id: "line-" + side, type: "line", name: label, yAxisIndex: yi, data: data, showSymbol: false, symbolSize: 5,
@@ -1302,7 +1306,7 @@
       if (seq !== S.pairSeq) return;
       S.pairQuery = null;  // 下次再试
       box.textContent = "";
-      box.appendChild(el("div", "mv-msg err", "算相关失败：" + (errText(err) || "网络错误")));
+      box.appendChild(el("div", "mv-msg err", L("算相关失败：") + (errText(err) || L("网络错误"))));
     }).then(function () { if (seq === S.pairSeq) box.classList.remove("loading"); });
   }
 
@@ -1319,7 +1323,7 @@
     svg.setAttribute("viewBox", "0 0 " + W + " " + (H + 14));
     svg.setAttribute("class", "cmp-lagbars");
     svg.setAttribute("role", "img");
-    svg.setAttribute("aria-label", "错开不同分钟数时的相关系数");
+    svg.setAttribute("aria-label", L("错开不同分钟数时的相关系数"));
     var axis = document.createElementNS(ns, "line");
     axis.setAttribute("x1", 0); axis.setAttribute("x2", W); axis.setAttribute("y1", mid); axis.setAttribute("y2", mid);
     axis.setAttribute("stroke", c.border);
@@ -1336,8 +1340,8 @@
       rect.setAttribute("fill", x.lag_min === 0 ? c.text : best ? c.accent : c.muted);
       rect.setAttribute("opacity", best || x.lag_min === 0 ? "1" : "0.55");
       var tt = document.createElementNS(ns, "title");
-      tt.textContent = (x.lag_min > 0 ? "左轴领先 " + x.lag_min + " 分钟" : x.lag_min < 0 ? "右轴领先 " + (-x.lag_min) + " 分钟" : "同期") +
-                       "：r = " + fmtR(x.r) + "（" + x.n + " 对）";
+      tt.textContent = (x.lag_min > 0 ? L("左轴领先 {n} 分钟", { n: x.lag_min }) : x.lag_min < 0 ? L("右轴领先 {n} 分钟", { n: -x.lag_min }) : L("同期")) +
+                       L("：r = {r}（{n} 对）", { r: fmtR(x.r), n: x.n });
       rect.appendChild(tt);
       svg.appendChild(rect);
     });
@@ -1356,35 +1360,35 @@
     if (!box || !d) return;
     var c = colors();
     box.textContent = "";
-    var range = S.sel ? "所选：" + wall(S.sel.from, true) + " – " + wall(S.sel.to, !sameDay(S.sel.from, S.sel.to))
-                      : ((S.series && S.series.name) || "") + "（整个窗口）";
+    var range = S.sel ? L("所选：") + wall(S.sel.from, true) + " – " + wall(S.sel.to, !sameDay(S.sel.from, S.sel.to))
+                      : ((S.series && S.series.name) || "") + L("（整个窗口）");
     var cards = el("div", "cmp-cards");
     var c1 = el("div", "cmp-card");
-    c1.appendChild(el("div", "cmp-card-l", "同期相关（5 分钟变化）"));
+    c1.appendChild(el("div", "cmp-card-l", L("同期相关（5 分钟变化）")));
     var rv = el("div", "cmp-card-v", fmtR(d.r));
-    if (d.r !== null && d.r !== undefined) rv.appendChild(el("span", "cmp-card-s", " " + d.strength + (d.significant ? "" : "，不显著")));
+    if (d.r !== null && d.r !== undefined) rv.appendChild(el("span", "cmp-card-s", " " + d.strength + (d.significant ? "" : L("，不显著"))));
     c1.appendChild(rv);
-    c1.appendChild(el("div", "cmp-card-sub", d.n + " 对 · " + range));
+    c1.appendChild(el("div", "cmp-card-sub", L("{n} 对", { n: d.n }) + " · " + range));
     cards.appendChild(c1);
     var c2 = el("div", "cmp-card");
-    c2.appendChild(el("div", "cmp-card-l", "领先滞后（±" + d.max_lag_min + " 分钟）"));
+    c2.appendChild(el("div", "cmp-card-l", L("领先滞后（±{n} 分钟）", { n: d.max_lag_min })));
     var lead = d.lead_min;
-    var who = lead === null || lead === undefined ? "看不出谁领先"
-      : (lead > 0 ? d.a.name : d.b.name) + " 领先 " + Math.abs(lead) + " 分钟";
+    var who = lead === null || lead === undefined ? L("看不出谁领先")
+      : L("{a} 领先 {n} 分钟", { a: lead > 0 ? d.a.name : d.b.name, n: Math.abs(lead) });
     c2.appendChild(el("div", "cmp-card-v cmp-card-txt", who));
     c2.appendChild(el("div", "cmp-card-sub", d.best && d.best.r !== null
-      ? "最强：" + (d.best.lag_min === 0 ? "同期" : (d.best.lag_min > 0 ? "左轴领先 " : "右轴领先 ") + Math.abs(d.best.lag_min) + " 分钟") + "，r " + fmtR(d.best.r)
+      ? L("最强：") + (d.best.lag_min === 0 ? L("同期") : (d.best.lag_min > 0 ? L("左轴领先 {n} 分钟", { n: d.best.lag_min }) : L("右轴领先 {n} 分钟", { n: -d.best.lag_min }))) + L("，r {r}", { r: fmtR(d.best.r) })
       : "—"));
     cards.appendChild(c2);
     if (d.lags && d.r !== null && d.r !== undefined) {
       var c3 = el("div", "cmp-card cmp-card-wide");
-      c3.appendChild(el("div", "cmp-card-l", "错开几分钟时的相关（右边 = 左轴领先）"));
+      c3.appendChild(el("div", "cmp-card-l", L("错开几分钟时的相关（右边 = 左轴领先）")));
       c3.appendChild(lagBars(d, c));
       cards.appendChild(c3);
     }
     box.appendChild(cards);
     var notes = (d.summary || []).slice();
-    if (S.inv.left !== S.inv.right && d.r !== null && d.r < 0) notes.push("反转了一根纵轴：负相关在图上看起来是同向");
+    if (S.inv.left !== S.inv.right && d.r !== null && d.r < 0) notes.push(L("反转了一根纵轴：负相关在图上看起来是同向"));
     notes.forEach(function (s) { box.appendChild(el("div", "cmp-sum small", s)); });
   }
 
@@ -1436,7 +1440,7 @@
   function renderAlerts(list) {
     if (!alertsBox) return;
     alertsBox.textContent = "";
-    if (!list.length) { alertsBox.appendChild(el("li", "muted small", "这段时间没有异动")); return; }
+    if (!list.length) { alertsBox.appendChild(el("li", "muted small", L("这段时间没有异动"))); return; }
     list.forEach(function (a) {
       var li = el("li");
       var link = el("a");
@@ -1469,7 +1473,7 @@
     var seq = ++S.moversSeq;
     if (resetBtn) resetBtn.classList.toggle("hidden", !S.sel);
     moversRange.textContent = S.sel
-      ? "所选：" + wall(S.sel.from, true) + " – " + wall(S.sel.to, !sameDay(S.sel.from, S.sel.to))
+      ? L("所选：") + wall(S.sel.from, true) + " – " + wall(S.sel.to, !sameDay(S.sel.from, S.sel.to))
       : "";
     moversBox.classList.add("loading");
     getJSON("/api/macro/movers?" + moversQuery()).then(function (d) {
@@ -1480,17 +1484,17 @@
     }).catch(function (err) {
       if (seq !== S.moversSeq) return;
       moversBox.textContent = "";
-      moversBox.appendChild(el("div", "mv-msg err", "取排行失败：" + (errText(err) || "网络错误")));
+      moversBox.appendChild(el("div", "mv-msg err", L("取排行失败：") + (errText(err) || L("网络错误"))));
     }).then(function () { moversBox.classList.remove("loading"); });
   }
 
   function renderMovers() {
     var d = S.movers;
     moversBox.textContent = "";
-    if (!S.sel) moversRange.textContent = (d.name || "") + "（整个窗口）";
+    if (!S.sel) moversRange.textContent = (d.name || "") + L("（整个窗口）");
     var items = d.items || [];
     if (!items.length) {
-      moversBox.appendChild(el("div", "mv-msg", "这段时间里分钟线库没有数据，排不出来"));
+      moversBox.appendChild(el("div", "mv-msg", L("这段时间里分钟线库没有数据，排不出来")));
       return;
     }
     var withZ = items.filter(function (i) { return i.z !== null && i.z !== undefined; });
@@ -1499,7 +1503,7 @@
     withZ.forEach(function (i) { zmax = Math.max(zmax, Math.abs(i.z)); });
     withZ.forEach(function (i) { moversBox.appendChild(moverRow(i, zmax)); });
     if (noZ.length) {
-      moversBox.appendChild(el("div", "mv-sep", "下面几个算不出 z（这段时间没有交易，或历史太短），只列变化："));
+      moversBox.appendChild(el("div", "mv-sep", L("下面几个算不出 z（这段时间没有交易，或历史太短），只列变化：")));
       noZ.forEach(function (i) { moversBox.appendChild(moverRow(i, zmax)); });
     }
   }
@@ -1508,10 +1512,10 @@
     var hasZ = it.z !== null && it.z !== undefined;
     var az = hasZ ? Math.abs(it.z) : 0;
     var row = el("div", "mv-row" + (hasZ ? (az >= 2 ? " strong" : az < 1 ? " weak" : "") : " nz"));
-    var tip = it.name + "（" + it.symbol + "）：" + fmtChange(it.change, it.unit);
-    if (it.minutes) tip += "，有成交 " + it.minutes + " 分钟";
-    tip += hasZ ? "，z = " + it.z.toFixed(2) : (it.minutes === 0 ? "，这段时间没有交易" : "，历史太短，算不出平常波动");
-    if (it.proxy) tip += "；含 " + it.proxy + " 期货折算（收益率没有数据的时段）";
+    var tip = L("{n}（{s}）：{c}", { n: it.name, s: it.symbol, c: fmtChange(it.change, it.unit) });
+    if (it.minutes) tip += L("，有成交 {n} 分钟", { n: it.minutes });
+    tip += hasZ ? L("，z = {z}", { z: it.z.toFixed(2) }) : (it.minutes === 0 ? L("，这段时间没有交易") : L("，历史太短，算不出平常波动"));
+    if (it.proxy) tip += L("；含 {p} 期货折算（收益率没有数据的时段）", { p: it.proxy });
     row.title = tip;
     var name = el("div", "mv-name", it.name);
     var tg = tagOf(it);
@@ -1543,8 +1547,8 @@
     row.appendChild(el("div", "mv-chg " + ud(it.change, it.unit), fmtChange(it.change, it.unit)));
     var zs = hasZ ? (it.z > 0 ? "+" : it.z < 0 ? MINUS : "") + Math.abs(it.z).toFixed(1) : "—";
     row.appendChild(el("div", "mv-z", hasZ ? "z " + zs : zs));
-    row.title = tip + (S.layout === "compare" ? "\n点一下：" + (inCmp ? "从对比图里拿掉" : S.cmode === "dual" ? "放进双轴对比图" : "加进对比图")
-                                            : "\n点一下：跳到这张小图（切到“对比”视图后点一下是加进对比图）");
+    row.title = tip + "\n" + (S.layout === "compare" ? L("点一下：") + (inCmp ? L("从对比图里拿掉") : S.cmode === "dual" ? L("放进双轴对比图") : L("加进对比图"))
+                                                   : L("点一下：跳到这张小图（切到“对比”视图后点一下是加进对比图）"));
     row.addEventListener("click", function () {
       if (S.layout === "compare") { pickCmp(it.key); return; }
       var target = gridBox.querySelector('.tr-card[data-key="' + (window.CSS && CSS.escape ? CSS.escape(it.key) : it.key) + '"]');
@@ -1559,11 +1563,11 @@
     var d = S.series;
     var f = (d && d.freshness) || {};
     var parts = [];
-    parts.push(d && d.data_until ? "数据截至 " + fmtReal(d.data_until) : "这段时间里没有数据");
-    if (!f.running) parts.push("tsen run 没在运行，不会自动更新");
-    else parts.push("tsen run 在运行，会定时补库（刷新页面看最新）");
+    parts.push(d && d.data_until ? L("数据截至 {t}", { t: fmtReal(d.data_until) }) : L("这段时间里没有数据"));
+    if (!f.running) parts.push(L("tsen run 没在运行，不会自动更新"));
+    else parts.push(L("tsen run 在运行，会定时补库（刷新页面看最新）"));
     var bf = f.collector && f.collector.backfilling;
-    if (bf > 0) parts.push("正在后台补 " + bf + " 个代码的历史，过几分钟再刷新");
+    if (bf > 0) parts.push(L("正在后台补 {n} 个代码的历史，过几分钟再刷新", { n: bf }));
     freshEl.textContent = parts.join(" · ");
   }
 
@@ -1571,14 +1575,14 @@
   if (refreshBtn && root.getAttribute("data-can-refresh") === "1") {
     refreshBtn.addEventListener("click", function () {
       refreshBtn.disabled = true;
-      refreshNote.textContent = "正在补抓…";
+      refreshNote.textContent = L("正在补抓…");
       getJSON("/api/bars/refresh", { method: "POST" }).then(function (r) {
-        var msg = "补抓完成，写入 " + (r.rows || 0) + " 行";
-        if (r.backfilling > 0) msg += "；正在后台补历史，过几分钟再刷新";
+        var msg = L("补抓完成，写入 {n} 行", { n: r.rows || 0 });
+        if (r.backfilling > 0) msg += L("；正在后台补历史，过几分钟再刷新");
         refreshNote.textContent = msg;
         loadAll();
       }).catch(function (err) {
-        refreshNote.textContent = "补抓失败：" + (errText(err) || "网络错误");
+        refreshNote.textContent = L("补抓失败：") + (errText(err) || L("网络错误"));
       }).then(function () { refreshBtn.disabled = false; });
     });
   }
@@ -1595,11 +1599,11 @@
     $("cv-legend").textContent = "";
     $("cv-legend-spread").textContent = "";
     if (!d.days || !d.days.length) {
-      message(lvBox, "还没有收益率曲线数据", "每天由 tsen run 从财政部取一次");
-      message(spBox, "还没有收益率曲线数据", "每天由 tsen run 从财政部取一次");
+      message(lvBox, L("还没有收益率曲线数据"), L("每天由 tsen run 从财政部取一次"));
+      message(spBox, L("还没有收益率曲线数据"), L("每天由 tsen run 从财政部取一次"));
       return;
     }
-    if (!LW) { message(lvBox, "图表库没有加载", "", true); message(spBox, "图表库没有加载", "", true); return; }
+    if (!LW) { message(lvBox, L("图表库没有加载"), "", true); message(spBox, L("图表库没有加载"), "", true); return; }
     var series = d.series || {};
     var pct = function (v) { return Number(v).toFixed(2) + "%"; };
     var bp = function (v) { return fmtChange(v, "bp", 1); };
@@ -1609,7 +1613,7 @@
 
   function curveChart(box, legend, defs, series, fmt, c, zero) {
     defs = defs.filter(function (x) { return series[x[0]] && series[x[0]].length; });
-    if (!defs.length) { message(box, "没有这几个期限的数据", ""); return; }
+    if (!defs.length) { message(box, L("没有这几个期限的数据"), ""); return; }
     var opts = chartOptions(c, "%", false);
     opts.localization = { priceFormatter: fmt };
     opts.timeScale.timeVisible = false;
@@ -1659,15 +1663,15 @@
       S.series = d;
       pruneCmp();
       renderFresh();
-      try { renderSeries(); } catch (err) { message(seriesBox(), "画图出错", errText(err), true); }
+      try { renderSeries(); } catch (err) { message(seriesBox(), L("画图出错"), errText(err), true); }
     }).catch(function (err) {
       if (seq !== S.seriesSeq) return;
-      freshEl.textContent = "读取分钟线库失败";
+      freshEl.textContent = L("读取分钟线库失败");
       // 不改视图（setLayout 会把读者选的“对比”从浏览器里抹掉，一次网络错误之后每次打开都是“分开”）；
       // 旧的图先释放，提示写在当前看得见的那一格
       destroy(S.charts);
       destroy(S.overlay);
-      message(seriesBox(), "取趋势数据失败", errText(err) || "网络错误", true);
+      message(seriesBox(), L("取趋势数据失败"), errText(err) || L("网络错误"), true);
       if (alertsBox) { alertsBox.textContent = ""; alertsBox.appendChild(el("li", "muted small", "—")); }
     });
     loadMovers();
@@ -1676,9 +1680,9 @@
   function loadCurve() {
     getJSON("/api/macro/curve?days=180").then(function (d) {
       S.curve = d;
-      try { renderCurve(); } catch (err) { message($("cv-levels"), "画图出错", errText(err), true); }
+      try { renderCurve(); } catch (err) { message($("cv-levels"), L("画图出错"), errText(err), true); }
     }).catch(function (err) {
-      message($("cv-levels"), "取收益率曲线失败", errText(err) || "网络错误", true);
+      message($("cv-levels"), L("取收益率曲线失败"), errText(err) || L("网络错误"), true);
       $("cv-spread").textContent = "";
     });
   }

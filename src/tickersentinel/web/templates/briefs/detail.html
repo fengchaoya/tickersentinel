@@ -1,15 +1,15 @@
 {% extends "base.html" %}
-{% block title %}{{ e.clean_title }} · 简报 · tickersentinel{% endblock %}
+{% block title %}{{ e.clean_title }} · {{ _('简报') }} · tickersentinel{% endblock %}
 {% block head %}<link rel="stylesheet" href="{{ static('css/briefs.css') }}">{% endblock %}
 {% block content %}
 <nav class="br-nav">
-  <a href="{{ back }}" class="back">← 简报列表</a>
-  <span class="muted small num">{{ position }} / {{ count }}{% if f.active %}（筛选结果）{% endif %}</span>
+  <a href="{{ back }}" class="back">{{ _('← 简报列表') }}</a>
+  <span class="muted small num">{{ position }} / {{ count }}{% if f.active %}{{ _('（筛选结果）') }}{% endif %}</span>
   <span class="spacer"></span>
-  {% if older %}<a class="btn btn-sm" href="/briefs/{{ older.key }}{{ keep }}" data-nav="older" title="{{ older.clean_title }}（快捷键 ←）">‹ 上一份</a>
-  {% else %}<span class="btn btn-sm" aria-disabled="true" disabled>‹ 上一份</span>{% endif %}
-  {% if newer %}<a class="btn btn-sm" href="/briefs/{{ newer.key }}{{ keep }}" data-nav="newer" title="{{ newer.clean_title }}（快捷键 →）">下一份 ›</a>
-  {% else %}<span class="btn btn-sm" aria-disabled="true" disabled>下一份 ›</span>{% endif %}
+  {% if older %}<a class="btn btn-sm" href="/briefs/{{ older.key }}{{ keep }}" data-nav="older" title="{{ older.clean_title }}{{ _('（快捷键 ←）') }}">{{ _('‹ 上一份') }}</a>
+  {% else %}<span class="btn btn-sm" aria-disabled="true" disabled>{{ _('‹ 上一份') }}</span>{% endif %}
+  {% if newer %}<a class="btn btn-sm" href="/briefs/{{ newer.key }}{{ keep }}" data-nav="newer" title="{{ newer.clean_title }}{{ _('（快捷键 →）') }}">{{ _('下一份 ›') }}</a>
+  {% else %}<span class="btn btn-sm" aria-disabled="true" disabled>{{ _('下一份 ›') }}</span>{% endif %}
 </nav>
 
 <article class="card br-detail">
@@ -19,22 +19,22 @@
       <h1>{{ e.clean_title }}</h1>
     </div>
     <div class="br-head-m muted small">
-      <span class="num" title="简报的定时点（新闻、行情截到这一刻）">{{ e.at|local('%Y-%m-%d %H:%M') }} {{ e.at|tzabbr }}</span>
+      <span class="num" title="{{ _('简报的定时点（新闻、行情截到这一刻）') }}">{{ e.at|local('%Y-%m-%d %H:%M') }} {{ e.at|tzabbr }}</span>
       <span>{{ e.at|weekday }}</span>
       <span>{{ e.at|ago }}</span>
-      {% if e.delay_minutes %}<span class="num" title="大模型写简报用的时间">{{ e.sent_at|local('%H:%M') }} 推送（晚 {{ e.delay_minutes }} 分钟）</span>{% endif %}
+      {% if e.delay_minutes %}<span class="num" title="{{ _('大模型写简报用的时间') }}">{{ _('{t} 推送（晚 {n} 分钟）', t=e.sent_at|local('%H:%M'), n=e.delay_minutes) }}</span>{% endif %}
       {% if e.ok %}<span class="badge badge-green">{{ e.status_name }}</span>
-      {% else %}<span class="badge badge-red">未送达</span>{% if e.channel_name %}<span>{{ e.channel_name }}</span>{% endif %}{% endif %}
-      {% if e.length %}<span class="num">{{ e.length }} 字</span>{% endif %}
+      {% else %}<span class="badge badge-red">{{ _('未送达') }}</span>{% if e.channel_name %}<span>{{ e.channel_name }}</span>{% endif %}{% endif %}
+      {% if e.length %}<span class="num">{{ _('{n} 字', n=e.length) }}</span>{% endif %}
     </div>
     {% if not e.ok and e.error %}<div class="br-error small">{{ e.error }}</div>{% endif %}
     <div class="row br-actions">
-      <a class="btn btn-sm btn-primary" href="/?ask_brief={{ e.key }}" title="到总览的对话里，带着这份简报提问（像在飞书里回复这条推送）">问一下</a>
-      <button type="button" class="btn btn-sm" data-copy="brief-raw" title="复制标题和正文（推送时的原文，含链接）">复制正文</button>
+      <a class="btn btn-sm btn-primary" href="/?ask_brief={{ e.key }}" title="{{ _('到总览的对话里，带着这份简报提问（像在飞书里回复这条推送）') }}">{{ _('问一下') }}</a>
+      <button type="button" class="btn btn-sm" data-copy="brief-raw" title="{{ _('复制标题和正文（推送时的原文，含链接）') }}">{{ _('复制正文') }}</button>
     </div>
   </header>
   <div class="card-b br-body prose">{{ e.body|md }}</div>
-  {% if not e.body %}<div class="card-b empty">（没有正文）</div>{% endif %}
+  {% if not e.body %}<div class="card-b empty">{{ _('（没有正文）') }}</div>{% endif %}
 </article>
 <textarea id="brief-raw" class="br-raw" hidden readonly aria-hidden="true">{{ e.title }}
 

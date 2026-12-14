@@ -127,9 +127,23 @@ def message_payload(app, row: dict) -> dict[str, Any]:
     }
 
 
+def server_exiting(app) -> bool:
+    """网页服务器正在关闭（uvicorn 的 should_exit：tsen run 收到 SIGTERM / Ctrl+C、tsen web 收到信号）。"""
+    server = getattr(app.state, "uvicorn_server", None)
+    return bool(getattr(server, "should_exit", False))
+
+
+async def _wait(app, seconds: float) -> None:
+    """睡 seconds 秒，服务器开始关闭就提前醒（一次最多睡 0.25 秒）：关闭时消息流要赶在 uvicorn 的宽限期（3 秒）内结束。"""
+    deadline = _time.monotonic() + seconds
+    while not server_exiting(app) and (left := deadline - _time.monotonic()) > 0:
+        await asyncio.sleep(min(left, 0.25))
+
+
 async def stream_events(app, after: int, is_disconnected, *, poll: float | None = None,
                         ping: float | None = None) -> AsyncIterator[str]:
-    """SSE 生成器：id 大于 after 的新消息逐条发出；空闲时每 ping 秒发一行注释。"""
+    """SSE 生成器：id 大于 after 的新消息逐条发出；空闲时每 ping 秒发一行注释。客户端断开、或服务器开始关闭时结束
+    （浏览器的 EventSource 会按 retry 自己重连，重启后的服务器接着从 Last-Event-ID 发）。"""
     ctx: WebContext = app.state.ctx
     poll = POLL_SECONDS if poll is None else poll
     ping = PING_SECONDS if ping is None else ping
@@ -137,7 +151,7 @@ async def stream_events(app, after: int, is_disconnected, *, poll: float | None 
     yield "retry: 3000\n: connected\n\n"
     idle_since = _time.monotonic()
     while True:
-        if await is_disconnected():
+        if server_exiting(app) or await is_disconnected():
             break
         try:
             rows = ctx.storage.messages_after(last, BATCH)
@@ -156,7 +170,7 @@ async def stream_events(app, after: int, is_disconnected, *, poll: float | None 
         elif _time.monotonic() - idle_since >= ping:
             idle_since = _time.monotonic()
             yield ": ping\n\n"
-        await asyncio.sleep(poll)
+        await _wait(app, poll)
 
 
 @router.get("/api/stream")

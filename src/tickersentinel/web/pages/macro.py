@@ -28,6 +28,7 @@ from tickersentinel.timeutil import fmt_local
 from tickersentinel.web import macro_data as md
 from tickersentinel.web.alerts_chart import shift
 from tickersentinel.web.common import render
+from tickersentinel.web.i18n import t, ui_display, ui_label
 
 router = APIRouter()
 log = logging.getLogger(__name__)
@@ -40,10 +41,10 @@ def parse_time(s: str | None, tz) -> datetime | None:
     if not s:
         return None
     try:
-        t = datetime.fromisoformat(s.strip().replace("Z", "+00:00"))
+        when = datetime.fromisoformat(s.strip().replace("Z", "+00:00"))
     except ValueError as exc:
-        raise HTTPException(400, f"时间格式不对：{s!r}") from exc
-    return t.replace(tzinfo=tz) if t.tzinfo is None else t
+        raise HTTPException(400, t("时间格式不对：{s}", s=repr(s))) from exc
+    return when.replace(tzinfo=tz) if when.tzinfo is None else when
 
 
 _UNSET: Any = object()
@@ -64,7 +65,7 @@ def window_of(ctx, window: str | None, start: str | None, end: str | None, alert
         except (ValueError, OverflowError):  # 超出 SQLite 整数范围的编号也当“没有这条”
             alert_row = None
         if alert_row is None:
-            raise HTTPException(404, f"没有这条异动：{alert}")
+            raise HTTPException(404, t("没有这条异动：{a}", a=alert))
         alert_ts = _from_iso(alert_row["ts"])
     s, e = parse_time(start, tz), parse_time(end, tz)
     if alert_ts is not None or s is not None or live or ctx.bars is None:
@@ -113,7 +114,7 @@ def alert_marks(ctx, start: datetime, end: datetime) -> list[dict[str, Any]]:
     for r in ctx.storage.alert_rows_between(start, end + timedelta(seconds=1)):
         ts = _from_iso(r["ts"])
         out.append({"id": r["id"], "t": shift(ts, tz), "ts": ts.isoformat(), "symbol": r["symbol"],
-                    "name": ctx.settings.universe.display(r["symbol"]), "direction": r["direction"],
+                    "name": ui_display(ctx.settings.universe, r["symbol"]), "direction": r["direction"],
                     "move_pct": r["move_pct"]})
     return out
 
@@ -131,7 +132,7 @@ def freshness(ctx) -> dict[str, Any]:
 
 def _store(ctx):
     if ctx.bars is None:
-        raise HTTPException(503, "分钟线库没有打开")
+        raise HTTPException(503, t("分钟线库没有打开"))
     return ctx.bars
 
 
@@ -146,15 +147,15 @@ async def page(request: Request, window: str | None = None, start: str | None = 
         try:
             w = await window_async(ctx, None, None, None, alert)
         except HTTPException:
-            warnings.append(f"没有这条异动（#{alert}），下面显示的是最近 24 小时。")
+            warnings.append(t("没有这条异动（#{a}），下面显示的是最近 24 小时。", a=alert))
             alert = None
     if not alert and (start or end):
         try:
             if not start:
-                raise HTTPException(400, "只给了结束时间，没给开始时间")
+                raise HTTPException(400, t("只给了结束时间，没给开始时间"))
             w = await window_async(ctx, None, start, end, None)
         except HTTPException as exc:
-            warnings.append(f"自定义时间段不对（{exc.detail}），下面显示的是最近 24 小时。")
+            warnings.append(t("自定义时间段不对（{d}），下面显示的是最近 24 小时。", d=exc.detail))
             start = end = None
     if not alert and not start:
         w = await window_async(ctx, window, None, None, None, live)
@@ -168,8 +169,8 @@ async def page(request: Request, window: str | None = None, start: str | None = 
     alert_info = None
     if w["alert"]:
         r = w["alert"]
-        alert_info = {"id": r["id"], "symbol": r["symbol"], "name": ctx.settings.universe.label(r["symbol"]),
-                      "display": ctx.settings.universe.display(r["symbol"]), "ts": _from_iso(r["ts"]),
+        alert_info = {"id": r["id"], "symbol": r["symbol"], "name": ui_label(ctx.settings.universe, r["symbol"]),
+                      "display": ui_display(ctx.settings.universe, r["symbol"]), "ts": _from_iso(r["ts"]),
                       "direction": r.get("direction"), "move_pct": r.get("move_pct")}
     fmt = "%Y-%m-%dT%H:%M"
     cand = w["anchored"]  # 截到现在时也要知道“最近收盘”在哪，页面上才能给“回到最近收盘”
@@ -223,7 +224,7 @@ async def api_pair(request: Request, a: str, b: str, window: str | None = None, 
         return await asyncio.to_thread(md.pair_payload, store, ctx.settings, ctx.calendar, w["start"], w["end"], a, b,
                                        a_symbol=sa, b_symbol=sb)
     except KeyError as exc:
-        raise HTTPException(404, f"没有这个变量：{exc.args[0]}") from exc
+        raise HTTPException(404, t("没有这个变量：{k}", k=exc.args[0])) from exc
 
 
 @router.get("/api/macro/curve")
@@ -238,10 +239,10 @@ async def api_curve(request: Request, days: int = 180):
 async def api_refresh(request: Request):
     ctx = request.app.state.ctx
     if ctx.collector is None or ctx.readonly:
-        raise HTTPException(409, "预览模式（或分钟线库已关闭）不能补抓：数据只读")
+        raise HTTPException(409, t("预览模式（或分钟线库已关闭）不能补抓：数据只读"))
     try:
         rows = await asyncio.wait_for(ctx.collector.collect(), REFRESH_TIMEOUT)
     except asyncio.TimeoutError as exc:
-        raise HTTPException(504, "补抓超时：数据源响应太慢，稍后再试") from exc
+        raise HTTPException(504, t("补抓超时：数据源响应太慢，稍后再试")) from exc
     st = ctx.collector.status_json()
     return {"rows": rows, "status": st, "backfilling": st.get("backfilling", 0)}

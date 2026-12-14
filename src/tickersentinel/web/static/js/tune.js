@@ -50,7 +50,7 @@
   document.addEventListener("click", function (e) {
     var b = e.target.closest('[data-tune="undo"]');
     if (!b) return;
-    if (!window.confirm("撤销最近一次改动：" + (b.getAttribute("data-summary") || "") + "？")) return;
+    if (!window.confirm(tsen.t("撤销最近一次改动：{s}？", { s: b.getAttribute("data-summary") || "" }))) return;
     b.disabled = true;
     // expect：确认框里写的是哪一次；服务器发现最近一次已经换了（别处又改过）就 409，不撤
     post("/api/tune/undo", { expect: b.getAttribute("data-id") }).then(function (res) {
@@ -58,7 +58,7 @@
       window.location.reload();
     }).catch(function (err) {
       b.disabled = false;
-      tsen.toast("没有撤销：" + err.message);
+      tsen.toast(tsen.t("没有撤销：") + err.message);
       if (err.status === 409 && window.htmx) htmx.trigger(document.body, "tune:changed");  // 撤销卡片和总表换成现在的
     });
   });
@@ -136,8 +136,8 @@
     if (!same) {
       var n = document.createElement("div");
       n.className = "note tn-stale-note";
-      n.textContent = "输入已改：下面是按 全天 " + r.getAttribute("data-day") + "；急涨急跌 " + r.getAttribute("data-rapid") +
-                      " 回放的结果，不是现在这组数字。要看现在的，重新点回放对比。";
+      n.textContent = tsen.t("输入已改：下面是按 全天 {d}；急涨急跌 {r} 回放的结果，不是现在这组数字。要看现在的，重新点回放对比。",
+                             { d: r.getAttribute("data-day"), r: r.getAttribute("data-rapid") });
       replayEl.insertBefore(n, replayEl.firstChild);
     }
   }
@@ -167,13 +167,14 @@
 
   function loadSuggestion(fill) {
     if (!hasPrices) {
-      noteEl.textContent = "没有行情数据源：算不了日波动，可以直接改数字。";
+      noteEl.textContent = tsen.t("没有行情数据源：算不了日波动，可以直接改数字。");
       return Promise.resolve();
     }
-    noteEl.innerHTML = '<span class="spinner"></span> 正在按日波动算建议…';
+    noteEl.innerHTML = '<span class="spinner"></span> ' + esc(tsen.t("正在按日波动算建议…"));
     return api("/api/tune/plan?suggest=1&code=" + encodeURIComponent(code)).then(function (p) {
       suggestion = suggestionText(p);
-      noteEl.textContent = p.unchanged ? (p.basis + "：和现在的一样，不用改。") : (p.basis + "：全天 " + p.new.day + "；急涨急跌 " + p.new.rapid + "。");
+      noteEl.textContent = p.unchanged ? tsen.t("{b}：和现在的一样，不用改。", { b: p.basis })
+                                       : tsen.t("{b}：全天 {d}；急涨急跌 {r}。", { b: p.basis, d: p.new.day, r: p.new.rapid });
       if (fill && !p.unchanged && untouched()) { dayIn.value = suggestion.day; rapidIn.value = suggestion.rapid; }
     }).catch(function (err) {
       suggestion = null;
@@ -206,12 +207,12 @@
     api("/api/tune/jobs/" + id).then(function (j) {
       progEl.classList.remove("hidden");
       progEl.querySelector("i").style.width = Math.round((j.progress || 0) * 100) + "%";
-      phaseEl.textContent = j.phase + "（" + Math.round(j.elapsed) + " 秒）";
+      phaseEl.textContent = j.phase + tsen.t("（{s} 秒）", { s: Math.round(j.elapsed) });
       if (j.status === "running") { polling = setTimeout(function () { poll(id); }, 1000); return; }
       replayBtn.disabled = false;
       progEl.classList.add("hidden");
       if (j.status === "done") { replayEl.innerHTML = j.html || ""; markReplay(lastPlan); }
-      else replayEl.innerHTML = '<div class="tn-err">回放没做成：' + esc(j.error) + "</div>";
+      else replayEl.innerHTML = '<div class="tn-err">' + esc(tsen.t("回放没做成：") + j.error) + "</div>";
     }).catch(function (err) {
       replayBtn.disabled = false;
       progEl.classList.add("hidden");
@@ -241,8 +242,9 @@
     var plan = lastPlan;
     // 提交的是确认框里那份预览用的数字；expect 让服务器核对它重新算出来的和确认框里的一样（中间配置被别处改了就不写）
     var q = { code: code, day: plan.sent.day, rapid: plan.sent.rapid, expect: { day: plan.new.day, rapid: plan.new.rapid } };
-    if (!window.confirm("写入 " + plan.label + " 的警报标准？\n全天 " + plan.new.day + "；急涨急跌 " + plan.new.rapid +
-                        "\n写到：" + plan.destination)) return;
+    if (!window.confirm(tsen.t("写入 {s} 的警报标准？", { s: plan.label }) + "\n" +
+                        tsen.t("全天 {d}；急涨急跌 {r}", { d: plan.new.day, r: plan.new.rapid }) + "\n" +
+                        tsen.t("写到：{p}", { p: plan.destination }))) return;
     applyBtn.disabled = true;
     post("/api/tune/apply", q).then(function (res) {
       if (!res.ok) { resultEl.innerHTML = lines(res.message, [], "muted"); return; }
@@ -250,7 +252,7 @@
       window.location.reload();
     }).catch(function (err) {
       applyBtn.disabled = false;
-      resultEl.innerHTML = lines("没有写入：" + err.message, [], "err");
+      resultEl.innerHTML = lines(tsen.t("没有写入：") + err.message, [], "err");
       if (err.status === 409) preview();  // 预览之后标准变了：按现在的配置重新预览，读者再确认一次
     });
   });

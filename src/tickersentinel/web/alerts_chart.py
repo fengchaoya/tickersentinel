@@ -26,6 +26,8 @@ import pandas as pd
 
 from tickersentinel.config import Settings, is_pseudo, is_us_symbol
 from tickersentinel.detect.basket import add_baskets
+from tickersentinel.web import alert_text, i18n
+from tickersentinel.web.i18n import ui_display, ui_label
 from tickersentinel.detect.splits import adjust_splits, split_events
 from tickersentinel.detect.baseline import prev_close_from_daily
 from tickersentinel.detect.clock import Segment
@@ -194,7 +196,7 @@ def _levels(settings: Settings, alert: Alert) -> list[dict[str, Any]]:
     shown = [x for x in levels if x <= hit] + [x for x in levels if x > hit][:1]
     for x in shown:
         base = day.anchor_pct if (day.rule == "day" and day.anchor_ts is not None and day.anchor_pct is not None) else 0.0
-        out.append({"value": round(base + alert.direction * x, 3), "title": f"全天 {x:g}%", "hit": x <= hit})
+        out.append({"value": round(base + alert.direction * x, 3), "title": i18n.t("全天 {x}%", x=f"{x:g}"), "hit": x <= hit})
     return out
 
 
@@ -220,9 +222,9 @@ async def build(settings: Settings, calendar, prices, alert: Alert, now: datetim
     u = settings.universe
     out: dict[str, Any] = {"available": False, "reason": "", "symbol": alert.symbol, "series": [], "marker": None,
                            "anchor_time": None, "window_start": None, "levels": [], "tz_label": tz_abbr(alert.ts, tz),
-                           "ref_label": alert.ref_label, "ref_note": None, "complete": False, "source": None}
+                           "ref_label": i18n.t(alert.ref_label), "ref_note": None, "complete": False, "source": None}
     if prices is None and store is None:
-        out["reason"] = "没有行情数据源（预览或配置里没有启用），画不了走势"
+        out["reason"] = i18n.t("没有行情数据源（预览或配置里没有启用），画不了走势")
         return out
     p = plan(settings, calendar, alert, now)
     stored: dict[str, pd.DataFrame] | None = None
@@ -232,9 +234,9 @@ async def build(settings: Settings, calendar, prices, alert: Alert, now: datetim
         except Exception as exc:  # noqa: BLE001 - 库读不通：照旧现取
             log.info("走势图：读本地分钟线库失败：%s", exc)
     if stored is None and prices is None:
-        out["reason"] = "没有行情数据源，本地分钟线库里也没有这段时间的数据，画不了走势"
+        out["reason"] = i18n.t("没有行情数据源，本地分钟线库里也没有这段时间的数据，画不了走势")
         return out
-    out["source"] = SOURCE_STORE if stored is not None else SOURCE_LIVE
+    out["source"] = i18n.t(SOURCE_STORE) if stored is not None else SOURCE_LIVE
     out["complete"] = p["end"] >= min(alert.ts + AFTER, p["seg"].close if p["seg"] is not None else alert.ts + AFTER)
     too_old = stored is None and now - alert.ts > timedelta(days=MINUTE_DATA_DAYS)
     seg: Segment | None = p["seg"]
@@ -273,12 +275,12 @@ async def build(settings: Settings, calendar, prices, alert: Alert, now: datetim
     try:
         intraday, daily, extra = await asyncio.wait_for(fetch_all(), timeout)
     except asyncio.TimeoutError:
-        out["reason"] = f"取行情超时（{timeout:.0f} 秒），稍后刷新再试"
+        out["reason"] = i18n.t("取行情超时（{s} 秒），稍后刷新再试", s=f"{timeout:.0f}")
         return out
     except Exception as exc:  # yfinance 取不到分钟线时抛 SourceError，不是返回空表
         log.info("走势图：取分钟线失败（异动 %s）：%s", alert.id, exc)
-        out["reason"] = (TOO_OLD_REASON if too_old
-                         else f"取行情失败：{(str(exc) or type(exc).__name__)[:160]}")
+        out["reason"] = (i18n.t(TOO_OLD_REASON) if too_old
+                         else i18n.t("取行情失败：{e}", e=(str(exc) or type(exc).__name__)[:160]))
         return out
 
     if stored is None and daily:  # 现取的历史分钟线不按拆股换算（库里的换算过）：先换成和日线、参照价一样的新价格
@@ -330,27 +332,27 @@ async def build(settings: Settings, calendar, prices, alert: Alert, now: datetim
                     ref = ref / f
         if not ref or ref <= 0:
             ref = float(closes.iloc[0])
-            notes.append(u.display(code))
+            notes.append(ui_display(u, code))
         points = [{"time": shift(t, tz), "value": round((float(v) / ref - 1) * 100, 3)} for t, v in closes.sort_index().items()]
         points = drop_repeated_hour(points, key=lambda p: p["time"])  # 冬令时切换那一小时
         dedup: dict[int, dict] = {}
         for pt in points:  # 同一分钟只留一根（数据源偶尔重复）
             dedup[pt["time"]] = pt
-        name = u.label(code)
-        out["series"].append({"key": code, "label": u.display(code), "name": "" if name == u.display(code) else name,
+        name = ui_label(u, code)
+        out["series"].append({"key": code, "label": ui_display(u, code), "name": "" if name == ui_display(u, code) else name,
                               "role": role, "ref": round(float(ref), 4), "points": sorted(dedup.values(), key=lambda x: x["time"])})
 
     sym_series = next((s for s in out["series"] if s["role"] == "symbol"), None)
     if sym_series is None:
         out["series"] = []
-        out["reason"] = (TOO_OLD_REASON if too_old
-                         else "数据源没有返回这段时间的分钟线（可能停牌、代码已变，或数据源暂时取不到）")
+        out["reason"] = (i18n.t(TOO_OLD_REASON) if too_old
+                         else i18n.t("数据源没有返回这段时间的分钟线（可能停牌、代码已变，或数据源暂时取不到）"))
         return out
     out["series"].sort(key=lambda s: {"symbol": 0, "benchmark": 1, "peer": 2}[s["role"]])
     times = [pt["time"] for pt in sym_series["points"]]
     head = alert.headline
     out["marker"] = {"time": _snap(times, shift(alert.ts, tz)), "direction": alert.direction,
-                     "text": head.short(alert.ref_label)}
+                     "text": alert_text.short(head, alert.ref_label)}
     anchor = head.anchor_ts or next((t.anchor_ts for t in alert.triggers if t.anchor_ts is not None), None)
     if anchor is not None and anchor < alert.ts:
         out["anchor_time"] = _snap(times, shift(anchor, tz))
@@ -362,7 +364,7 @@ async def build(settings: Settings, calendar, prices, alert: Alert, now: datetim
         out["window_minutes"] = int(win)
     out["levels"] = _levels(settings, alert)
     if notes:
-        out["ref_note"] = f"{'、'.join(notes)} 取不到参照价，按窗口里第一根 K 线归一"
+        out["ref_note"] = i18n.t("{s} 取不到参照价，按窗口里第一根 K 线归一", s=i18n.t("、").join(notes))
     out["available"] = True
     return out
 
@@ -371,9 +373,9 @@ class ChartCache:
     """按异动 id 缓存成功的结果（窗口走完的 10 分钟，没走完的 1 分钟）。"""
 
     def __init__(self) -> None:
-        self._data: dict[int, tuple[float, dict]] = {}
+        self._data: dict[Any, tuple[float, dict]] = {}
 
-    def get(self, alert_id: int) -> dict | None:
+    def get(self, alert_id: Any) -> dict | None:
         hit = self._data.get(alert_id)
         if hit is None:
             return None
@@ -382,7 +384,7 @@ class ChartCache:
             return None
         return hit[1]
 
-    def put(self, alert_id: int, payload: dict) -> None:
+    def put(self, alert_id: Any, payload: dict) -> None:
         if not payload.get("available"):
             return
         ttl = CACHE_TTL if payload.get("complete") else CACHE_TTL_LIVE

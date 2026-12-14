@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import os
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -19,6 +20,9 @@ except ImportError:  # Windows：没有 flock，不做保护
     fcntl = None  # type: ignore[assignment]
 
 log = logging.getLogger(__name__)
+# 拿不到锁时重试多久再判定“已在运行”：is_locked 探测（appinfo、migrate）会短暂持有共享锁（几十微秒），正好撞上时不能误报
+RETRY_SECONDS = 1.0
+RETRY_INTERVAL = 0.05
 
 
 class AlreadyRunning(RuntimeError):
@@ -40,9 +44,35 @@ def _read_pid(path: Path) -> int | None:
         return None
 
 
+def is_locked(path: Path) -> bool:
+    """有进程（tsen run）持着这个锁文件时返回 True。只读探测：不创建、不改写锁文件（tsen migrate 只读源目录、appinfo 只看状态）。
+
+    和 single_instance 一样用 flock：同一个文件新开一个描述符试着加锁，拿得到就立刻放掉。不支持 flock 的系统一律当作没在运行。
+    探测时会短暂持有共享锁：这一瞬间启动的 tsen run 拿不到独占锁，所以 single_instance 会重试 RETRY_SECONDS 再判定。
+    """
+    if fcntl is None:
+        return False
+    try:
+        f = open(path)  # 只读打开；下面 finally 里关
+    except OSError:  # 不存在（从没运行过）或读不了
+        return False
+    try:
+        try:
+            fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)  # 共享锁：和别的探测者不冲突，和 tsen run 的独占锁冲突
+        except BlockingIOError:
+            return True
+        except OSError:
+            return False
+        fcntl.flock(f, fcntl.LOCK_UN)
+        return False
+    finally:
+        f.close()
+
+
 @contextmanager
 def single_instance(path: Path) -> Iterator[None]:
-    """拿到锁才进入；已有进程持有时抛 AlreadyRunning（带对方的 pid）。"""
+    """拿到锁才进入；已有进程持有时抛 AlreadyRunning（带对方的 pid）。拿不到时先每 RETRY_INTERVAL 秒重试，
+    RETRY_SECONDS 内都拿不到才算有进程在运行（is_locked 的探测只占几十微秒，不能让它把正在启动的 tsen run 挤掉）。"""
     if fcntl is None:
         log.warning("这个系统不支持 flock：不检查是否已有 tsen run 在运行")
         yield
@@ -50,10 +80,15 @@ def single_instance(path: Path) -> Iterator[None]:
     path.parent.mkdir(parents=True, exist_ok=True)
     f = open(path, "a+")
     try:
-        try:
-            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise AlreadyRunning(path, _read_pid(path)) from None
+        deadline = time.monotonic() + RETRY_SECONDS
+        while True:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise AlreadyRunning(path, _read_pid(path)) from None
+                time.sleep(RETRY_INTERVAL)
         f.seek(0)
         f.truncate()
         f.write(f"{os.getpid()}\n")

@@ -8,6 +8,7 @@ App 里的同步失败只记日志，不影响推送和监控：
 from __future__ import annotations
 
 import asyncio
+import functools
 import logging
 from datetime import datetime, timedelta
 from typing import Any, Awaitable, Callable
@@ -28,6 +29,8 @@ LABEL_PULL_EVERY = timedelta(hours=1)
 PART_NAMES = {"calendar": "飞书日历", "bitable": "飞书多维表格"}
 
 ErrorHook = Callable[[str], Awaitable[None]]
+# 故障与恢复：(部分, 显示名, ok, 说明)。ok=False 是第一次提醒失败，ok=True 是提醒过之后又成功了（App 据此推“已恢复”）
+IncidentHook = Callable[[str, str, bool, str], Awaitable[None]]
 
 
 def describe_error(exc: BaseException) -> str:
@@ -35,11 +38,13 @@ def describe_error(exc: BaseException) -> str:
 
 
 class FeishuSync:
-    def __init__(self, settings: Settings, storage: Storage, api: FeishuApi, *, on_error: ErrorHook | None = None):
+    def __init__(self, settings: Settings, storage: Storage, api: FeishuApi, *, on_error: ErrorHook | None = None,
+                 on_incident: IncidentHook | None = None):
         self.settings = settings
         self.storage = storage
         self.api = api
         self.on_error = on_error
+        self.on_incident = on_incident  # 给了就用它报失败和恢复（代替 on_error）
         self.calendar = CalendarSync(settings, storage, api)
         self.bitable = BitableSync(settings, storage, api)
         self._blocked_until: dict[str, datetime] = {}
@@ -53,14 +58,14 @@ class FeishuSync:
 
     @classmethod
     def from_settings(cls, settings: Settings, storage: Storage, *, api: FeishuApi | None = None,
-                      on_error: ErrorHook | None = None) -> "FeishuSync":
+                      on_error: ErrorHook | None = None, on_incident: IncidentHook | None = None) -> "FeishuSync":
         if api is None:
             sec = settings.secrets
             app_id, app_secret = sec.get("feishu_app_id"), sec.get("feishu_app_secret")
             if not app_id or not app_secret:
                 raise ValueError("飞书同步需要在 .env 中填写 FEISHU_APP_ID 和 FEISHU_APP_SECRET")
             api = FeishuApi(app_id, app_secret, settings.notify.feishu_domain)
-        return cls(settings, storage, api, on_error=on_error)
+        return cls(settings, storage, api, on_error=on_error, on_incident=on_incident)
 
     # ───────── 你的 open_id ─────────
 
@@ -167,8 +172,14 @@ class FeishuSync:
             return out
         if full or not self._failed_full.get(part, False):
             self._blocked_until.pop(part, None)
+            reported = part in self._reported
             self._reported.discard(part)
             self._failed_full.pop(part, None)
+            if reported and self.on_incident is not None and not self.closing:
+                try:
+                    await self.on_incident(part, PART_NAMES[part], True, "")
+                except Exception:  # pragma: no cover - 恢复提醒自己出错也不能往外抛
+                    log.debug("飞书同步的恢复提醒发送失败", exc_info=True)
         return out
 
     async def _fail(self, part: str, text: str, now: datetime, *, exc_info: bool = False, full: bool = True) -> None:
@@ -181,8 +192,11 @@ class FeishuSync:
         self._reported.add(part)
         log.warning("%s同步失败（%d 分钟内不再尝试）：%s", PART_NAMES[part], RETRY_AFTER.seconds // 60, text,
                     exc_info=exc_info)
-        if self.on_error is not None and not self.closing:
+        hook = self.on_error
+        if self.on_incident is not None:
+            hook = functools.partial(self.on_incident, part, PART_NAMES[part], False)
+        if hook is not None and not self.closing:
             try:
-                await self.on_error(f"{PART_NAMES[part]}同步失败：{text}")
+                await hook(f"{PART_NAMES[part]}同步失败：{text}")
             except Exception:  # pragma: no cover - on_error 自己出错也不能往外抛
                 log.debug("飞书同步的错误提醒发送失败", exc_info=True)

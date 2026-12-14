@@ -12,7 +12,7 @@
     var tz = clock.getAttribute("data-tz") || undefined;
     var fmt = null;
     try {
-      fmt = new Intl.DateTimeFormat("zh-CN", {
+      fmt = new Intl.DateTimeFormat(window.tsen.lang === "en" ? "en-US" : "zh-CN", {
         timeZone: tz, year: "numeric", month: "2-digit", day: "2-digit", weekday: "short",
         hour: "2-digit", minute: "2-digit", hourCycle: "h23"
       });
@@ -42,6 +42,7 @@
 
   // ── 选项卡：对话（默认）| 消息流。记住上次停在哪个；在对话里时新推送记成未读，显示在“消息流”上 ──
   var T = window.tsen || {};
+  var L = window.tsen.t;  // 界面文案（英文时查词表）
   var panes = { chat: document.getElementById("tab-chat"), feed: document.getElementById("tab-feed") };
   var unreadEl = document.getElementById("ov-unread");
   var unread = 0;
@@ -98,11 +99,11 @@
       history.replaceState(null, "", u.pathname + u.search + u.hash);
     } catch (e) { /* 老浏览器：参数留着也没关系 */ }
     T.json("/api/briefs/" + encodeURIComponent(key)).then(function (r) {
-      setAskRef({ title: String(r.title || "简报").slice(0, 80), text: String(r.text || "").slice(0, 6000) });
+      setAskRef({ title: String(r.title || L("简报")).slice(0, 80), text: String(r.text || "").slice(0, 6000) });
       showTab("chat", true);
       var input = document.getElementById("chat-input");
       if (input) input.focus();
-    }).catch(function () { if (T.toast) T.toast("这份简报找不到了"); });
+    }).catch(function () { if (T.toast) T.toast(L("这份简报找不到了")); });
   })();
 
   // ── 网页提问（对话选项卡）：POST /api/chat（和飞书里同一套对话；本地模型约 20–50 秒，先显示“思考中”和已等的秒数） ──
@@ -146,7 +147,7 @@
       if (ref) {
         var q = document.createElement("div");
         q.className = "chat-quote";
-        q.textContent = "关于：" + ref.title;
+        q.textContent = L("关于：") + ref.title;
         ub.insertBefore(q, ub.firstChild);
       }
       // 没答成：问题放回输入框（读者还没开始打下一个时）、“问一下”的那条也接回去，改一改或直接重发，不用重打
@@ -154,11 +155,11 @@
         if (!chatInput.value) { chatInput.value = text; grow(); }
         if (ref && !askRef) setAskRef(ref);
       };
-      var wait = bubble("assistant", "思考中…");
+      var wait = bubble("assistant", L("思考中…"));
       wait.classList.add("chat-wait");
       var t0 = Date.now();
       var timer = setInterval(function () {
-        wait.textContent = "思考中… " + Math.round((Date.now() - t0) / 1000) + " 秒（本地模型一般 20–50 秒）";
+        wait.textContent = L("思考中… {s} 秒（本地模型一般 20–50 秒）", { s: Math.round((Date.now() - t0) / 1000) });
       }, 1000);
       window.tsen.json("/api/chat", {
         method: "POST", headers: { "Content-Type": "application/json" },
@@ -166,7 +167,7 @@
       }).then(function (r) {
         wait.classList.remove("chat-wait");
         if (r.ok) { wait.innerHTML = r.answer_html; }  // 服务器转好的 HTML（正文已转义，链接只认 http(s)）
-        else { wait.classList.add("chat-err"); wait.textContent = r.error || "出错了"; restore(); }
+        else { wait.classList.add("chat-err"); wait.textContent = r.error || L("出错了"); restore(); }
       }).catch(function (err) {
         wait.classList.remove("chat-wait");
         wait.classList.add("chat-err");
@@ -196,7 +197,7 @@
     if (!live) return;
     live.classList.toggle("on", state === "on");
     live.classList.toggle("off", state === "off");
-    live.title = state === "on" ? "已连接：新消息会实时出现" : state === "off" ? "连接断开，正在重连…" : "正在连接实时推送";
+    live.title = state === "on" ? L("已连接：新消息会实时出现") : state === "off" ? L("连接断开，正在重连…") : L("正在连接实时推送");
   }
 
   function fromHTML(html) {
@@ -281,9 +282,11 @@
     if (!card) return;
     var titleEl = card.querySelector(".fc-title");
     var main = card.querySelector(".fc-main");
-    var title = (titleEl ? titleEl.innerText : "").trim() || (card.querySelector(".fc-kind") || {}).innerText || "这条推送";
+    var title = (titleEl ? titleEl.innerText : "").trim() || (card.querySelector(".fc-kind") || {}).innerText || L("这条推送");
     // textContent：折起来的简报正文、宏观快照也要带上（innerText 不含没展开的部分）
-    var text = (main || card).textContent.replace(/问一下/g, "").replace(/[ \t]+/g, " ").replace(/\s*\n\s*/g, "\n").trim();
+    var box = (main || card).cloneNode(true);  // 去掉“问一下”按钮本身的文字
+    Array.prototype.forEach.call(box.querySelectorAll("[data-ask]"), function (n) { n.remove(); });
+    var text = box.textContent.replace(/[ \t]+/g, " ").replace(/\s*\n\s*/g, "\n").trim();
     setAskRef({ title: title.slice(0, 80), text: text.slice(0, 6000) });
     showTab("chat", true);
     var input = document.getElementById("chat-input");

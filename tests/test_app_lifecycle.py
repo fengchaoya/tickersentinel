@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import re
 import shutil
 import signal
 
@@ -47,6 +48,13 @@ def cfg_copy(tmp_path, monkeypatch):
     text = (dst / "settings.yaml").read_text(encoding="utf-8")
     text = text.replace("sqlite_path: data/tickersentinel.sqlite3", f"sqlite_path: {tmp_path / 'data' / 'db.sqlite3'}")
     text = text.replace("bars_path: data/bars.sqlite3", f"bars_path: {tmp_path / 'data' / 'bars.sqlite3'}")
+    if "bars_path:" not in text:  # 测试配置里没写 bars_path（用默认的 data/bars.sqlite3）：不补上就会打开项目根目录的分钟线库
+        text = re.sub(r"^(\s*)sqlite_path: (.*)$", lambda m: f"{m.group(0)}\n{m.group(1)}bars_path: {tmp_path / 'data' / 'bars.sqlite3'}",
+                      text, count=1, flags=re.M)
+    # 不然测试里的 console 推送会追加到项目根目录的 data/outbox.log（在主目录跑测试时就是正式的 data/）
+    text = text.replace("console_log_path: data/outbox.log", f"console_log_path: {tmp_path / 'data' / 'outbox.log'}")
+    values = "\n".join(line.split("#", 1)[0] for line in text.splitlines())
+    assert not re.search(r"(?<![/\w])data/", values), "settings.yaml 里还有相对 data/ 的路径，要换到 tmp_path"
     (dst / "settings.yaml").write_text(text, encoding="utf-8")
     for var in ("TICKERSENTINEL_SETTINGS", "TICKERSENTINEL_ASSETS", "TICKERSENTINEL_THEMES"):
         monkeypatch.delenv(var, raising=False)
@@ -79,8 +87,8 @@ async def test_worktree_overrides_do_not_look_like_settings_changes(cfg_copy):
     assert app.notifier.sent == []  # 范围没变、settings.yaml 也没改：什么都不推
     cfg = dst / "settings.yaml"
     cfg.write_text(cfg.read_text(encoding="utf-8").replace("cooldown_minutes: 15", "cooldown_minutes: 20"), encoding="utf-8")
-    await app.maybe_reload_scope()  # 真的改了 settings.yaml：照样提醒要重启
-    assert "要重启" in app.notifier.sent[-1][1].body
+    await app.maybe_reload_scope()  # 真的改了 settings.yaml：记成“要重启”（写明改了哪一项），不再当出错推送
+    assert app.notifier.sent == [] and app.pending_restart == ["monitor.price.cooldown_minutes"]
     assert s.notify.provider == "console"
     await app.aclose()
 
@@ -142,3 +150,16 @@ async def test_heartbeat_and_reload_run_without_the_monitor(cfg_copy):
         assert hb["pid"] and hb["at"]
     finally:
         await app.aclose()
+
+
+def test_changed_settings_lists_dotted_keys():
+    from tickersentinel.app import changed_settings, restart_notice
+
+    old = {"bars": {"extra_symbols": [], "sip_repair": True}, "monitor": {"price": {"day_pct": [5, 8]}}, "log_level": "INFO"}
+    new = {"bars": {"extra_symbols": ["QQQ"], "sip_repair": True}, "monitor": {"price": {"day_pct": [5, 9]}}, "log_level": "DEBUG",
+           "web": {"port": 1}}
+    assert changed_settings(old, new) == ["bars.extra_symbols", "log_level", "monitor.price.day_pct", "web"]
+    assert changed_settings(old, old) == []
+    assert restart_notice(["bars.extra_symbols"]) == "settings.yaml 改了 bars.extra_symbols，要重启 tsen run 才生效（监控范围以外的改动不会热更新）"
+    many = restart_notice([f"a.k{i}" for i in range(10)])
+    assert "a.k7" in many and "a.k8" not in many and "等 10 项" in many

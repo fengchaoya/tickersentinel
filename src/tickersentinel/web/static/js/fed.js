@@ -40,8 +40,8 @@
       .concat((data.kalshi || []).map(function (l) { return { l: l, kalshi: true }; }))
       .filter(function (x) { return x.l.points && x.l.points.length; });
     if (!lines.length) {
-      msg(data.store === false ? "分钟线库没有打开：小图要用库里的期货分钟线" :
-          "这段时间里没有期货分钟线（tsen run 会把 ZQ 合约存进分钟线库；也可能这段正好休市）");
+      msg(data.store === false ? T.t("分钟线库没有打开：小图要用库里的期货分钟线") :
+          T.t("这段时间里没有期货分钟线（tsen run 会把 ZQ 合约存进分钟线库；也可能这段正好休市）"));
       return;
     }
     if (chart) { try { chart.remove(); } catch (e) { /* 已经移除 */ } }
@@ -90,14 +90,14 @@
     });
     chart.timeScale().fitContent();
     if (note && data.meeting) {
-      note.textContent = "（" + data.meeting.slice(5) + " 会议；实线期货、虚线 Kalshi；起点不早于上一次会议）";
+      note.textContent = T.t("（{d} 会议；实线期货、虚线 Kalshi；起点不早于上一次会议）", { d: data.meeting.slice(5) });
     }
   }
 
   function load() {
     var get = T.json || function (u) { return fetch(u).then(function (r) { if (!r.ok) throw new Error("HTTP " + r.status); return r.json(); }); };
     get("/api/macro/fed/history?" + QUERY).then(function (d) { data = d; draw(); })
-      .catch(function (e) { msg("议息概率的走势取不到：" + String((e && e.message) || e).slice(0, 120)); });
+      .catch(function (e) { msg(T.t("议息概率的走势取不到：") + String((e && e.message) || e).slice(0, 120)); });
   }
 
   document.addEventListener("tsen:colors", function () { if (data) draw(); });

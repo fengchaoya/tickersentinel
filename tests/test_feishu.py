@@ -192,6 +192,7 @@ async def test_group_chat_only_accepts_the_owner():
     await _inbound(ch, msg("/scope remove MU", "ou_colleague"))
     await _inbound(ch, msg("好", "ou_colleague"))
     assert seen == [] and len(ch.sent) == 1 and "FEISHU_OWNER_OPEN_ID" in ch.sent[0][1].markdown
+    assert "“设置 → 推送”" in ch.sent[0][1].markdown  # 先指向界面里的“飞书主人 open_id”
     await n.stop()
 
     # 2) .env 的 FEISHU_OWNER_OPEN_ID：只接受主人
@@ -319,3 +320,45 @@ async def test_connect_timeout_still_listens_and_disconnects_on_stop(monkeypatch
     assert "message" in ch.handlers and ch._tsen_ws_thread.is_alive()
     await n.stop()
     assert ch.disconnected and not ch._tsen_ws_thread.is_alive()
+
+
+class BlockingChannel(FakeChannel):
+    """连上以后一直收消息（start 阻塞到 disconnect），像真实的 SDK。"""
+
+    def __init__(self):
+        super().__init__()
+        self.release = threading.Event()
+
+    @property
+    def ws_client(self):
+        return NS(_conn=object())
+
+    def start(self):
+        self.release.wait(10)
+
+    async def disconnect(self):
+        self._stop_requested = True
+        self.release.set()
+
+
+async def test_one_long_connection_per_process():
+    """SDK 的长连接模块只有一个模块级事件循环：已有一条在跑时不许再开第二条（会把正在运行的那条的循环换掉）。"""
+    import lark_oapi.ws.client as ws_module
+
+    from tickersentinel.notify.feishu import (
+        LongConnectionBusy, long_connection_busy, start_long_connection, stop_long_connection,
+    )
+
+    first, second = BlockingChannel(), BlockingChannel()
+    await start_long_connection(first, timeout=5)
+    try:
+        loop = ws_module.loop
+        assert long_connection_busy()
+        with pytest.raises(LongConnectionBusy):
+            await start_long_connection(second, timeout=5)
+        assert ws_module.loop is loop and not hasattr(second, "_tsen_ws_thread")  # 没碰正在运行的那条
+    finally:
+        await stop_long_connection(first)
+    assert not long_connection_busy()
+    await start_long_connection(second, timeout=5)  # 前一条关掉以后可以开
+    await stop_long_connection(second)

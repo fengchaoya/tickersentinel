@@ -1,19 +1,19 @@
 {% set m = diff.matched() %}{% set kept, shifted, gone, new = m %}
 {% set nt = job.to_json()['new'] %}
 <div class="tn-replay" data-day="{{ nt.day }}" data-rapid="{{ nt.rapid }}">
-  <div class="small muted">按 <strong>全天 {{ nt.day }}；急涨急跌 {{ nt.rapid }}</strong> 回放（{{ job.label }}）</div>
+  <div class="small muted">{{ _('按') }} <strong>{{ _('全天 {d}；急涨急跌 {r}', d=nt.day, r=nt.rapid) }}</strong> {{ _('回放（{x}）', x=job.label) }}</div>
   <div class="tn-sum">
-    <div><span class="muted small">原来</span><div class="tn-big num">{{ diff.before|length }}</div><span class="muted small">条异动 · 合并后 {{ diff.before_msgs }} 条推送</span></div>
+    <div><span class="muted small">{{ _('原来') }}</span><div class="tn-big num">{{ diff.before|length }}</div><span class="muted small">{{ _('条异动 · 合并后 {n} 条推送', n=diff.before_msgs) }}</span></div>
     <div class="tn-arrow">→</div>
-    <div><span class="muted small">改后</span><div class="tn-big num">{{ diff.after|length }}</div><span class="muted small">条异动 · 合并后 {{ diff.after_msgs }} 条推送</span></div>
-    <div class="tn-sum-note small muted">回放 {{ job.label }} 最近 {{ diff.days }} 个交易日（{{ diff.trading_days|length }} 天有可回放的时段），
-      用时 {{ '%.0f'|format(job.elapsed) }} 秒。时刻不变 {{ kept }} 条，同一波但推送时刻变了 {{ shifted|length }} 条（相隔 30 分钟以内、方向相同），少了 {{ gone|length }} 条，多了 {{ new|length }} 条。</div>
+    <div><span class="muted small">{{ _('改后') }}</span><div class="tn-big num">{{ diff.after|length }}</div><span class="muted small">{{ _('条异动 · 合并后 {n} 条推送', n=diff.after_msgs) }}</span></div>
+    <div class="tn-sum-note small muted">{{ _('回放 {x} 最近 {n} 个交易日（{k} 天有可回放的时段），用时 {s} 秒。', x=job.label, n=diff.days, k=diff.trading_days|length, s='%.0f'|format(job.elapsed)) }}
+      {{ _('时刻不变 {a} 条，同一波但推送时刻变了 {b} 条（相隔 30 分钟以内、方向相同），少了 {c} 条，多了 {d} 条。', a=kept, b=shifted|length, c=gone|length, d=new|length) }}</div>
   </div>
   {% if diff.trading_days %}
   <div class="grid grid-2">
     <div>
-      <h3 class="tn-h3">按天</h3>
-      <table class="data tn-mini"><thead><tr><th>交易日</th><th class="num">原来</th><th class="num">改后</th></tr></thead><tbody>
+      <h3 class="tn-h3">{{ _('按天') }}</h3>
+      <table class="data tn-mini"><thead><tr><th>{{ _('交易日') }}</th><th class="num">{{ _('原来') }}</th><th class="num">{{ _('改后') }}</th></tr></thead><tbody>
       {% for d, b, a in diff.per_day() %}
         <tr><td class="num">{{ d.strftime('%m-%d') }}</td><td class="num">{{ b or '·' }}</td>
           <td class="num{% if a < b %} tn-less{% elif a > b %} tn-more{% endif %}">{{ a or '·' }}</td></tr>
@@ -21,42 +21,42 @@
       </tbody></table>
     </div>
     <div>
-      <h3 class="tn-h3">按规则</h3>
+      <h3 class="tn-h3">{{ _('按规则') }}</h3>
       {% set rules = diff.per_rule() %}
       {% if rules %}
-      <table class="data tn-mini"><thead><tr><th>规则</th><th class="num">原来</th><th class="num">改后</th></tr></thead><tbody>
+      <table class="data tn-mini"><thead><tr><th>{{ _('规则') }}</th><th class="num">{{ _('原来') }}</th><th class="num">{{ _('改后') }}</th></tr></thead><tbody>
       {% for name, b, a in rules %}
-        <tr><td>{{ name }}</td><td class="num">{{ b }}</td><td class="num{% if a < b %} tn-less{% elif a > b %} tn-more{% endif %}">{{ a }}</td></tr>
+        <tr><td>{{ _(name) }}</td><td class="num">{{ b }}</td><td class="num{% if a < b %} tn-less{% elif a > b %} tn-more{% endif %}">{{ a }}</td></tr>
       {% endfor %}
       </tbody></table>
-      <div class="note">一条异动同时触发几条规则时各算一次。</div>
-      {% else %}<div class="note">两边都没有异动。</div>{% endif %}
+      <div class="note">{{ _('一条异动同时触发几条规则时各算一次。') }}</div>
+      {% else %}<div class="note">{{ _('两边都没有异动。') }}</div>{% endif %}
     </div>
   </div>
   {% else %}
-  <div class="note">最近 {{ diff.days }} 个交易日没有可回放的时段（数据源只给最近约 30 天的分钟线）。</div>
+  <div class="note">{{ _('最近 {n} 个交易日没有可回放的时段（数据源只给最近约 30 天的分钟线）。', n=diff.days) }}</div>
   {% endif %}
-  {% for title, items, cls in [('改后不再推的', gone, 'tn-less'), ('改后新推的', new, 'tn-more')] %}
+  {% for title, items, cls in [(_('改后不再推的'), gone, 'tn-less'), (_('改后新推的'), new, 'tn-more')] %}
   {% if items %}
-  <h3 class="tn-h3">{{ title }}（{{ items|length }} 条）</h3>
+  <h3 class="tn-h3">{{ title }}{{ _('（{n} 条）', n=items|length) }}</h3>
   <ul class="tn-list {{ cls }}">
     {% for a in items[:60] %}
-    <li><span class="num">{{ a.ts|local('%m-%d %H:%M') }}</span>{% if a.segment %} <span class="badge">{{ a.segment }}</span>{% endif %}
+    <li><span class="num">{{ a.ts|local('%m-%d %H:%M') }}</span>{% if a.segment %} <span class="badge">{{ _(a.segment) }}</span>{% endif %}
       <span class="{{ 'up' if a.direction > 0 else 'down' }}">{{ '▲' if a.direction > 0 else '▼' }}</span> {{ a.text }}</li>
     {% endfor %}
-    {% if items|length > 60 %}<li class="muted">…还有 {{ items|length - 60 }} 条</li>{% endif %}
+    {% if items|length > 60 %}<li class="muted">{{ _('…还有 {n} 条', n=items|length - 60) }}</li>{% endif %}
   </ul>
   {% endif %}
   {% endfor %}
   {% if shifted %}
-  <h3 class="tn-h3">同一波、推送时刻变了（{{ shifted|length }} 条）</h3>
+  <h3 class="tn-h3">{{ _('同一波、推送时刻变了') }}{{ _('（{n} 条）', n=shifted|length) }}</h3>
   <ul class="tn-list">
     {% for b, a in shifted[:60] %}
     <li><span class="{{ 'up' if a.direction > 0 else 'down' }}">{{ '▲' if a.direction > 0 else '▼' }}</span>
-      <span class="num">{{ b.ts|local('%m-%d %H:%M') }} → {{ a.ts|local('%H:%M') }}</span>{% if a.segment %} <span class="badge">{{ a.segment }}</span>{% endif %}
-      <span class="muted">原来</span> {{ b.text }} <span class="muted">· 改后</span> {{ a.text }}</li>
+      <span class="num">{{ b.ts|local('%m-%d %H:%M') }} → {{ a.ts|local('%H:%M') }}</span>{% if a.segment %} <span class="badge">{{ _(a.segment) }}</span>{% endif %}
+      <span class="muted">{{ _('原来') }}</span> {{ b.text }} <span class="muted">· {{ _('改后') }}</span> {{ a.text }}</li>
     {% endfor %}
-    {% if shifted|length > 60 %}<li class="muted">…还有 {{ shifted|length - 60 }} 条</li>{% endif %}
+    {% if shifted|length > 60 %}<li class="muted">{{ _('…还有 {n} 条', n=shifted|length - 60) }}</li>{% endif %}
   </ul>
   {% endif %}
 </div>

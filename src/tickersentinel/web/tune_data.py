@@ -15,6 +15,8 @@ from typing import TYPE_CHECKING, Any
 from tickersentinel.config import ASSET_CLASS_NAMES, NIGHT_PREFIX, Settings, default_class_rules, is_pseudo
 from tickersentinel.scope.discover import class_rules
 from tickersentinel.scope.tune import sigma_from_daily, tune_class, tune_members
+from tickersentinel.web import i18n
+from tickersentinel.web.i18n import ui_display
 
 if TYPE_CHECKING:
     from tickersentinel.sources.base import PriceSource
@@ -49,7 +51,7 @@ class TuneRow:
 
     @property
     def kind_name(self) -> str:
-        return KIND_NAMES.get(self.kind, self.kind)
+        return i18n.t(KIND_NAMES.get(self.kind, self.kind))
 
     def mult(self, pct: float | None) -> float | None:
         """阈值相当于几倍日波动。"""
@@ -76,24 +78,25 @@ def rule_sources(settings: Settings, code: str) -> dict[str, str]:
     own = inst.alert if inst is not None else None
     if code.startswith(NIGHT_PREFIX):
         th = u.night_baskets[code][0] if code in u.night_baskets else None
-        own_label = f"主题 {th.key} 的 overnight_alert" if th else "主题的 overnight_alert"
+        own_label = i18n.t("主题 {k} 的 overnight_alert", k=th.key) if th else i18n.t("主题的 overnight_alert")
     elif inst is not None and inst.origin == "theme":
-        own_label = f"主题 {inst.themes[0]} 的 overnight 本项" if inst.themes else "主题的 overnight 本项"
+        own_label = (i18n.t("主题 {k} 的 overnight 本项", k=inst.themes[0]) if inst.themes
+                     else i18n.t("主题的 overnight 本项"))
     else:
-        own_label = "assets.yaml 本项"
+        own_label = i18n.t("assets.yaml 本项")
     user_cls = u.classes.get(cls) if "classes" in u.model_fields_set else None
     builtin = default_class_rules().get(cls)
-    cname = ASSET_CLASS_NAMES.get(cls, cls)
+    cname = i18n.t(ASSET_CLASS_NAMES.get(cls, cls))
     out = {}
     for key, attr in (("rapid", "rapid_pct"), ("day", "day_pct"), ("z", "z")):
         if own is not None and getattr(own, attr) is not None:
             out[key] = own_label
         elif user_cls is not None and getattr(user_cls, attr) is not None:
-            out[key] = f"{cname}默认（assets.yaml defaults）"
+            out[key] = i18n.t("{c}默认（assets.yaml defaults）", c=cname)
         elif builtin is not None and getattr(builtin, attr) is not None:
-            out[key] = f"{cname}默认（内置）"
+            out[key] = i18n.t("{c}默认（内置）", c=cname)
         else:
-            out[key] = "全局默认（settings.yaml monitor.price）"
+            out[key] = i18n.t("全局默认（settings.yaml monitor.price）")
     return out
 
 
@@ -108,13 +111,13 @@ def build_rows(settings: Settings, storage: "Storage | None", now: datetime,
         kind = _kind(settings, inst)
         rules = settings.rules_for(code)
         basket = u.night_basket_of(code) if kind == "night_member" else None
-        row = TuneRow(code=code, display=u.display(code), name=inst.name if not is_pseudo(code) else "", kind=kind,
-                      class_name=ASSET_CLASS_NAMES.get(inst.asset_class, ""), target=basket or code,
+        row = TuneRow(code=code, display=ui_display(u, code), name=i18n.t(inst.name) if not is_pseudo(code) else "",
+                      kind=kind, class_name=i18n.t(ASSET_CLASS_NAMES.get(inst.asset_class, "")), target=basket or code,
                       basket=basket, counts={n: c.get(code, 0) for n, c in counts.items()})
         if kind == "night_member":
             row.idio_only = True
             row.single_pct = rules.idiosyncratic.min_move_pct
-            row.sources = {"single": f"主题 {u.night_baskets[basket][0].key} 的 overnight_single_pct"}
+            row.sources = {"single": i18n.t("主题 {k} 的 overnight_single_pct", k=u.night_baskets[basket][0].key)}
         else:
             row.rapid = [(w, rules.min_move_pct[w]) for w in rules.windows_minutes]
             row.day = list(rules.day_pct)

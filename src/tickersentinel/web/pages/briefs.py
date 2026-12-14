@@ -13,6 +13,7 @@ from fastapi.responses import RedirectResponse
 from tickersentinel.web import briefs_data as bd
 from tickersentinel.web.common import render
 from tickersentinel.web.context import WebContext
+from tickersentinel.web.i18n import t
 
 router = APIRouter()
 
@@ -41,7 +42,7 @@ def _entry(request: Request, key: str) -> tuple[list[bd.BriefEntry], int]:
     entries = bd.load_entries(_ctx(request).storage)
     idx = bd.find(entries, key)
     if idx is None:
-        raise HTTPException(404, "这份简报不存在")
+        raise HTTPException(404, t("这份简报不存在"))
     return entries, idx
 
 

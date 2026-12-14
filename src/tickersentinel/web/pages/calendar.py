@@ -18,6 +18,7 @@ from fastapi.responses import JSONResponse
 from tickersentinel.feishu.calendar_sync import KIND_TAGS
 from tickersentinel.web import calendar_view as cv
 from tickersentinel.web.common import render
+from tickersentinel.web.i18n import t
 
 router = APIRouter()
 log = logging.getLogger(__name__)
@@ -49,6 +50,7 @@ async def page(request: Request, view: str | None = None, month: str | None = No
         in_month = [c for c in events if c.local_day.year == month_.year and c.local_day.month == month_.month]
         data.update(
             weeks=cv.month_grid(month_, today, events, cv.holiday_marks(everything)), month=month_,
+            month_title=cv.month_title(month_),
             prev_month=cv.add_months(month_, -1), next_month=cv.add_months(month_, 1),
             is_this_month=month_ == today.replace(day=1), month_ok=month_ok,
             counts={"total": len(in_month), "macro": sum(c.category == "macro" for c in in_month),
@@ -91,7 +93,7 @@ async def event_detail(request: Request, key: str = ""):
         log.exception("事件详情整理失败：%s", key)
         return render(request, "calendar/event_missing.html", status_code=404, key=key, broken=True)
     return render(request, "calendar/event.html", c=c, rows=rows,
-                  kind_tag=KIND_TAGS.get(e.kind, "日程"), url=cv.safe_url(e.url),
+                  kind_tag=t(KIND_TAGS.get(e.kind, "日程")), url=cv.safe_url(e.url),
                   relative=cv.relative_label(c.local_day, _today(ctx)),
                   in_scope=cv.event_in_scope(ctx.settings, e))
 
@@ -109,11 +111,11 @@ async def api_events(request: Request, start: str | None = None, end: str | None
         s = _parse_date(start) or today
         e = _parse_date(end) or (s + timedelta(days=cv.DEFAULT_LIST_DAYS - 1))  # 默认 start 起 30 天（含两端）
     except ValueError:
-        return JSONResponse({"detail": "日期格式应为 YYYY-MM-DD"}, status_code=400)
+        return JSONResponse({"detail": t("日期格式应为 YYYY-MM-DD")}, status_code=400)
     if e < s:
-        return JSONResponse({"detail": "end 不能早于 start"}, status_code=400)
+        return JSONResponse({"detail": t("end 不能早于 start")}, status_code=400)
     if (e - s).days > cv.MAX_API_DAYS:
-        return JSONResponse({"detail": f"一次最多查 {cv.MAX_API_DAYS} 天"}, status_code=400)
+        return JSONResponse({"detail": t("一次最多查 {n} 天", n=cv.MAX_API_DAYS)}, status_code=400)
     cat_ = cv.parse_cat(cat)
     events = cv.load_events(ctx, s, e, cat_)
     tz = ctx.settings.tz

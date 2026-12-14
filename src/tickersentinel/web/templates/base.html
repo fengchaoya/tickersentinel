@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN" data-up="{{ up_color }}" data-up-default="{{ up_color }}">
+<html lang="{{ 'en' if lang == 'en' else 'zh-CN' }}" data-up="{{ up_color }}" data-up-default="{{ up_color }}" data-mode="{{ mode }}"{% if in_app %} data-shell="app"{% endif %}>
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -10,6 +10,7 @@
   <link rel="apple-touch-icon" href="/static/icon.svg">
   <link rel="manifest" href="/static/manifest.webmanifest">
   <link rel="stylesheet" href="{{ static('css/app.css') }}">
+  <link rel="stylesheet" href="{{ static('css/ui.css') }}">
   {% block head %}{% endblock %}
   <script>
     // 在样式生效前定下主题和涨跌配色，避免闪一下
@@ -29,31 +30,56 @@
         <img src="/static/icon.svg" alt="" width="22" height="22">
         <span>tickersentinel</span>
       </a>
-      <nav class="tabs" aria-label="主导航">
+      <nav class="tabs" aria-label="{{ _('主导航') }}">
         {% for key, name, href in nav_items %}
-        <a href="{{ href }}" class="tab{% if nav == key %} active{% endif %}"{% if nav == key %} aria-current="page"{% endif %}>{{ name }}</a>
+        <a href="{{ href }}" class="tab{% if nav == key %} active{% endif %}"{% if nav == key %} aria-current="page"{% endif %}>{{ _(name) }}</a>
         {% endfor %}
       </nav>
       <div class="topbar-right">
         <span id="status-dot" hx-get="/partials/status-dot" hx-trigger="load, every 30s" hx-swap="innerHTML">
           <span class="dot dot-unknown"></span>
         </span>
-        <button type="button" class="icon-btn" data-action="toggle-up" title="切换涨跌配色（红涨绿跌 / 绿涨红跌）">
-          <span class="up-sample">涨</span><span class="down-sample">跌</span>
+        <button type="button" class="icon-btn" data-action="toggle-up" title="{{ _('切换涨跌配色（红涨绿跌 / 绿涨红跌）') }}">
+          <span class="up-sample">{{ _('涨') }}</span><span class="down-sample">{{ _('跌') }}</span>
         </button>
-        <button type="button" class="icon-btn" data-action="toggle-theme" title="切换浅色 / 深色（跟随系统 → 浅色 → 深色）">
+        <button type="button" class="icon-btn" data-action="toggle-theme" title="{{ _('切换浅色 / 深色（跟随系统 → 浅色 → 深色）') }}">
           <span class="theme-label">◐</span>
+        </button>
+        {#- 语言切换：写 cookie 再刷新（app.js）；按钮上显示的是要切到的那种 #}
+        <button type="button" class="icon-btn lang-btn" data-action="toggle-lang" data-lang="{{ 'zh' if lang == 'en' else 'en' }}"
+                title="{{ '切换到中文' if lang == 'en' else 'Switch to English' }}" lang="{{ 'zh-CN' if lang == 'en' else 'en' }}">
+          {{- '中' if lang == 'en' else 'EN' -}}
         </button>
       </div>
     </div>
   </header>
   {% if readonly %}
-  <div class="banner banner-warn">预览模式：用的是正式数据库的内存副本，网页里的改动（标注等）不会保存。</div>
+  <div class="banner banner-warn">{{ _('预览模式：用的是正式数据库的内存副本，网页里的改动（标注等）不会保存。') }}</div>
   {% endif %}
+  {#- 有设置要重启盯盘才生效时的全局横幅、重启时的遮罩：app.js 轮询 /api/status 填内容、显示 / 隐藏 #}
+  <div id="restart-banner" class="ui-banner ui-banner-warn ui-restart-banner" role="status" hidden{% if readonly %} data-readonly="1"{% endif %}>
+    <span class="ui-banner-text" id="restart-banner-text"></span>
+    <span class="ui-banner-actions">
+      <button type="button" class="ui-btn ui-btn-sm ui-btn-primary" id="restart-banner-btn" data-action="restart-monitor" hidden>{{ _('现在重启') }}</button>
+      <span class="small muted" id="restart-banner-hint" hidden>{{ _('在终端里重启 tsen run') }}</span>
+      <a class="ui-btn ui-btn-sm" id="restart-banner-view" href="/settings#pending">{{ _('查看') }}</a>
+    </span>
+  </div>
+  <div id="restart-overlay" class="ui-overlay" role="alertdialog" aria-modal="true" aria-labelledby="restart-overlay-title" hidden>
+    <div class="ui-overlay-box">
+      <span class="ui-spinner ui-spinner-lg" id="restart-overlay-spin"></span>
+      <div class="ui-overlay-title" id="restart-overlay-title">{{ _('正在重启盯盘…') }}</div>
+      <div class="ui-overlay-sub" id="restart-overlay-sub">{{ _('重启完成后这个提示会自动消失') }}</div>
+      <button type="button" class="ui-btn ui-btn-sm" id="restart-overlay-close" data-action="restart-overlay-close" hidden>{{ _('关闭') }}</button>
+    </div>
+  </div>
   <main class="container">
     {% block content %}{% endblock %}
   </main>
   <script src="{{ static('vendor/htmx.min.js') }}"></script>
+  {%- if lang == 'en' %}
+  <script src="{{ static('js/i18n.en.js') }}"></script>
+  {%- endif %}
   <script src="{{ static('js/app.js') }}"></script>
   {% block scripts %}{% endblock %}
 </body>

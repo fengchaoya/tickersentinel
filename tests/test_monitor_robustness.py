@@ -465,7 +465,7 @@ async def test_whole_segment_without_bars_is_not_a_failed_tick(settings, calenda
     prices.cutoff = target.open
     settings.universe.watchlist.append(Instrument(symbol="GC=F", name="黄金", asset_class="future"))
     mon, _, _ = monitor_for(settings, calendar, prices, symbols=("GC=F",))
-    for k in range(20, 30):
+    for k in range(35, 45):  # 过了宽限（CME 的宽限另加 15 分钟行情延迟）
         assert await mon.tick(now=target.open + timedelta(minutes=k)) == []
     # 另一种：这一段已经取到过 K 线，之后行情源又一根都不给（不是休市）：照旧算失败
     mon, _, _ = monitor_for(settings, calendar, prices, symbols=("GC=F",))

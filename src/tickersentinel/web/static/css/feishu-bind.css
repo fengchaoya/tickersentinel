@@ -1,0 +1,67 @@
+/* 飞书绑定（static/js/feishu-bind.js；首次向导和设置页共用）：只放布局。组件在 css/ui.css，颜色只用 app.css 的变量。 */
+
+.fb-root { display: flex; flex-direction: column; gap: var(--ui-space-3); }
+.fb-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: var(--ui-space-5); align-items: start; }
+.fb-guide, .fb-connect { min-width: 0; display: flex; flex-direction: column; gap: var(--ui-space-3); }
+.fb-sec-head { display: flex; align-items: center; gap: var(--ui-space-3); flex-wrap: wrap; }
+.fb-sec-title { margin: 0; font-size: var(--ui-font-md); font-weight: 600; flex: 1 1 auto; }
+
+/* 左：清单 */
+.fb-steps { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; counter-reset: none; }
+.fb-step { display: grid; grid-template-columns: 22px minmax(0, 1fr); gap: var(--ui-space-3); padding: 8px 0; }
+.fb-step + .fb-step { border-top: 1px dashed var(--border); }
+.fb-num {
+  width: 22px; height: 22px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center;
+  font-size: var(--ui-font-xs); font-weight: 600; color: var(--accent); background: var(--accent-soft); font-variant-numeric: tabular-nums;
+}
+.fb-step-title { display: flex; align-items: baseline; gap: var(--ui-space-2); flex-wrap: wrap; font-size: var(--ui-font-md); font-weight: 600; color: var(--text); }
+.fb-step-link { font-size: var(--ui-font-sm); font-weight: 500; margin-left: auto; white-space: nowrap; }
+.fb-step-detail { font-size: var(--ui-font-sm); color: var(--muted); line-height: 1.55; margin-top: 2px; overflow-wrap: anywhere; }
+.fb-perms {
+  display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 6px var(--ui-space-3); align-items: baseline;
+  padding: var(--ui-space-3); border-radius: var(--ui-radius-sm); background: var(--panel-2); font-size: var(--ui-font-sm);
+}
+.fb-perms-k { color: var(--muted); white-space: nowrap; }
+.fb-codes { display: flex; gap: 4px 6px; flex-wrap: wrap; }
+.fb-codes code, .fb-facts code, .fb-sub code {
+  font-family: var(--mono); font-size: 11.5px; color: var(--text-2); background: var(--panel); border: 1px solid var(--border);
+  border-radius: 4px; padding: 1px 5px; overflow-wrap: anywhere;
+}
+
+/* 右：连接 */
+.fb-connect-body { display: flex; flex-direction: column; gap: var(--ui-space-3); }
+.fb-connect-body .ui-input { max-width: none; }
+.fb-set { margin-left: 6px; }
+.fb-status { display: flex; flex-direction: column; gap: var(--ui-space-3); }
+.fb-actions { display: flex; align-items: center; gap: var(--ui-space-2); flex-wrap: wrap; }
+.fb-hint { font-size: var(--ui-font-sm); color: var(--muted); flex: 1 1 200px; }
+.fb-help { font-size: var(--ui-font-sm); color: var(--muted); }
+.fb-msg { font-size: var(--ui-font-sm); }
+
+.fb-state { border: 1px solid var(--border); border-radius: var(--ui-radius-md); background: var(--panel); overflow: hidden; }
+.fb-state-h { display: flex; align-items: center; gap: var(--ui-space-2); padding: var(--ui-space-3) var(--ui-space-4); font-weight: 600; font-size: var(--ui-font-md); }
+.fb-state-title { min-width: 0; overflow-wrap: anywhere; }
+.fb-state-b { display: flex; flex-direction: column; gap: 6px; padding: 0 var(--ui-space-4) var(--ui-space-3); }
+.fb-state-f { display: flex; gap: var(--ui-space-2); flex-wrap: wrap; padding: var(--ui-space-3) var(--ui-space-4); border-top: 1px solid var(--border);
+  background: color-mix(in srgb, var(--panel-2) 50%, var(--panel)); }
+.fb-state-accent { border-color: color-mix(in srgb, var(--accent) 35%, var(--border)); }
+.fb-state-accent .fb-state-h { background: var(--accent-soft); }
+.fb-state-ok { border-color: color-mix(in srgb, var(--green) 35%, var(--border)); }
+.fb-state-ok .fb-state-h { background: var(--green-soft); }
+.fb-state-bad { border-color: color-mix(in srgb, var(--red) 35%, var(--border)); }
+.fb-state-bad .fb-state-h { background: var(--red-soft); }
+.fb-state-h + .fb-state-b { padding-top: var(--ui-space-3); }
+.fb-big { font-size: var(--ui-font-lg); font-weight: 600; line-height: 1.45; color: var(--text); }
+.fb-sub { font-size: var(--ui-font-sm); color: var(--text-2); line-height: 1.5; }
+.fb-detail { font-family: var(--mono); font-size: 11.5px; color: var(--text-2); background: var(--panel-2); border-radius: var(--ui-radius-sm);
+  padding: 6px 8px; overflow-wrap: anywhere; white-space: pre-wrap; }
+.fb-facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px var(--ui-space-3); margin: 0; font-size: var(--ui-font-sm); }
+.fb-facts dt { color: var(--muted); }
+.fb-facts dd { margin: 0; min-width: 0; }
+.fb-check { display: inline-flex; align-items: center; gap: 8px; font-size: var(--ui-font-sm); cursor: pointer; margin-top: 2px; }
+.fb-pulse { animation: fb-pulse 1.6s ease-in-out infinite; }
+@keyframes fb-pulse { 0%, 100% { box-shadow: 0 0 0 0 var(--green-soft); } 50% { box-shadow: 0 0 0 5px var(--green-soft); } }
+@media (prefers-reduced-motion: reduce) { .fb-pulse { animation: none; } }
+
+/* 设置页里的绑定框更宽一些（两栏） */
+.ui-modal-dialog.fb-modal { max-width: 900px; }

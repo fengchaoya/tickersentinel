@@ -6,8 +6,12 @@
 
 表：
 - bars：1 分钟线，(symbol, ts) 主键，ts = K 线开始时刻的 UTC 秒。同一分钟再写一次就覆盖（Yahoo 会修正最近几根，当前这一根也还没走完）。
-- bars_5m：超过 keep_minute_days 的 1 分钟线压成 5 分钟线（compact），长期保留；读取时两张表自动拼起来。
+- bars_5m：设了 bars.keep_minute_days 时，超过它的 1 分钟线压成 5 分钟线（compact），长期保留（默认不压）；读取时两张表自动拼起来。
 - treasury_curve：财政部每日收益率曲线（2Y / 5Y / 10Y / 30Y），画日线用。
+- volume_repairs：美股哪些交易日已经用 Alpaca SIP 整天替换过（jobs/sip_repair.py）。Yahoo 的盘前盘后分钟线没有成交量（全是 0），
+  盘中也会有一些分钟成交量是 0、事后没修正（2026-11-25 MU 盘中 390 分钟有 186 分钟是 0）；SIP 有 04:00–20:00 完整的全市场成交量，
+  价格和 Yahoo 逐分钟一致（差中位 0、最大约 6 个基点），只是不含开盘集合竞价（Yahoo 记在 09:30 那根里）。替换过的行来源记 alpaca_sip，
+  upsert 不让别的来源覆盖它们（采集器每轮会往前 40 分钟重取 Yahoo）。
 - splits：查到过的拆股（apply_split，累计换算了多少行）。Yahoo 拆股后会把历史分钟线、日线全部换成新价格，库里早先存下的还是旧价格
   （2026-11-07：SOXX 11-05 一拆三，宏观页 1 个月窗口算出 −76%，实际 −29%）；采集器定期查拆股、按 Yahoo 的日收盘逐根把旧价格换算掉。
   split_factor 给入库时记下的旧价格（alerts.prev_close）换算用。
@@ -53,6 +57,14 @@ CREATE TABLE IF NOT EXISTS splits (
     applied_at TEXT NOT NULL,
     PRIMARY KEY (symbol, day)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS volume_repairs (
+    symbol TEXT NOT NULL,
+    day TEXT NOT NULL,
+    rows INTEGER NOT NULL,
+    volume REAL,
+    repaired_at TEXT NOT NULL,
+    PRIMARY KEY (symbol, day)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS treasury_curve (
     day TEXT NOT NULL,
     tenor TEXT NOT NULL,
@@ -62,6 +74,7 @@ CREATE TABLE IF NOT EXISTS treasury_curve (
 """
 
 COLUMNS = ("open", "high", "low", "close", "volume")
+PROTECTED_SOURCES = ("alpaca_sip",)  # 修补过的行：只有同一来源能覆盖（upsert）
 FIVE_MIN = 300
 MIN_SPLIT_LOG = 0.1  # |ln(比例)| 小于这个（约 0.9–1.1 之间）的“拆股”不换算：和相邻两根的正常波动分不开
 
@@ -153,6 +166,34 @@ def _old_scale(rows, refs: list[tuple[date, float]], lr: float) -> list[tuple[st
     return out
 
 
+_UPSERT = (
+    "INSERT INTO bars VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(symbol, ts) DO UPDATE SET "
+    "open = excluded.open, high = excluded.high, low = excluded.low, close = excluded.close, volume = excluded.volume, "
+    "source = excluded.source WHERE bars.source IS NULL OR bars.source NOT IN ("
+    + ",".join(f"'{s}'" for s in PROTECTED_SOURCES) + ") OR excluded.source IS bars.source"
+)
+
+
+def _rows(symbol: str, df: pd.DataFrame | None, source: str | None) -> list[tuple]:
+    """分钟线 → 数据库的行（ts 取整到分钟；收盘为空的跳过）。"""
+    if df is None or df.empty or "close" not in df.columns:
+        return []
+    idx = pd.DatetimeIndex(df.index)
+    if idx.tz is None:
+        raise ValueError("分钟线的时间索引要带时区")
+    # 不用 asi8 // 1e9：pandas 3 的时间戳默认是微秒，单位随来源而变
+    secs = ((idx.tz_convert(UTC) - pd.Timestamp(0, tz=UTC)) // pd.Timedelta(seconds=1)).tolist()
+    cols = {c: (df[c].tolist() if c in df.columns else [None] * len(df)) for c in COLUMNS}
+    rows = []
+    for i, ts in enumerate(secs):
+        close = _num(cols["close"][i])
+        if close is None:
+            continue
+        rows.append((symbol, int(ts) // 60 * 60, _num(cols["open"][i]), _num(cols["high"][i]), _num(cols["low"][i]),
+                     close, _num(cols["volume"][i]), source))
+    return rows
+
+
 class BarStore:
     def __init__(self, path: str | Path, *, readonly: bool = False):
         """path=":memory:" 用于测试；readonly=True 只读打开（预览：看得到正式库的数据，写入会报错）。"""
@@ -187,28 +228,47 @@ class BarStore:
     # ───────── 写 ─────────
 
     def upsert(self, symbol: str, df: pd.DataFrame | None, source: str | None = None) -> int:
-        """写入一个代码的分钟线（索引带时区；列 open / high / low / close / volume，缺的列记空）。返回写入的行数。"""
-        if df is None or df.empty or "close" not in df.columns:
-            return 0
-        idx = pd.DatetimeIndex(df.index)
-        if idx.tz is None:
-            raise ValueError("分钟线的时间索引要带时区")
-        # 不用 asi8 // 1e9：pandas 3 的时间戳默认是微秒，单位随来源而变
-        secs = ((idx.tz_convert(UTC) - pd.Timestamp(0, tz=UTC)) // pd.Timedelta(seconds=1)).tolist()
-        cols = {c: (df[c].tolist() if c in df.columns else [None] * len(df)) for c in COLUMNS}
-        rows = []
-        for i, ts in enumerate(secs):
-            close = _num(cols["close"][i])
-            if close is None:
-                continue
-            rows.append((symbol, int(ts) // 60 * 60, _num(cols["open"][i]), _num(cols["high"][i]), _num(cols["low"][i]),
-                         close, _num(cols["volume"][i]), source))
+        """写入一个代码的分钟线（索引带时区；列 open / high / low / close / volume，缺的列记空）。返回交给数据库的行数。
+        同一分钟已有的行照常覆盖，例外是修补过的（PROTECTED_SOURCES）：只有同一来源能覆盖它们。"""
+        rows = _rows(symbol, df, source)
         if not rows:
             return 0
         with self._lock:
-            self.conn.executemany("INSERT OR REPLACE INTO bars VALUES (?, ?, ?, ?, ?, ?, ?, ?)", rows)
+            self.conn.executemany(_UPSERT, rows)
             self.conn.commit()
         return len(rows)
+
+    def replace_window(self, symbol: str, start: datetime, end: datetime, df: pd.DataFrame, source: str,
+                       *, keep_sources: Iterable[str] = ("hyperliquid",)) -> int:
+        """[start, end) 里这个代码的 K 线整段换成 df（来源记 source），keep_sources 的行（夜盘）不动。一个事务里完成。
+        返回写入的行数；df 是空的什么都不做（返回 0）。"""
+        rows = _rows(symbol, df, source)
+        if not rows:
+            return 0
+        keep = list(keep_sources)
+        cond = f" AND (source IS NULL OR source NOT IN ({','.join('?' * len(keep))}))" if keep else ""
+        with self._lock:
+            try:
+                self.conn.execute(f"DELETE FROM bars WHERE symbol = ? AND ts >= ? AND ts < ?{cond}",
+                                  (symbol, _ts(start), _ts(end), *keep))
+                self.conn.executemany("INSERT OR REPLACE INTO bars VALUES (?, ?, ?, ?, ?, ?, ?, ?)", rows)
+                self.conn.commit()
+            except Exception:
+                self.conn.rollback()
+                raise
+        return len(rows)
+
+    def mark_repaired(self, symbol: str, day: date, rows: int, volume: float | None, at: datetime) -> None:
+        with self._lock:
+            self.conn.execute("INSERT OR REPLACE INTO volume_repairs VALUES (?, ?, ?, ?, ?)",
+                              (symbol, day.isoformat(), rows, volume, at.astimezone(UTC).isoformat()))
+            self.conn.commit()
+
+    def repaired(self, since: date) -> set[tuple[str, date]]:
+        """since 以后已经修补过（含 SIP 没有数据、记了 0 行）的 (代码, 交易日)。"""
+        with self._lock:
+            rows = self.conn.execute("SELECT symbol, day FROM volume_repairs WHERE day >= ?", (since.isoformat(),)).fetchall()
+        return {(r[0], date.fromisoformat(r[1])) for r in rows}
 
     def compact(self, before: datetime) -> int:
         """把 before 之前的 1 分钟线压成 5 分钟线（开 = 第一根、高低 = 极值、收 = 最后一根、量 = 合计），删掉原来的。返回压掉的行数。"""
@@ -313,25 +373,40 @@ class BarStore:
 
     # ───────── 读 ─────────
 
-    def series(self, symbols: Iterable[str], start: datetime, end: datetime | None = None) -> dict[str, pd.DataFrame]:
+    def series(self, symbols: Iterable[str], start: datetime, end: datetime | None = None, *,
+               sources: Iterable[str] | None = None, exclude: Iterable[str] | None = None,
+               with_source: bool = False) -> dict[str, pd.DataFrame]:
         """[start, end] 内的 K 线，格式同 PriceSource.intraday_bars（UTC 索引，列 open / high / low / close / volume）。
-        早于压缩边界的部分是 5 分钟线，两张表拼在一起；没有数据的代码不出现在结果里。"""
+        早于压缩边界的部分是 5 分钟线，两张表拼在一起；没有数据的代码不出现在结果里。
+        sources / exclude：只要 / 不要这些来源的 K 线（例如夜盘的 hyperliquid 和白天的分开取，jobs/export.py 的 StoredPriceSource）。
+        with_source：多一列 source（数据接口导出用）。"""
         lo = _ts(start)
         hi = _ts(end) if end is not None else 2**62
+        cond, extra = "", []
+        if sources is not None:
+            src = list(sources)
+            cond += f" AND source IN ({','.join('?' * len(src))})" if src else " AND 0"
+            extra += src
+        if exclude:
+            ex = list(exclude)
+            cond += f" AND (source IS NULL OR source NOT IN ({','.join('?' * len(ex))}))"
+            extra += ex
         out: dict[str, pd.DataFrame] = {}
         for sym in dict.fromkeys(symbols):
             # 锁只包住查询：建 DataFrame 放在锁外，长窗口、多代码时别的线程（采集、事件循环里的 last_ts）不用一直等
             with self._lock:
+                cols = "ts, open, high, low, close, volume" + (", source" if with_source else "")
                 rows = self.conn.execute(
-                    "SELECT ts, open, high, low, close, volume FROM bars_5m WHERE symbol = ? AND ts BETWEEN ? AND ? "
-                    "UNION ALL SELECT ts, open, high, low, close, volume FROM bars WHERE symbol = ? AND ts BETWEEN ? AND ? "
-                    "ORDER BY ts", (sym, lo, hi, sym, lo, hi)).fetchall()
+                    f"SELECT {cols} FROM bars_5m WHERE symbol = ? AND ts BETWEEN ? AND ?{cond} "
+                    f"UNION ALL SELECT {cols} FROM bars WHERE symbol = ? AND ts BETWEEN ? AND ?{cond} "
+                    "ORDER BY ts", (sym, lo, hi, *extra, sym, lo, hi, *extra)).fetchall()
             if rows:
-                df = pd.DataFrame(rows, columns=["ts", *COLUMNS])
+                df = pd.DataFrame(rows, columns=["ts", *COLUMNS, *(["source"] if with_source else [])])
                 df.index = pd.to_datetime(df.pop("ts"), unit="s", utc=True)
                 df.index.name = None
                 df = df[~df.index.duplicated(keep="last")]  # 1 分钟线排在后面，重叠时以它为准
-                out[sym] = df.astype(float)
+                df[list(COLUMNS)] = df[list(COLUMNS)].astype(float)
+                out[sym] = df
         return out
 
     def last_ts(self, symbol: str, *, source: str | None = None) -> datetime | None:

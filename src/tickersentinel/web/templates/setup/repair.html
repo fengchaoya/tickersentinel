@@ -1,0 +1,33 @@
+{% extends "base.html" %}
+{#- 配置修复页（第 4 段）：骨架——页头、出错横幅、内容区（static/js/repair.js 从 /api/repair 等接口渲染：出错的地方、
+   ① 撤销最近一次修改、② 直接编辑文件（先整套验证、通过才写）、③ 打开配置文件夹）、模态框容器。
+   配置读不通时 settings 为 None：模板里不要用 settings / u。data-error 是 appinfo 同款的一行说明（读得通时空）。 #}
+{% block title %}{{ _('配置修复') }} · tickersentinel{% endblock %}
+{% block head %}<link rel="stylesheet" href="{{ static('css/setup.css') }}">{% endblock %}
+{% block content %}
+<div id="repair-root" class="rp-root ui-scope" data-readonly="{{ '1' if readonly else '0' }}" data-in-app="{{ '1' if in_app else '0' }}"
+     data-mode="{{ mode }}" data-error="{{ config_error or '' }}" data-own-errors>
+  <div class="page-head rp-head">
+    <div>
+      <h1>{{ _('配置修复') }}</h1>
+      <div class="sub">{{ _('配置文件读不通时在这里改好：撤销最近一次修改、直接编辑文件，或者打开配置文件夹。') }}</div>
+    </div>
+  </div>
+  {% if config_error %}
+  <div class="ui-banner ui-banner-bad rp-error" id="repair-error" role="alert">
+    <span class="ui-dot ui-dot-bad"></span>
+    <span class="ui-banner-text"><strong>{{ _('配置读不通：') }}</strong>{{ config_error }}</span>
+  </div>
+  {% endif %}
+  <div id="repair-body" class="rp-body" aria-live="polite">
+    <div class="ui-card"><div class="ui-card-b">
+      <span class="ui-skeleton" style="width: 40%; height: 18px"></span>
+      <span class="ui-skeleton" style="width: 85%"></span>
+      <span class="ui-skeleton" style="width: 70%"></span>
+    </div></div>
+  </div>
+  <noscript><div class="ui-banner ui-banner-warn">{{ _('配置修复页要用到 JavaScript。') }}</div></noscript>
+</div>
+<div id="rp-modal-root" class="ui-scope"></div>
+{% endblock %}
+{% block scripts %}<script src="{{ static('js/repair.js') }}"></script>{% endblock %}

@@ -32,9 +32,9 @@
     var src = document.getElementById(btn.getAttribute("data-copy"));
     if (!src) return;
     copyText(src.value.trim()).then(function () {
-      if (T.toast) T.toast("已复制");
+      if (T.toast) T.toast(T.t("已复制"));
     }, function () {
-      if (T.toast) T.toast("复制失败：浏览器不允许访问剪贴板");
+      if (T.toast) T.toast(T.t("复制失败：浏览器不允许访问剪贴板"));
     });
   });
 

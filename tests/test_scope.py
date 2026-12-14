@@ -594,7 +594,8 @@ async def test_settings_only_change_asks_for_a_restart_instead_of_reloading(cfg_
     cfg.write_text(cfg.read_text(encoding="utf-8").replace("merge_minutes: 10", "merge_minutes: 5"), encoding="utf-8")
     await app.maybe_reload_scope()
     assert app.monitor.groups is groups  # 监控范围没变：不重载
-    assert "要重启" in app.notifier.sent[-1][1].body
+    # 要重启的改动不再当“出错”推送：记进 pending_restart（心跳、/api/status 的 restart_required）
+    assert app.notifier.sent == [] and "monitor.merge_minutes" in app.pending_restart
     await app.aclose()
 
 
@@ -918,3 +919,29 @@ async def test_candidates_on_unsupported_exchanges_are_dropped_with_a_note(setti
     assert "ASML.AS" not in every and "SAP.DE" not in every
     assert any("ASML.AS" in n and "SAP.DE" in n for n in prop.notes)
     assert ".AS" not in scope_system()
+
+
+async def test_config_recovery_after_broken_file(cfg_copy):
+    from tickersentinel.app import App
+
+    s, tmp = cfg_copy
+    s.notify.provider = "console"
+    s.events.macro.enabled = False
+    s.sources.news.google_news_rss.enabled = False
+    s.sources.filings.sec_edgar.enabled = False
+    app = App(s, dry_run=True)
+    try:
+        assets = tmp / "config" / "assets.yaml"
+        good = assets.read_text(encoding="utf-8")
+        assets.write_text("assets: [oops\n", encoding="utf-8")
+        await app.maybe_reload_scope()
+        assets.write_text("assets: [still bad\n", encoding="utf-8")  # 又改错一次：照样提醒，但还是同一个故障
+        await app.maybe_reload_scope()
+        assets.write_text(good + "\n", encoding="utf-8")
+        await app.maybe_reload_scope()
+        msgs = [m for _, m in app.notifier.sent]
+        assert [m.kind for m in msgs][:2] == ["error", "error"]
+        rec = [m for m in msgs if m.title == "✅ tickersentinel 已恢复"]
+        assert len(rec) == 1 and "配置文件恢复正常" in rec[0].body
+    finally:
+        await app.aclose()

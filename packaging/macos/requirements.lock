@@ -1,0 +1,69 @@
+# TickerSentinel.app 里那份 Python 环境的精确版本（docs/macos-app.md §5）。不要手改：
+#   python3 packaging/macos/build.py --update-lock
+# 它运行的是（在仓库根目录）：
+#   uv pip freeze --python <开发环境 .venv/bin/python>  （去掉 tickersentinel 自己和 editable 行）> constraints.txt
+#   uv pip compile pyproject.toml --extra web --extra feishu --python-version 3.12 \
+#     --python-platform aarch64-apple-darwin --constraint constraints.txt --no-header --no-annotate
+# 用开发环境作约束：版本和作者日常运行、跑测试的组合一致。升级依赖 = 先升级开发环境并跑 pytest，
+# 再重新生成这个文件、跑 build.py --smoke。
+annotated-doc==0.0.5
+annotated-types==0.8.0
+anthropic==1.13.0
+anyio==4.15.1
+apscheduler==3.11.3
+beautifulsoup4==4.15.0
+certifi==2026.7.22
+cffi==2.1.1
+charset-normalizer==3.5.2
+click==8.5.0
+curl-cffi==0.16.3
+docstring-parser==0.18.0
+exchange-calendars==4.13.2
+fastapi==0.162.0
+feedparser==6.0.14
+feedparser-sgmllib==2.1.0
+h11==0.16.0
+httpcore==1.0.9
+httpcore2==2.13.1
+httpx==0.28.1
+httpx2==2.13.1
+idna==3.20
+jinja2==3.1.6
+jiter==0.17.0
+korean-lunar-calendar==0.4.0
+lark-oapi==1.7.5
+lxml==6.1.3
+markupsafe==3.0.4
+multitasking==0.0.13
+numpy==2.5.4
+opentelemetry-api==1.45.2
+pandas==3.0.6
+peewee==4.5.3
+platformdirs==4.13.0
+protobuf==7.36.2
+pycparser==3.11
+pycryptodome==4.1.0
+pydantic==2.14.0
+pydantic-core==2.50.0
+pyluach==2.3.0
+python-dateutil==2.9.0.post0
+python-dotenv==1.2.4
+pytz==2026.5
+pyyaml==6.0.3
+requests==2.34.2
+requests-toolbelt==1.0.0
+ruamel-yaml==0.19.1
+six==1.17.0
+sniffio==1.3.1
+soupsieve==3.0.1
+starlette==1.10.0
+toolz==1.2.0
+truststore==0.10.4
+typing-extensions==4.16.0
+typing-inspection==0.4.4
+tzdata==2026.5
+tzlocal==5.4.4
+urllib3==2.8.0
+uvicorn==0.54.0
+websockets==15.0.1
+yfinance==1.7.0

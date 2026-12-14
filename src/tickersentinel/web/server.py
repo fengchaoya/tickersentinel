@@ -63,6 +63,19 @@ def _uvicorn_config(app, host: str, port: int):
                           timeout_graceful_shutdown=3)
 
 
+def make_server(web_app, host: str, port: int, cls=None):
+    """建 uvicorn.Server，并把它记在 web_app.state.uvicorn_server：长连接（SSE 消息流）据此在关闭时自己收尾。
+
+    uvicorn 关闭时先等进行中的请求 timeout_graceful_shutdown 秒，还没完的就取消，并把每个的回溯打成 ERROR
+    （app 模式下进 launchd.log：停一次服务多两段“Exception in ASGI application”）。消息流本来只在客户端断开时结束，
+    窗口开着就一直挂着，所以 stream_events 每轮还要看 should_exit（见 web/pages/overview.py 的 server_exiting）。"""
+    import uvicorn
+
+    server = (cls or uvicorn.Server)(_uvicorn_config(web_app, host, port))
+    web_app.state.uvicorn_server = server
+    return server
+
+
 def _embedded_server_cls():
     import uvicorn
 
@@ -91,6 +104,19 @@ class WebHandle:
             await asyncio.wait_for(self.task, 5)
         except (asyncio.TimeoutError, asyncio.CancelledError, Exception):
             self.task.cancel()
+        await close_feishu_binds(getattr(getattr(self.server, "config", None), "app", None))
+
+
+async def close_feishu_binds(web_app) -> None:
+    """网页里还开着的飞书绑定临时连接（pages/feishu_bind.py）随网页一起关。"""
+    if web_app is None:
+        return
+    try:
+        from tickersentinel.web.pages.feishu_bind import shutdown
+
+        await shutdown(web_app)
+    except Exception:  # pragma: no cover - 收尾失败不影响退出
+        log.debug("关闭飞书绑定的临时连接出错", exc_info=True)
 
 
 async def start_embedded(ctx: WebContext) -> WebHandle | str:
@@ -103,10 +129,10 @@ async def start_embedded(ctx: WebContext) -> WebHandle | str:
     if not available():
         return f"没有启动：缺少依赖 {'、'.join(missing_deps())}（pip install -e \".[web]\"）"
     if not port_free(cfg.host, cfg.port):
-        return f"没有启动：端口 {cfg.port} 被占用（改 settings.yaml 的 web.port）"
+        return f"没有启动：端口 {cfg.port} 被占用（在 app 的“盯盘设置… → 高级 → 网页端口”里换一个，再重启盯盘；命令行：settings.yaml 的 web.port）"
     from tickersentinel.web.factory import create_app
 
-    server = _embedded_server_cls()(_uvicorn_config(create_app(ctx), cfg.host, cfg.port))
+    server = make_server(create_app(ctx), cfg.host, cfg.port, _embedded_server_cls())
 
     async def serve() -> None:
         try:
@@ -130,8 +156,6 @@ async def start_embedded(ctx: WebContext) -> WebHandle | str:
 async def run_standalone(settings: "Settings", *, preview: bool = False, port: int | None = None,
                          open_browser: bool = True) -> None:
     """tsen web。"""
-    import uvicorn
-
     from tickersentinel.app import App
     from tickersentinel.web.factory import create_app
 
@@ -146,9 +170,10 @@ async def run_standalone(settings: "Settings", *, preview: bool = False, port: i
     if not port_free(host, port):
         raise SystemExit(f"端口 {port} 被别的程序占用：换一个端口，例如 tsen web --port {port + 1}")
     app = App(settings, dry_run=preview, copy_db=preview)
+    server = None
     try:
         ctx = app.web_context("preview" if preview else "standalone")
-        server = uvicorn.Server(_uvicorn_config(create_app(ctx), host, port))
+        server = make_server(create_app(ctx), host, port)
         task = asyncio.create_task(server.serve())
         for _ in range(50):
             if server.started or task.done():
@@ -162,4 +187,5 @@ async def run_standalone(settings: "Settings", *, preview: bool = False, port: i
                 webbrowser.open(url)
         await task
     finally:
+        await close_feishu_binds(getattr(getattr(server, "config", None), "app", None))
         await app.aclose()

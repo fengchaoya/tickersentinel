@@ -20,7 +20,11 @@ from pydantic import (
     AliasChoices, BaseModel, ConfigDict, Field, PositiveFloat, PrivateAttr, SecretStr, field_validator, model_validator,
 )
 
-PROJECT_ROOT = Path(os.getenv("TICKERSENTINEL_HOME") or Path(__file__).resolve().parents[2])
+from tickersentinel import paths
+
+# 数据目录（HOME）：TICKERSENTINEL_HOME > 源码检出 > 平台默认目录（paths.py）。名字沿用 PROJECT_ROOT（很多地方在用）：
+# 开发时它就是源码检出的根目录，和以前一样；wheel 安装（macOS app、uv tool install）时是 app 的数据目录
+PROJECT_ROOT = paths.HOME
 DEFAULT_SETTINGS = PROJECT_ROOT / "config" / "settings.yaml"
 ASSETS_FILE = "assets.yaml"  # 与 settings.yaml 放在同一个目录
 THEMES_DIR = "themes"  # 主题（板块联动）目录：config/themes/<主题>.yaml
@@ -1085,10 +1089,17 @@ class BarsCfg(_Base):
     enabled: bool = True
     collect_seconds: int = Field(default=120, ge=30, le=3600)
     backfill_days: int = Field(default=29, ge=0, le=29)  # 新代码第一次补多少天（Yahoo 的 1 分钟线最多约 30 天）
-    keep_minute_days: int = Field(default=120, ge=7)  # 更早的 1 分钟线压成 5 分钟线（长期保留）
+    # 超过这么多天的 1 分钟线压成 5 分钟线（省约 3/4 的空间）；null（默认）= 不压缩，1 分钟线全部长期保留：
+    # 免费数据源大多只给最近几十天的 1 分钟线（夜盘、首尔 NXT、期货、外汇过后补不回来），回放和研究要用（2026-12-11 作者定）
+    keep_minute_days: int | None = Field(default=None, ge=7)
     treasury_years: int = Field(default=2, ge=1, le=10)  # 财政部收益率曲线存几年（含今年）
     # 连续失败多少轮推一条提醒（默认 15 轮 ≈ 30 分钟；每段连续失败只推一次，恢复后重新计；0 = 不推）
     alert_after_failures: int = Field(default=15, ge=0, le=10000)
+    # 美股收盘后用 Alpaca SIP 整天替换当天的分钟线（Yahoo 盘前盘后没有成交量、盘中也会缺；jobs/sip_repair.py）。要 Alpaca key
+    sip_repair: bool = True
+    sip_repair_days: int = Field(default=5, ge=1, le=30)  # tsen run 每次查最近几个美股交易日里还没修过的
+    # 额外要存的代码（不在监控范围、也不是宏观变量的；例如研究要用的指数 ETF：[QQQ]）。只存分钟线，不检测、不显示
+    extra_symbols: list[str] = Field(default_factory=list)
 
 
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")

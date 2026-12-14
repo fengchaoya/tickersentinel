@@ -28,6 +28,7 @@
   var id = box.getAttribute("data-id");
   var LW = window.LightweightCharts;
   var T = window.tsen || {};
+  var L = window.tsen.t;  // 界面文案（英文时查词表）
 
   function el(tag, cls, text) {
     var n = document.createElement(tag);
@@ -50,9 +51,9 @@
     return (x > 0 ? "+" : "") + Number(x).toFixed(2) + "%";
   }
 
-  if (!LW) { message("图表库没有加载", "刷新页面再试"); return; }
+  if (!LW) { message(L("图表库没有加载"), L("刷新页面再试")); return; }
   if (box.getAttribute("data-has-prices") === "0") {
-    message("画不了走势", "没有行情数据源（预览或配置里没有启用）");
+    message(L("画不了走势"), L("没有行情数据源（预览或配置里没有启用）"));
     return;
   }
 
@@ -99,7 +100,7 @@
     if (data.marker && data.marker.time) {
       var up = data.marker.direction > 0;
       out.push({ time: data.marker.time, position: up ? "belowBar" : "aboveBar", color: up ? c.up : c.down,
-                 shape: up ? "arrowUp" : "arrowDown", text: data.marker.text || "异动" });
+                 shape: up ? "arrowUp" : "arrowDown", text: data.marker.text || L("异动") });
     }
     out.sort(function (a, b) { return a.time - b.time; });
     return out;
@@ -136,7 +137,7 @@
     }
     l.sw = el("span", "lg-sw");
     item.appendChild(l.sw);
-    var name = l.meta.label + (l.meta.role === "benchmark" ? "（基准）" : "");
+    var name = l.meta.label + (l.meta.role === "benchmark" ? L("（基准）") : "");
     var txt = el("span", "", name);
     if (l.meta.name) item.title = l.meta.name;
     item.appendChild(txt);
@@ -172,16 +173,16 @@
       lines.push({ meta: s, series: series, priceLines: [] });
     });
     var sym = lines[0];
-    if (!sym) { message("没有可画的数据", ""); return; }
+    if (!sym) { message(L("没有可画的数据"), ""); return; }
     // 参照价（0%）与全天累计的档位
     var zero = sym.series.createPriceLine({ price: 0, color: c.muted, lineWidth: 1, lineStyle: LW.LineStyle.Dotted,
-                                            axisLabelVisible: false, title: d.ref_label || "参照" });
+                                            axisLabelVisible: false, title: d.ref_label || L("参照") });
     zero.__opts = { kind: "zero" };
     sym.priceLines.push(zero);
     (d.levels || []).forEach(function (lv) {
       var pl = sym.series.createPriceLine({ price: lv.value, color: d.marker && d.marker.direction > 0 ? c.up : c.down,
                                             lineWidth: 1, lineStyle: LW.LineStyle.Dashed, axisLabelVisible: true,
-                                            title: lv.title + (lv.hit ? "" : "（未到）") });
+                                            title: lv.title + (lv.hit ? "" : L("（未到）")) });
       pl.__opts = { kind: "level" };
       sym.priceLines.push(pl);
     });
@@ -203,13 +204,13 @@
     chart.timeScale().fitContent();
 
     if (note) {
-      var parts = ["纵轴是较各自参照价的涨跌（%）：" + (sym.meta.label || "") + " " + (d.ref_label || "") + "，基准与同业按同一口径",
-                   "时间为 " + (d.tz_label || "本地时间")];
-      if (d.anchor_time) parts.push("圆点 = 这一波的起点");
-      if (d.window_start) parts.push("方块 = " + (d.window_minutes ? d.window_minutes + " 分钟" : "") + "检测窗口的起点");
+      var parts = [L("纵轴是较各自参照价的涨跌（%）：{s} {r}，基准与同业按同一口径", { s: sym.meta.label || "", r: d.ref_label || "" }),
+                   L("时间为 {tz}", { tz: d.tz_label || L("本地时间") })];
+      if (d.anchor_time) parts.push(L("圆点 = 这一波的起点"));
+      if (d.window_start) parts.push(d.window_minutes ? L("方块 = {n} 分钟检测窗口的起点", { n: d.window_minutes }) : L("方块 = 检测窗口的起点"));
       if (d.ref_note) parts.push(d.ref_note);
-      if (d.source) parts.push("分钟线来自" + d.source);
-      note.textContent = parts.join("；") + "。";
+      if (d.source) parts.push(L("分钟线来自{s}", { s: d.source }));
+      note.textContent = parts.join(L("；")) + L("。");
     }
   }
 
@@ -217,12 +218,12 @@
     var fetcher = T.json ? T.json : function (u) { return fetch(u).then(function (r) { return r.json(); }); };
     fetcher("/api/alerts/" + encodeURIComponent(id) + "/bars").then(function (d) {
       if (!d || !d.available) {
-        message("画不了走势", (d && d.reason) || "没有数据");
+        message(L("画不了走势"), (d && d.reason) || L("没有数据"));
         return;
       }
-      try { draw(d); } catch (err) { message("画图出错", String(err && err.message || err).slice(0, 120)); }
+      try { draw(d); } catch (err) { message(L("画图出错"), String(err && err.message || err).slice(0, 120)); }
     }).catch(function (err) {
-      message("取走势数据失败", String(err && err.message || err).slice(0, 120));
+      message(L("取走势数据失败"), String(err && err.message || err).slice(0, 120));
     });
   }
 

@@ -224,7 +224,7 @@ class ExchangeClock(Clock):
         tz = self.calendar.tz
         out = []
         p0, p1 = _at(day, pre_open, tz), min(_at(day, pre_close, tz), s.open)
-        if p0 < p1:
+        if p0 < p1 and not self.calendar.special_hours(day):  # 首尔高考日 NXT 盘前不开（market_calendar.SPECIAL_HOURS）
             out.append(Segment(day, p0, p1, kind="pre", key=self._key(day), ref_at=regular.ref_at))
         out.append(regular)
         nxt = self.calendar.next_session(day + timedelta(days=1)).day

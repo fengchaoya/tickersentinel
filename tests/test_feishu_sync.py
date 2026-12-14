@@ -866,3 +866,24 @@ def test_cli_setup_remembers_owner_from_single_chat(fs_settings, storage, capsys
     _remember_feishu_owner(fs_settings, "ou_me")
     _remember_feishu_owner(fs_settings, "ou_other")  # 已有的不覆盖
     assert storage.kv_get("feishu:user_open_id") == "ou_me" and "已记下你的 open_id" in capsys.readouterr().out
+
+
+async def test_feishu_sync_reports_failure_and_recovery_through_incident_hook(fs_settings, storage, fake):
+    fs_settings.notify.feishu_sync.bitable = True
+    calls = []
+
+    async def hook(part, name, ok, text):
+        calls.append((part, name, ok, text))
+
+    fs = FeishuSync.from_settings(fs_settings, storage, api=api(), on_incident=hook)
+    await fs.bitable.ensure()
+    record_alert(storage)
+    fake.fail["batch_create"] = [{"code": 1254060, "msg": "TextFieldConvFail"}] * 3
+    await fs.run_alerts(now=NOW)
+    fs._blocked_until.clear()
+    await fs.run_alerts(now=NOW + timedelta(minutes=31))  # 还在失败：不重复提醒
+    fake.fail.clear()
+    fs._blocked_until.clear()
+    await fs.run_alerts(now=NOW + timedelta(hours=1))
+    assert [(c[0], c[2]) for c in calls] == [("bitable", False), ("bitable", True)]
+    assert "写入失败" in calls[0][3] and calls[0][1] == "飞书多维表格"

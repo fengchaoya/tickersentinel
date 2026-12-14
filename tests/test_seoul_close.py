@@ -62,15 +62,19 @@ async def tick(mon, prices, t):
     return await mon.tick(now=t)
 
 
-async def test_empty_post_start_is_not_a_failure(settings, calendar):
-    """盘后 15:30 开始、NXT 15:40 才有成交：段开头 NO_BARS_GRACE 内没有 K 线不算失败；过了还没有照常报错。"""
+@pytest.mark.parametrize("naver", [True, False])
+async def test_empty_post_start_is_not_a_failure(settings, calendar, naver):
+    """盘后 15:30 开始、NXT 15:40 才有成交：段开头 NO_BARS_GRACE 内没有 K 线不算失败；过了还没有照常报错。
+    走 yfinance 时宽限另加 Yahoo 的行情延迟（jobs/monitor.no_bars_grace）。"""
     bars, daily, _ = market()
     prices = SeoulPrices({SYM: bars}, {SYM: daily}, empty_post_until=kst(FRI, 23))
-    mon, _, _ = setup(settings, calendar, prices, naver=False)
+    mon, _, _ = setup(settings, calendar, prices, naver=naver)
     assert await tick(mon, prices, kst(FRI, 15, 35)) == []
     assert mon.ctx["XKRX"].session.kind == "post"  # 基线照常估好了，不用再估
+    if not naver:
+        assert await tick(mon, prices, kst(FRI, 15, 50)) == []
     with pytest.raises(NoDataError):
-        await tick(mon, prices, kst(FRI, 15, 50))
+        await tick(mon, prices, kst(FRI, 15, 50) if naver else kst(FRI, 16, 10))
 
 
 async def test_post_reference_waits_for_closing_auction(settings, calendar):
@@ -155,5 +159,28 @@ async def test_tail_pass_without_naver(settings, calendar):
     assert [(a.symbol, a.segment, a.direction) for a in alerts] == [(SYM, "exchange", -1)]
     assert storage.alerts_for_day("XKRX:2026-11-06")
     calls = len(prices.calls)
+    # 齐了以后再取一次、按收完的值再检一次（最后一根刚出来时可能还在形成，2026-12-05）：冷却去重，不重推
     assert await tick(mon, prices, kst(FRI, 15, 32) + timedelta(seconds=20)) == []
-    assert len(prices.calls) == calls  # 已经齐了：不再取
+    assert len(prices.calls) == calls + 1
+    assert await tick(mon, prices, kst(FRI, 15, 33) + timedelta(seconds=20)) == []
+    assert len(prices.calls) == calls + 1  # 之后不再取
+
+
+@pytest.mark.parametrize("gap", [True, False], ids=["asleep-before-close", "awake"])
+async def test_auction_bar_is_evaluated_even_if_the_first_pass_alerted(settings, calendar, gap):
+    """收盘竞价那一次是这一段最后一次评估（_evaluate 的 final）：第一遍（竞价之前、已收完的 K 线）推了的标的，第二遍照样带上竞价那根看。
+    原来（2026-12-05 审查）：15:14 急跌 -5.5%、竞价再跌 -4%（收盘 -10%），检测在 15:05 之后停了（合盖睡眠）、15:31 才恢复时，
+    第一遍推了 15:28 的全天 5% 档，第二遍跳过它，全天 8% 档（收盘才越过）就再也没推。"""
+    bars, daily, _ = market(shocks={(("exchange", FRI), 374): -0.055, (("exchange", FRI), 389): -0.04})
+    prices = SeoulPrices({SYM: bars}, {SYM: daily}, hide_auction_until=kst(FRI, 15, 31))
+    mon, storage, _ = setup(settings, calendar, prices, hours=None)
+    await tick(mon, prices, kst(FRI, 15, 5) + timedelta(seconds=20))
+    if not gap:
+        t = kst(FRI, 15, 6)
+        while t < kst(FRI, 15, 30):
+            await tick(mon, prices, t + timedelta(seconds=20))
+            t += timedelta(minutes=1)
+    await tick(mon, prices, kst(FRI, 15, 31) + timedelta(seconds=20))
+    await tick(mon, prices, kst(FRI, 15, 32) + timedelta(seconds=20))
+    rows = storage.alerts_for_day("XKRX:2026-11-06")
+    assert 8 in {t.level_pct for a in rows for t in a.triggers if t.rule == "day"}

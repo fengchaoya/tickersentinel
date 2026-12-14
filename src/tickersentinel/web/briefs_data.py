@@ -21,6 +21,7 @@ from urllib.parse import urlencode
 
 from tickersentinel.storage import Storage
 from tickersentinel.timeutil import fmt_local, weekday_cn
+from tickersentinel.web import i18n
 from tickersentinel.web.common import to_dt
 from tickersentinel.web.markdown import strip_md
 
@@ -60,11 +61,11 @@ class BriefEntry:
 
     @property
     def kind_name(self) -> str:
-        return KIND_NAMES.get(self.kind, "简报")
+        return i18n.t(KIND_NAMES.get(self.kind, "简报"))
 
     @property
     def full_name(self) -> str:
-        return FULL_NAMES.get(self.kind, "简报")
+        return i18n.t(FULL_NAMES.get(self.kind, "简报"))
 
     @property
     def clean_title(self) -> str:
@@ -72,7 +73,7 @@ class BriefEntry:
         for mark in ("☀️", "🌙", "📅"):
             if t.startswith(mark):
                 t = t[len(mark):].strip()
-        return t or self.full_name
+        return i18n.brief_title(t) if t else self.full_name
 
     @property
     def preview(self) -> str:
@@ -82,7 +83,7 @@ class BriefEntry:
 
     @property
     def channel_name(self) -> str:
-        return CHANNEL_NAMES.get(self.channel or "", self.channel or "")
+        return i18n.t(CHANNEL_NAMES.get(self.channel or "", self.channel or ""))
 
     @property
     def status(self) -> str:
@@ -92,8 +93,8 @@ class BriefEntry:
     @property
     def status_name(self) -> str:
         if not self.ok:
-            return "未送达"
-        return f"已推送 · {self.channel_name}" if self.channel_name else "已推送"
+            return i18n.t("未送达")
+        return i18n.t("已推送 · {c}", c=self.channel_name) if self.channel_name else i18n.t("已推送")
 
     @property
     def delay_minutes(self) -> int | None:
@@ -345,6 +346,20 @@ def apply(entries: list[BriefEntry], f: Filters, tz, storage: Storage | None = N
     return out
 
 
+_MONTHS_EN = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+
+def _month_text(k: str) -> str:
+    """'2026-12' → “2026 年 12 月” / “Dec 2026”。"""
+    if i18n.is_en():
+        return f"{_MONTHS_EN[int(k[5:]) - 1]} {k[:4]}"
+    return f"{k[:4]} 年 {int(k[5:])} 月"
+
+
+def _weekday(ts: datetime, tz) -> str:
+    return i18n.weekday(ts.astimezone(tz).weekday()) if i18n.is_en() else weekday_cn(ts, tz)
+
+
 def months(entries: list[BriefEntry], tz) -> list[dict[str, Any]]:
     """有简报的月份（从晚到早）：[{value: YYYY-MM, text, count}]。"""
     counts: dict[str, int] = {}
@@ -352,7 +367,7 @@ def months(entries: list[BriefEntry], tz) -> list[dict[str, Any]]:
         if e.at is not None:
             k = e.at.astimezone(tz).strftime("%Y-%m")
             counts[k] = counts.get(k, 0) + 1
-    return [{"value": k, "text": f"{k[:4]} 年 {int(k[5:])} 月", "count": n} for k, n in sorted(counts.items(), reverse=True)]
+    return [{"value": k, "text": _month_text(k), "count": n} for k, n in sorted(counts.items(), reverse=True)]
 
 
 def counts_by_kind(entries: list[BriefEntry]) -> dict[str, int]:
@@ -392,7 +407,7 @@ def group_by_day(entries: list[BriefEntry], tz) -> list[dict[str, Any]]:
     for e in entries:
         day = e.at.astimezone(tz).date() if e.at else None
         if not groups or groups[-1]["day"] != day:
-            title = f"{fmt_local(e.at, tz, '%Y-%m-%d')} {weekday_cn(e.at, tz)}" if e.at else "时间未知"
+            title = f"{fmt_local(e.at, tz, '%Y-%m-%d')} {_weekday(e.at, tz)}" if e.at else i18n.t("时间未知")
             groups.append({"day": day, "title": title, "rows": []})
         groups[-1]["rows"].append(e)
     return groups

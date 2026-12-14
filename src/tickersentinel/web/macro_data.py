@@ -35,6 +35,7 @@ import pandas as pd
 
 from tickersentinel.config import _infer_class, is_pseudo
 from tickersentinel.timeutil import UTC
+from tickersentinel.web import i18n
 from tickersentinel.web.alerts_chart import drop_repeated_hour, shift
 
 if TYPE_CHECKING:
@@ -88,7 +89,8 @@ def indicators(settings: "Settings", *, holdings: bool = True) -> list[Indicator
     for th in settings.universe.active_themes:
         for i in th.indicators:
             ind = _ind(i)
-            ind.key, ind.theme, ind.group = f"{th.key}.{i.key}", th.name, f"板块指标 · {th.name}"
+            ind.key, ind.theme = f"{th.key}.{i.key}", i18n.t(th.name)
+            ind.group = i18n.t("板块指标 · {n}", n=i18n.t(th.name))
             out.append(ind)
     if holdings:
         seen = {i.symbol for i in out}
@@ -96,13 +98,15 @@ def indicators(settings: "Settings", *, holdings: bool = True) -> list[Indicator
             if inst.symbol in seen or is_pseudo(inst.symbol):
                 continue
             seen.add(inst.symbol)
-            out.append(Indicator(f"hold.{inst.symbol}", inst.name or inst.symbol, HOLDING_GROUP, "price", inst.symbol,
+            out.append(Indicator(f"hold.{inst.symbol}", i18n.t(inst.name or inst.symbol), i18n.t(HOLDING_GROUP), "price", inst.symbol,
                                  holding=True))
     return out
 
 
 def _ind(i: "MacroIndicator") -> Indicator:
-    return Indicator(i.key, i.name, i.group, i.kind, i.symbol, i.off_hours_symbol, i.off_hours_name, proxy=i.proxy_symbol)
+    """名称、分组过界面词表（配置里写的中文名，英文界面认得的就换）。"""
+    return Indicator(i.key, i18n.t(i.name), i18n.t(i.group), i.kind, i.symbol, i.off_hours_symbol,
+                     i18n.t(i.off_hours_name) if i.off_hours_name else i.off_hours_name, proxy=i.proxy_symbol)
 
 
 def all_symbols(settings: "Settings") -> list[str]:
@@ -141,20 +145,20 @@ def resolve_window(window: str | None, now: datetime, tz, *, start: datetime | N
     """(start, end, 名称)。优先级：异动（前 3 小时、后 90 分钟）> 自定义起止 > 预设窗口（默认 24 小时）。
     anchor（market_end 的结果）：预设窗口截到这一刻，不截到现在（“今天”= anchor 那一天）。"""
     if alert_ts is not None:
-        return alert_ts - ALERT_BEFORE, min(alert_ts + ALERT_AFTER, now), "异动前后"
+        return alert_ts - ALERT_BEFORE, min(alert_ts + ALERT_AFTER, now), i18n.t("异动前后")
     if start is not None:
         e = min(end or now, now)
         if e <= start:
-            raise ValueError("结束时间要晚于开始时间")
-        return start, e, "自定义"
+            raise ValueError(i18n.t("结束时间要晚于开始时间"))
+        return start, e, i18n.t("自定义")
     w = window if window in WINDOWS else "24h"
     if anchor is not None and anchor < now:
         now = anchor
     if w == "today":
         local = now.astimezone(tz)
         midnight = datetime(local.year, local.month, local.day, tzinfo=tz)
-        return midnight.astimezone(UTC), now, WINDOWS[w]
-    return now - WINDOW_SPANS[w], now, WINDOWS[w]
+        return midnight.astimezone(UTC), now, i18n.t(WINDOWS[w])
+    return now - WINDOW_SPANS[w], now, i18n.t(WINDOWS[w])
 
 
 def step_minutes(start: datetime, end: datetime) -> int:
@@ -164,7 +168,7 @@ def step_minutes(start: datetime, end: datetime) -> int:
 
 def sub_tag(symbol: str) -> str:
     """盘外替代品的标签：期货（ES=F）写“期货”，其他（SOXX 这类盘前盘后也交易的 ETF）写“ETF”。"""
-    return "期货" if _infer_class(symbol) == "future" else "ETF"
+    return i18n.t("期货") if _infer_class(symbol) == "future" else "ETF"
 
 
 def pick_symbol(ind: Indicator, calendar: "MarketCalendar | None", start: datetime, end: datetime) -> tuple[str, bool]:
@@ -611,7 +615,7 @@ def fmt_r(r: float) -> str:
 
 def corr_strength(r: float) -> str:
     a = abs(r)
-    return "强" if a >= 0.5 else "中等" if a >= 0.3 else "弱" if a >= 0.1 else "几乎不相关"
+    return i18n.t("强" if a >= 0.5 else "中等" if a >= 0.3 else "弱" if a >= 0.1 else "几乎不相关")
 
 
 def lead_lag(a: pd.Series, b: pd.Series, *, step: int = PAIR_STEP, max_lag: int = PAIR_MAX_LAG,
@@ -672,24 +676,34 @@ def pair_payload(store: "BarStore", settings: "Settings", calendar: "MarketCalen
     na, nb = sides[0][2], sides[1][2]
     if st["flat"]:
         flat = [n for (ind, _, n), ch in zip(sides, changes) if len(ch) and float(np.std(ch.to_numpy())) == 0]
-        who = "、".join(flat) if flat else "有一边"
-        summary = [f"{who}这段时间没有变动（{st['n']} 对 5 分钟里一直是同一个价），算不出相关"]
+        who = i18n.t("、").join(flat) if flat else i18n.t("有一边")
+        summary = [i18n.t("{w}这段时间没有变动（{n} 对 5 分钟里一直是同一个价），算不出相关", w=who, n=st["n"])]
     elif st["r"] is None:
-        summary = [f"两边同时有成交的 5 分钟只有 {st['n']} 对（至少要 {PAIR_MIN_N} 对），算不出相关：交易时段不重叠，或窗口太短"]
+        summary = [i18n.t("两边同时有成交的 5 分钟只有 {n} 对（至少要 {m} 对），算不出相关：交易时段不重叠，或窗口太短",
+                          n=st["n"], m=PAIR_MIN_N)]
     else:
         r = st["r"]
-        sign = "正相关" if r > 0 else "负相关" if r < 0 else ""
-        line = f"同期相关 {fmt_r(r)}（{corr_strength(r)}{'' if corr_strength(r) == '几乎不相关' else sign}，{st['n']} 对 5 分钟变化"
-        line += "）" if st["significant"] else "；在误差范围内，可能只是巧合）"
+        a = abs(r)
+        if i18n.is_en():
+            strength = "strong" if a >= 0.5 else "moderate" if a >= 0.3 else "weak" if a >= 0.1 else ""
+            kind = (f"{strength} {'positive' if r > 0 else 'negative'}" if strength and r != 0 else "essentially none")
+            line = f"Same-time correlation {fmt_r(r)} ({kind}, {st['n']} pairs of 5-min changes"
+            line += ")" if st["significant"] else "; within the margin of error, may be chance)"
+        else:
+            sign = "正相关" if r > 0 else "负相关" if r < 0 else ""
+            line = f"同期相关 {fmt_r(r)}（{corr_strength(r)}{'' if corr_strength(r) == '几乎不相关' else sign}，{st['n']} 对 5 分钟变化"
+            line += "）" if st["significant"] else "；在误差范围内，可能只是巧合）"
         summary = [line]
         best = st["best"]
         if st["lead_min"] is not None:
             first, second = (na, nb) if st["lead_min"] > 0 else (nb, na)
-            summary.append(f"{first} 领先 {second} 约 {abs(st['lead_min'])} 分钟（那时相关 {fmt_r(best['r'])}，强过同期）")
+            summary.append(i18n.t("{a} 领先 {b} 约 {n} 分钟（那时相关 {r}，强过同期）", a=first, b=second,
+                                  n=abs(st["lead_min"]), r=fmt_r(best["r"])))
         elif best is not None and best["lag_min"] != 0:
-            summary.append(f"看不出谁领先：错开 {abs(best['lag_min'])} 分钟时相关 {fmt_r(best['r'])}，和同期的差别在误差以内")
+            summary.append(i18n.t("看不出谁领先：错开 {n} 分钟时相关 {r}，和同期的差别在误差以内", n=abs(best["lag_min"]),
+                                  r=fmt_r(best["r"])))
         else:
-            summary.append("看不出谁领先：同期最强")
+            summary.append(i18n.t("看不出谁领先：同期最强"))
     return {"a": {"key": a_key, "name": na, "symbol": sides[0][1]}, "b": {"key": b_key, "name": nb, "symbol": sides[1][1]},
             "step": PAIR_STEP, "max_lag_min": PAIR_MAX_LAG * PAIR_STEP, "min_n": PAIR_MIN_N,
             "r": st["r"], "n": st["n"], "significant": st["significant"],

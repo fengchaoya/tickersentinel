@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from tickersentinel.config import ASSET_CLASS_NAMES, BASKET_PREFIX, DEFAULT_THEME, EXCHANGE_NAMES, Settings, Theme, exchange_of
 from tickersentinel.detect.clock import EXTENDED_HOURS
 
@@ -102,8 +104,10 @@ def describe_scope(settings: Settings) -> str:
         parts += [n for flag, n in ((mc.boj, "日本央行"), (mc.korea_exports, "韩国出口"), (mc.opex, "期权到期"),
                                     (mc.us_market, "美股休市")) if flag]
         lines.append("**宏观日程**（settings.yaml 的 events.macro）：" + "、".join(parts))
-    lines += ["", "改范围：config/assets.yaml（持仓、灵敏度）与 config/themes/（板块联动）；"
-                  "正在运行的 tsen run 一分钟内自动读到，不用重启（只有 settings.yaml 的改动要重启）。"]
+    _, assets, themes = (Path(p) for p in settings.paths)
+    lines += ["", "改范围：网页的“持仓”页或 /scope add（加 / 删持仓、板块联动），“灵敏度”页（警报阈值）；"
+                  f"也可以直接改 {assets.parent.name}/{assets.name}（持仓、灵敏度）与 {themes.parent.name}/{themes.name}/（板块联动）。"
+                  "正在运行的盯盘一分钟内自动读到，不用重启。"]
     return "\n".join(lines)
 
 

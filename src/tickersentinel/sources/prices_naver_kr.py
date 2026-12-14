@@ -15,9 +15,9 @@
   compareToPreviousClosePriceRaw（昨收 = 两者相减）、overMarketPriceInfo = NXT 盘前 / 盘后。
 
 拼接（同一段里只用一个市场，决策 18 的原则：成交量口径要和基线一致）：
-- KRX 正规时段 [开盘, 收盘]（exchange_calendars 的 XKRX，不写死时间）只用 KRX 的 K 线；收盘集合竞价那根标在 15:30（= 收盘时刻），
-  记到正规时段最后一分钟（15:29）——它 15:30 才出结果，和“分钟起点”标签下 15:29 那根 15:30 才定稿是一回事；这样盘中段能看到
-  收盘竞价的跳动（15:20–15:29 本来就没有 K 线，集合竞价中）。
+- KRX 正规时段 [开盘, 收盘]（exchange_calendars 的 XKRX，不写死时间）只用 KRX 的 K 线；收盘集合竞价那根标在 15:30（= 收盘时刻；
+  竞价延长时标在 15:32 这样的时刻，收盘后 AUCTION_SLACK 以内的都算），记到正规时段最后一分钟（15:29）——它 15:30 才出结果，
+  和“分钟起点”标签下 15:29 那根 15:30 才定稿是一回事；这样盘中段能看到收盘竞价的跳动（15:20–15:29 本来就没有 K 线，集合竞价中）。
 - 正规时段以外（prepost=True 时）只用 NXT 的：盘前 08:00–08:49、盘后 15:40–19:59。KRX 自己的盘后（시간외 종가 15:40–16:00、
   2026-09-14 新开的 16:00–20:00 盘后市场）不用：NXT 盘后成交量是它的两倍多，而且 15:40 就开始。
 - 不是 XKRX 交易日的 K 线丢掉。日线不提供：Naver / Daum 的日线 close 是晚上 20:00 盘后最后一笔，不是官方收盘价——日线走 yfinance。
@@ -58,6 +58,9 @@ MIN_GAP = 0.2  # 两次请求至少隔这么久（网页自己 7 秒轮询一次
 NXT_OPEN = (8, 0)  # NXT 盘前开始（KST）
 NXT_CLOSE = (20, 0)  # NXT 盘后结束（KST）
 COLS = ["open", "high", "low", "close", "volume"]
+# 收盘集合竞价的结果最晚在收盘后这么久以内：平时标在 15:30，收盘竞价触发波动缓和机制（VI）时延长 2 分钟（2026-11-30 两只都标在
+# 15:32），再加随机结束最多 30 秒；15:40 起是 KRX 自己的盘后（시간외），所以窗口不超过 10 分钟
+AUCTION_SLACK = timedelta(minutes=10)
 NAVER_BUDGET = 30.0  # 盯盘路径上一次 Naver 调用（几个代码 × 1–2 个市场）最多等这么久（秒）；平时几秒
 SKIP_AFTER_FAILURE = 300.0  # Naver 出错 / 挂住后这么久（秒）直接用兜底
 _CODE = re.compile(r"^([0-9A-Z]{6})\.(KS|KQ)$")
@@ -131,11 +134,13 @@ def splice(krx: pd.DataFrame | None, nxt: pd.DataFrame | None, sessions: list[Se
     parts: list[pd.DataFrame] = []
     for s in sessions:
         if krx is not None and not krx.empty:
-            k = krx[(krx.index >= s.open) & (krx.index <= s.close)][COLS].copy()
-            if len(k) and k.index[-1] == s.close:  # 收盘集合竞价：记到正规时段最后一分钟
+            k = krx[(krx.index >= s.open) & (krx.index < s.close + AUCTION_SLACK)][COLS].copy()
+            tail = k[k.index >= s.close]
+            if len(tail):  # 收盘集合竞价（延长时晚几分钟）：记到正规时段最后一分钟；万一有几根，并成一根
                 last = s.close - timedelta(minutes=1)
-                auction = k.iloc[-1]
-                k = k.iloc[:-1]
+                auction = pd.Series({"open": tail["open"].iloc[0], "high": tail["high"].max(), "low": tail["low"].min(),
+                                     "close": tail["close"].iloc[-1], "volume": tail["volume"].fillna(0).sum()})[COLS]
+                k = k[k.index < s.close]
                 if last in k.index:  # 正常不会有（15:20–15:29 是集合竞价）；有就并成一根
                     row = k.loc[last]
                     k.loc[last] = [row["open"], max(row["high"], auction["high"]), min(row["low"], auction["low"]),
@@ -279,6 +284,9 @@ class NaverKrPriceSource(PriceSource):
         end = end or (utcnow() + timedelta(minutes=1))
         sessions = self.sessions(start, end)
         want_krx, want_nxt = self.needs(sessions, start, end, prepost)
+        # 请求到收盘那一分钟为止的（end = 收盘 + 1 分钟，等竞价结果）：KRX 多取到收盘 + AUCTION_SLACK，竞价延长时那根才取得到
+        # （splice 把它挪到收盘前一分钟，下面按 end 截时照样留下）
+        krx_end = max([end, *(s.close + AUCTION_SLACK for s in sessions if s.close < end < s.close + AUCTION_SLACK)])
         out = Bars()
         asked = [s for s in symbols if naver_code(s)]
         if not (want_krx or want_nxt):
@@ -286,7 +294,7 @@ class NaverKrPriceSource(PriceSource):
         for sym in asked:
             code = naver_code(sym)
             try:
-                krx = (await self.minutes(code, "KRX", start, end))[0] if want_krx else None
+                krx = (await self.minutes(code, "KRX", start, krx_end))[0] if want_krx else None
                 nxt = (await self.minutes(code, "NXT", start, end))[0] if want_nxt else None
             except SourceError as exc:
                 out.failed[sym] = str(exc)

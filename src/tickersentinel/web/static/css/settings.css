@@ -1,0 +1,122 @@
+/* 设置页（/settings）：只放页面布局；按钮、卡片、表单行、模态框等组件都在 css/ui.css。颜色只用 app.css 的变量。 */
+
+.st-head { margin-bottom: var(--ui-space-5); }
+.st-head .sub { max-width: 70ch; }
+
+.st-layout { display: grid; grid-template-columns: 196px minmax(0, 1fr); gap: var(--ui-space-6); align-items: start; }
+.st-side { position: sticky; top: calc(var(--topbar-h) + var(--ui-space-5)); }
+.st-skel-nav { height: 30px; margin: 0 0 4px; }
+.st-main { min-width: 0; max-width: 860px; }
+.st-body { display: flex; flex-direction: column; gap: var(--ui-space-4); }
+.st-body > .ui-card + .ui-card, .st-top > .ui-card + .ui-card { margin-top: 0; }
+.st-top { display: flex; flex-direction: column; gap: var(--ui-space-3); margin-bottom: var(--ui-space-4); }
+.st-top:empty { display: none; }
+.st-intro { margin: 0; }
+.st-pad { padding: var(--ui-space-3) var(--ui-space-4) 0; }
+.st-sep { height: 1px; background: var(--border); margin: var(--ui-space-1) 0; }
+.st-wide { width: 100%; max-width: none; }
+
+/* 当前状态 */
+.st-status { padding: var(--ui-space-3) var(--ui-space-4); }
+.st-status-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--ui-space-3) var(--ui-space-5); }
+.st-status-item { min-width: 0; }
+.st-status-k { font-size: var(--ui-font-xs); color: var(--muted); margin-bottom: 4px; }
+.st-status-v { font-size: var(--ui-font-md); color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.st-status-note { margin-top: var(--ui-space-3); padding-top: var(--ui-space-2); border-top: 1px solid var(--border);
+  font-size: var(--ui-font-sm); color: var(--muted); }
+.st-path { font-size: 12px; color: var(--text-2); }
+
+/* 最近一次修改 */
+.st-last > .ui-details > summary { gap: var(--ui-space-3); }
+.st-last-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--ui-font-sm); }
+.st-last-actions { flex: none; }
+.st-last .ui-card-b { display: flex; flex-direction: column; gap: var(--ui-space-2); }
+
+/* 密钥 / .env 的一项 */
+.st-secrets { display: flex; flex-direction: column; gap: var(--ui-space-4); }
+.st-secret { position: relative; display: flex; flex-direction: column; gap: 6px; border-radius: var(--ui-radius-sm);
+  transition: box-shadow var(--ui-dur-slow) var(--ui-ease), background var(--ui-dur-slow) var(--ui-ease); }
+.st-secret.is-dirty::before { content: ""; position: absolute; left: -16px; top: 2px; bottom: 2px; width: 3px;
+  border-radius: 0 3px 3px 0; background: var(--accent); }
+.st-secret.st-flash { background: var(--accent-soft); box-shadow: 0 0 0 6px var(--accent-soft); }
+.st-secret-head { display: flex; align-items: baseline; gap: var(--ui-space-2); flex-wrap: wrap; }
+.st-secret-label { font-weight: 600; font-size: var(--ui-font-md); }
+.st-secret-name { font-size: 11px; color: var(--muted); }
+.st-secret-link { margin-left: auto; font-size: var(--ui-font-sm); }
+.st-secret-ctl { display: flex; align-items: center; gap: var(--ui-space-2); flex-wrap: wrap; }
+.st-secret-ctl .ui-input { max-width: 360px; }
+.st-secret-tail { font-family: var(--mono); font-size: 12px; color: var(--text-2); }
+.st-secret-err { font-size: var(--ui-font-sm); }
+.st-test-row { display: flex; align-items: center; gap: var(--ui-space-2); flex-wrap: wrap; }
+.st-test-row .ui-row-help { margin: 0; }
+.st-test-slot:empty { display: none; }
+.st-missing { display: flex; gap: var(--ui-space-2); align-items: center; flex-wrap: wrap; }
+
+/* 测试 / 体检的一条结果 */
+.st-check { display: flex; gap: var(--ui-space-3); align-items: flex-start; padding: 10px var(--ui-space-3);
+  border-radius: var(--ui-radius-sm); background: var(--panel-2); }
+.st-check > .ui-badge, .st-check > .ui-spinner { flex: none; margin-top: 2px; }
+.st-check-text { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.st-check-title { font-weight: 600; font-size: var(--ui-font-md); }
+.st-check-detail { font-size: var(--ui-font-sm); color: var(--text-2); overflow-wrap: anywhere; white-space: pre-line; }
+.st-check-hint { font-size: var(--ui-font-sm); color: var(--amber-text); overflow-wrap: anywhere; }
+.st-check-bad { background: var(--red-soft); }
+.st-check-warn { background: var(--amber-soft); }
+.st-check-list { display: flex; flex-direction: column; gap: 6px; padding: var(--ui-space-3) var(--ui-space-4); }
+.st-check-list > .st-check { background: transparent; padding: 8px 0; border-radius: 0; }
+.st-check-list > .st-check + .st-check { border-top: 1px solid var(--border); }
+.st-checks { display: flex; flex-direction: column; gap: var(--ui-space-3); }
+.st-checks:empty { display: none; }
+
+/* 大模型档案 */
+.st-provs > .st-prov + .st-prov { border-top: 1px solid var(--border); }
+.st-prov { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--ui-space-3); padding: var(--ui-space-4); }
+.st-prov.is-new::before { content: ""; position: absolute; left: 0; top: 12px; bottom: 12px; width: 3px; border-radius: 0 3px 3px 0; background: var(--accent); }
+.st-prov.is-error::before { content: ""; position: absolute; left: 0; top: 12px; bottom: 12px; width: 3px; border-radius: 0 3px 3px 0; background: var(--red); }
+.st-prov-main { min-width: 0; display: flex; flex-direction: column; gap: 6px; }
+.st-prov-title { display: flex; align-items: center; gap: var(--ui-space-2); flex-wrap: wrap; }
+.st-prov-name { font-family: var(--mono); font-weight: 600; font-size: 13.5px; }
+.st-prov-model { font-size: var(--ui-font-sm); color: var(--text-2); overflow-wrap: anywhere; }
+.st-prov-meta { display: flex; align-items: center; gap: var(--ui-space-3); flex-wrap: wrap; font-size: var(--ui-font-sm); }
+.st-prov-actions { display: flex; gap: 6px; align-items: flex-start; flex-wrap: wrap; justify-content: flex-end; }
+.st-add-chip { min-width: 0; height: 28px; min-height: 28px; padding-top: 2px; padding-bottom: 2px; font-size: var(--ui-font-sm);
+  border-style: dashed; color: var(--text-2); }
+
+/* 添加 / 编辑模型的表单 */
+.st-pform { display: flex; flex-direction: column; gap: var(--ui-space-4); }
+.st-type-seg { align-self: flex-start; }
+.st-lm:empty { display: none; }
+.st-lm .ui-banner { font-size: var(--ui-font-sm); }
+.st-check-line { display: flex; gap: var(--ui-space-2); align-items: center; font-size: var(--ui-font-md); cursor: pointer; }
+.st-modal-p { margin: 0; white-space: pre-line; color: var(--text-2); font-size: var(--ui-font-md); }
+
+/* 底部保存条 */
+.st-root.st-has-savebar { padding-bottom: 76px; }
+.st-savebar { position: fixed; left: 0; right: 0; bottom: var(--ui-space-4); z-index: 30; display: flex; justify-content: center;
+  pointer-events: none; padding: 0 var(--ui-space-4); animation: st-up var(--ui-dur-slow) var(--ui-ease); }
+.st-savebar-inner { pointer-events: auto; display: flex; align-items: center; gap: var(--ui-space-3); flex-wrap: wrap;
+  padding: 10px 10px 10px var(--ui-space-4); border-radius: var(--ui-radius-lg); background: var(--panel); border: 1px solid var(--border-strong);
+  box-shadow: var(--ui-shadow-lg); min-width: min(440px, 100%); }
+.st-savebar-text { flex: 1; font-size: var(--ui-font-md); font-weight: 500; }
+.st-savebar-actions { display: flex; gap: var(--ui-space-2); }
+@keyframes st-up { from { opacity: 0; transform: translateY(12px); } to { opacity: 1; transform: none; } }
+
+/* 窄屏：侧栏变成顶部可横向滑动的一行 */
+@media (max-width: 860px) {
+  .st-layout { grid-template-columns: minmax(0, 1fr); gap: var(--ui-space-3); }
+  .st-side { position: sticky; top: var(--topbar-h); z-index: 5; background: var(--bg); padding: var(--ui-space-2) 0; margin: 0 -4px; }
+  .st-side .ui-sidenav { flex-direction: row; overflow-x: auto; scrollbar-width: none; padding: 0 4px; }
+  .st-side .ui-sidenav::-webkit-scrollbar { display: none; }
+  .st-side .ui-sidenav-item { width: auto; flex: none; }
+  .st-side .ui-sidenav-sep { width: 1px; height: auto; margin: 4px 2px; }
+  .st-skel-nav { width: 64px; margin: 0; }
+  .st-status-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 560px) {
+  .st-prov { grid-template-columns: minmax(0, 1fr); }
+  .st-prov-actions { justify-content: flex-start; }
+  .st-secret.is-dirty::before { left: -10px; }
+}
+@media (prefers-reduced-motion: reduce) { .st-savebar { animation: none; } }
+.ui-diff + .st-modal-p, .ui-diff + .ui-row-help { margin-top: var(--ui-space-3); }
+.st-pform > .ui-field-help:empty, .st-pform > .st-test-slot:empty { display: none; }

@@ -74,7 +74,8 @@ CREATE TABLE IF NOT EXISTS alerts (
     notes               TEXT,
     macro_json          TEXT,   -- 推送时的宏观快照（利率、油价、金银、大盘……），见 sources/macro.py
     segment             TEXT,   -- 发生在哪一段：regular / pre / post / cme / utc / exchange（见 detect/clock.py）
-    benchmark           TEXT    -- 拆分用的板块基准（ETF 代码，或同业篮子 basket:<主题>，见 config/themes/）
+    benchmark           TEXT,   -- 拆分用的板块基准（ETF 代码，或同业篮子 basket:<主题>，见 config/themes/）
+    settled_json        TEXT    -- 按正在形成的 K 线推的：这根 K 线后来的价和触发（冷却记录用它，见 detect/cooldown.AlertGate.settle）
 );
 CREATE INDEX IF NOT EXISTS idx_alerts_ts ON alerts (ts);
 CREATE INDEX IF NOT EXISTS idx_alerts_day ON alerts (session_day, symbol);
@@ -196,7 +197,7 @@ class Storage:
     def _migrate(self) -> None:
         """给旧库补上后来新增的列（CREATE TABLE IF NOT EXISTS 不会改已有的表）。"""
         cols = {r[1] for r in self.conn.execute("PRAGMA table_info(alerts)")}
-        for col in ("macro_json", "segment", "benchmark"):
+        for col in ("macro_json", "segment", "benchmark", "settled_json"):
             if col not in cols:
                 self.conn.execute(f"ALTER TABLE alerts ADD COLUMN {col} TEXT")
 
@@ -326,6 +327,35 @@ class Storage:
                 "SELECT * FROM alerts WHERE ts >= ? AND ts < ? ORDER BY ts", (_iso(start), _iso(end))
             ).fetchall()
         return [self._row_to_alert(r) for r in rows]
+
+    def settle_alert(self, session_day: str, symbol: str, ts: datetime, price: float, triggers: list[Trigger]) -> None:
+        """记下 session_day 里 symbol 在 ts 那根 K 线上推过的异动后来的价和触发（AlertGate.settle 换过的那几条，按规则 + 方向
+        并进已有的）。推送时的值（price、triggers_json，数据集）不改；重启后恢复冷却用 alerts_for_gate。"""
+        with self._lock:
+            rows = self.conn.execute("SELECT id, settled_json FROM alerts WHERE session_day = ? AND symbol = ? AND ts = ?",
+                                     (session_day, symbol, _iso(ts))).fetchall()
+            for r in rows:
+                old = json.loads(r["settled_json"]) if r["settled_json"] else {"triggers": []}
+                new = {(t.rule, t.direction): trigger_to_json(t) for t in triggers}
+                kept = [t for t in old["triggers"] if (t.get("rule"), t.get("direction")) not in new]
+                self.conn.execute("UPDATE alerts SET settled_json = ? WHERE id = ?",
+                                  (json.dumps({"price": price, "triggers": [*kept, *new.values()]}), r["id"]))
+            self.conn.commit()
+
+    def alerts_for_gate(self, session_day: str) -> list[Alert]:
+        """恢复冷却用：alerts_for_day，按正在形成的 K 线推过、后来换过值的（settle_alert）套上后来的价和触发。"""
+        with self._lock:
+            rows = self.conn.execute("SELECT * FROM alerts WHERE session_day = ? ORDER BY ts", (session_day,)).fetchall()
+        out = []
+        for r in rows:
+            a = self._row_to_alert(r)
+            if "settled_json" in r.keys() and r["settled_json"]:
+                s = json.loads(r["settled_json"])
+                new = {(t.rule, t.direction): t for t in (trigger_from_json(x) for x in s["triggers"])}
+                a.triggers = [new.get((t.rule, t.direction), t) for t in a.triggers]
+                a.price = s.get("price", a.price)
+            out.append(a)
+        return out
 
     def alerts_for_day(self, session_day: str) -> list[Alert]:
         with self._lock:

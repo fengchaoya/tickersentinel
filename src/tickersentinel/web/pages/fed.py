@@ -16,8 +16,8 @@ from fastapi import APIRouter, HTTPException, Request
 
 from tickersentinel import fedwatch as fw
 from tickersentinel.sources.base import SourceError
-from tickersentinel.sources.fed_odds import kalshi_label
 from tickersentinel.web.common import render
+from tickersentinel.web.i18n import kalshi_label, move_label, t
 from tickersentinel.web.pages.macro import window_async
 
 router = APIRouter()
@@ -50,10 +50,10 @@ def fed_rows(snap) -> list[dict[str, Any]]:
         ranked = o.ranked_pct() if o is not None else []
         rows.append({
             "day": day,
-            "zq": _cells(sorted(o.moves.items()), fw.move_label) if o is not None else [],
-            "zq_text": " · ".join(f"{fw.move_label(bp)} {p}%" for bp, p in ranked if p >= 1),
+            "zq": _cells(sorted(o.moves.items()), move_label) if o is not None else [],
+            "zq_text": " · ".join(f"{move_label(bp)} {p}%" for bp, p in ranked if p >= 1),
             "change": o.change.get(ranked[0][0]) if o is not None and ranked else None,
-            "change_label": fw.move_label(ranked[0][0]) if ranked else "",
+            "change_label": move_label(ranked[0][0]) if ranked else "",
             "kalshi": _cells(sorted(k.probs.items()), kalshi_label) if k is not None else [],
             "kalshi_text": " · ".join(f"{kalshi_label(bp)} {fw.pct(p)}%" for bp, p in k.ranked() if p >= 0.015) if k else "",
             "level": top_level,
@@ -70,7 +70,7 @@ async def partial(request: Request):
     try:
         snap = await asyncio.wait_for(ctx.fed.snapshot(), SNAP_TIMEOUT)
     except asyncio.TimeoutError:
-        return render(request, "macro/_fed.html", f={"state": "error", "reason": f"等了 {SNAP_TIMEOUT:g} 秒还没取到"})
+        return render(request, "macro/_fed.html", f={"state": "error", "reason": t("等了 {s} 秒还没取到", s=f"{SNAP_TIMEOUT:g}")})
     except Exception as exc:  # noqa: BLE001 - 片段里说明原因，不让 htmx 报错
         return render(request, "macro/_fed.html", f={"state": "error", "reason": str(exc)[:160]})
     return render(request, "macro/_fed.html", f={"state": "ok", "snap": snap, "rows": fed_rows(snap),
@@ -82,15 +82,19 @@ async def history(request: Request, window: str | None = None, start: str | None
                   alert: str | None = None, live: bool = False):
     ctx = request.app.state.ctx
     if ctx.fed is None:
-        raise HTTPException(404, "议息概率没有打开（macro.fed_odds.enabled）")
+        raise HTTPException(404, t("议息概率没有打开（macro.fed_odds.enabled）"))
     w = await window_async(ctx, window, start, end, alert, live)
     try:
         data = await asyncio.wait_for(ctx.fed.history(w["start"], w["end"], now=ctx.clock()), HISTORY_TIMEOUT)
     except asyncio.TimeoutError as exc:
-        raise HTTPException(504, "议息概率的历史取数超时") from exc
+        raise HTTPException(504, t("议息概率的历史取数超时")) from exc
     except SourceError as exc:
         raise HTTPException(503, str(exc)[:200]) from exc
     for line in data.get("zq", []) + data.get("kalshi", []):
         line["cls"] = bucket_class(line["bp"])
+    for line in data.get("zq", []):  # 标签随界面语言（数据源给的是中文）
+        line["label"] = move_label(line["bp"])
+    for line in data.get("kalshi", []):
+        line["label"] = kalshi_label(line["bp"])
     data["store"] = ctx.bars is not None
     return data
