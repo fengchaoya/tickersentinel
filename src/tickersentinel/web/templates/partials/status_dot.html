@@ -1,5 +1,9 @@
-{# 顶栏右侧的运行状态：tsen run 在不在跑、上次检测；悬停看详情（启动时间、检测、分钟线采集）。每 30 秒刷新一次（base.html）。
-   总览页原来的“运行状态”方块已去掉，这里是唯一的运行状态显示：检测或采集出错时变色 #}
+{# 导航栏里的运行状态：tsen run 在不在跑、上次检测；悬停看详情（启动时间、检测、分钟线采集）。每 30 秒刷新一次（base.html）。
+   这里是唯一的运行状态显示：检测或采集出错时变色。
+   窄屏（图标条、顶部横条）放不下整句，不正常时圆点下面写两三个字（short，app.css 的 .st / .st-s）——不能只靠颜色区分；完整说明在 aria-label #}
+{%- macro pill(dot, text, title, short='') -%}
+<span class="status-pill" role="img" title="{{ title }}" aria-label="{{ text }}{{ _('：') }}{{ title }}"><span class="dot dot-{{ dot }}"></span><span class="st">{{ text }}</span>{% if short %}<span class="st-s">{{ short }}</span>{% endif %}</span>
+{%- endmacro -%}
 {%- set hb = rt.heartbeat or {} -%}
 {%- set bars = hb.bars or {} -%}
 {%- set detail -%}
@@ -7,19 +11,20 @@
 {%- if hb.last_tick_at %}{{ _('；上次检测 {t}', t=hb.last_tick_at|local('%H:%M:%S')) }}{% if hb.tick_failures %}{{ _('（连续失败 {n} 次）', n=hb.tick_failures) }}{% endif %}{% endif -%}
 {%- if bars %}{{ _('；分钟线采集') }}{% if bars.last_ok %}{{ _(' 上次成功 {t}', t=bars.last_ok|local('%H:%M')) }}{% endif %}{% if bars.failures %}{{ _('，连续失败 {n} 轮：{e}', n=bars.failures, e=bars.last_error or '') }}{% endif %}{% endif -%}
 {%- endset -%}
+{%- set at = ' · ' ~ (hb.last_tick_at|local('%H:%M')) if hb.last_tick_at else '' -%}
 {%- if mode == "setup" -%}
-  <span class="status-pill" title="{{ _('设置模式：盯盘没在运行，改好设置后启动盯盘') }}"><span class="dot dot-unknown"></span>{{ _('设置模式') }}</span>
+  {{ pill('unknown', _('设置模式'), _('设置模式：盯盘没在运行，改好设置后启动盯盘'), _('设置')) }}
 {%- elif mode == "embedded" or rt.running -%}
   {%- if hb.last_tick_ok is sameas false -%}
-  <span class="status-pill" title="{{ _('上次检测失败，见 tsen run 的日志。') }}{{ detail }}"><span class="dot dot-warn"></span>{{ _('检测出错') }}</span>
+  {{ pill('warn', _('检测出错'), _('上次检测失败，见 tsen run 的日志。') ~ detail, _('检测错')) }}
   {%- elif (bars.failures or 0) >= 3 -%}
-  <span class="status-pill" title="{{ _('分钟线采集出错（盯盘不受影响），见 tsen run 的日志。') }}{{ detail }}"><span class="dot dot-warn"></span>{{ _('采集出错') }}{% if hb.last_tick_at %} · {{ hb.last_tick_at|local('%H:%M') }}{% endif %}</span>
+  {{ pill('warn', _('采集出错') ~ at, _('分钟线采集出错（盯盘不受影响），见 tsen run 的日志。') ~ detail, _('采集错')) }}
   {%- else -%}
-  <span class="status-pill" title="{{ _('tsen run 运行中。') }}{{ detail }}"><span class="dot dot-ok"></span>{{ _('运行中') }}{% if hb.last_tick_at %} · {{ hb.last_tick_at|local('%H:%M') }}{% endif %}</span>
+  {{ pill('ok', _('运行中') ~ at, _('tsen run 运行中。') ~ detail) }}
   {%- endif -%}
 {%- elif hb.at -%}
-  <span class="status-pill" title="{{ _('没有收到 tsen run 的心跳：最后一次是 {t}。现在不检测，数据不会自动更新', t=hb.at|local('%m-%d %H:%M')) }}"><span class="dot dot-bad"></span>{{ _('tsen run 未运行') }}</span>
+  {{ pill('bad', _('tsen run 未运行'), _('没有收到 tsen run 的心跳：最后一次是 {t}。现在不检测，数据不会自动更新', t=hb.at|local('%m-%d %H:%M')), _('没运行')) }}
 {%- else -%}
-  <span class="status-pill" title="{{ _('还没有 tsen run 的运行记录。现在不检测，数据不会自动更新') }}"><span class="dot dot-unknown"></span>{{ _('未运行') }}</span>
+  {{ pill('unknown', _('未运行'), _('还没有 tsen run 的运行记录。现在不检测，数据不会自动更新'), _('没运行')) }}
 {%- endif -%}
 {%- if mode == "preview" %} <span class="badge badge-amber" title="{{ _('正式库的内存副本，改动不保存') }}">{{ _('预览') }}</span>{% endif -%}

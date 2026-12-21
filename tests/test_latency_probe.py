@@ -12,6 +12,7 @@ import pytest
 
 from tickersentinel import latency_probe as lp
 from tickersentinel.market_calendar import MarketCalendar
+from tickersentinel.sources.prices_naver_kr import NaverKrPriceSource
 
 T0 = datetime(2026, 12, 7, 15, 0, tzinfo=UTC)  # 周一 10:00 美东，盘中
 
@@ -37,6 +38,31 @@ def test_epoch_to_utc_by_magnitude():
     assert lp.epoch_to_utc(str(int(s * 1000))) == T0  # Yahoo 推流：毫秒、字符串
     assert lp.epoch_to_utc(int(s * 1_000_000)) == T0
     assert lp.epoch_to_utc(None) is None and lp.epoch_to_utc("x") is None and lp.epoch_to_utc(0) is None
+
+
+def test_epoch_to_utc_accepts_timestamp():
+    ts = lp.epoch_to_utc(pd.Timestamp("2026-12-18 10:09:05", tz="America/New_York"))
+    assert ts == datetime(2026, 12, 18, 15, 9, 5, tzinfo=UTC) and type(ts) is datetime
+    assert lp.epoch_to_utc(T0) == T0
+    assert lp.epoch_to_utc(pd.NaT) is None and lp.epoch_to_utc(float("nan")) is None
+
+
+def test_yahoo_rest_leg_recorded_from_timestamp_metadata(tmp_path, monkeypatch):
+    """yfinance 1.7 的 history_metadata["regularMarketTime"] 是 Timestamp：yahoo_rest 这一路要记得下来（2026-12-18 一条都没有）。"""
+    class FakeTicker:
+        def __init__(self, sym):
+            self.history_metadata = {"regularMarketTime": pd.Timestamp("2026-12-07 09:59:58", tz="America/New_York"),
+                                     "regularMarketPrice": 100.5}
+
+        def history(self, **kw):
+            return pd.DataFrame({"Close": [100.0]}, index=[pd.Timestamp("2026-12-07 09:59", tz="America/New_York")])
+
+    monkeypatch.setattr("yfinance.Ticker", FakeTicker)
+    probe = _probe(tmp_path, ["MU"], Clock(T0))
+    probe._yahoo_rest_one("MU")
+    probe._fh.close()
+    assert [(s.leg, s.segment, s.lag, s.price) for s in probe.samples] == [
+        ("yahoo_bar", "regular", 60.0, 100.0), ("yahoo_rest", "regular", 2.0, 100.5)]
 
 
 def test_yahoo_ws_roundtrip_with_yfinance_decoder():
@@ -141,8 +167,9 @@ async def test_poll_alpaca_records_lag_and_errors(tmp_path):
     assert rows[0].split(",") == lp.CSV_HEADER and len(rows) == 2
 
 
-class FakeNaver:
+class FakeNaver(NaverKrPriceSource):
     def __init__(self, payload, bars):
+        super().__init__(client=httpx.AsyncClient())
         self.payload, self.bars, self.calls = payload, bars, []
 
     async def _get(self, url, params=None):
@@ -173,6 +200,14 @@ async def test_poll_naver_status_venue_and_bars(tmp_path):
     payload["datas"][0].update(marketStatus="CLOSE")  # 都收了：只记报价，不取 K 线
     await probe.poll_naver(naver)
     assert naver.calls == [("000660", "KRX")]
+
+    # 盘后：marketStatus 仍是 OPEN（KRX 盘后市场），K 线要取 NXT 的（2026-12-18 取成了 KRX）
+    clock.t = datetime(2026, 12, 7, 7, 30, tzinfo=UTC)  # 16:30 KST
+    payload["datas"][0].update(marketStatus="OPEN", overMarketPriceInfo={
+        "overMarketStatus": "OPEN", "tradingSessionType": "AFTER_MARKET", "overPrice": "1,001,000"})
+    await probe.poll_naver(naver)
+    assert naver.calls[1:] == [("000660", "NXT")]
+    assert [s.segment for s in probe.samples[-2:]] == ["post", "nxt"]
     probe._fh.close()
 
 

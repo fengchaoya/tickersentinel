@@ -35,11 +35,12 @@ log = logging.getLogger(__name__)
 CALENDAR_KEY = "feishu:calendar_id"
 SHARED_KEY = "feishu:calendar_shared"  # 已经把谁以什么角色加进了哪个日历（避免每次同步都查成员列表）
 ROLE_RANK = {"free_busy_reader": 1, "reader": 2, "writer": 3, "owner": 4}
-KIND_TAGS = {"earnings": "财报", "insider_sale": "拟减持", "lockup_expiry": "解禁", "custom": "日程", "macro": "宏观"}
+KIND_TAGS = {"earnings": "财报", "insider_sale": "拟减持", "lockup_expiry": "解禁", "index_change": "指数调整", "custom": "日程", "macro": "宏观"}
 SOURCE_NAMES = {"config": "手工录入", "sec_6k": "SEC 6-K 公告", "sec_144": "SEC Form 144", "jpx": "东京交易所",
                 "dart_ir": "DART 公告（业绩说明会）", "dart_insider": "DART 公告（内部人交易计划）",
                 "finnhub": "Finnhub", "yfinance": "Yahoo Finance", "fed": "美联储", "bls": "美国劳工统计局（BLS）",
                 "bea": "美国经济分析局（BEA）", "census": "美国人口普查局", "treasury": "美国财政部", "boj": "日本央行",
+                "msci": "MSCI", "sec_424b": "SEC 招股书（424B4）", "spdji": "标普道琼斯指数公司", "index_news": "新闻标题",
                 "calendar_rules": "按交易所日历与惯例推算"}
 FAR_FUTURE_DAYS = 3660
 
@@ -134,6 +135,12 @@ def describe(e: Event, settings: Settings) -> str:
             lines.append("这份计划已撤回")
         if d.get("broker"):
             lines.append(f"经纪商：{d['broker']}")
+    if d.get("rule"):
+        lines.append(f"日期怎么定的：{d['rule']}")
+    if d.get("effective"):
+        lines.append(f"生效日：{d['effective']} 开盘前；被动资金多在前一个交易日收盘前后换仓")
+    for x in d.get("schedule") or []:
+        lines.append(f"· {x}")
     if d.get("note"):
         lines.append(f"备注：{d['note']}")
     if e.url:

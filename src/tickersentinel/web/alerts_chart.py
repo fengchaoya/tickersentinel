@@ -6,7 +6,8 @@
   期货 / 加密货币 = 上一段结束那一刻的分钟价（jobs/monitor.prepare_context 的做法）；篮子由成分算出来（detect/basket.py）。
 - 取不到参照价的，按窗口里第一根 K 线归一，并在 ref_note 里写明。
 
-时间窗口：[max(这一段开始, 异动前 3 小时), min(这一段结束, 异动后 90 分钟, 现在)]；美股盘中段从盘前算起（同一个昨收）。
+时间窗口：[max(这一段开始, 异动前 3 小时；这一波的起点更早时从起点前 15 分钟画起), min(这一段结束, 异动后 90 分钟, 现在)]；美股盘中段从盘前算起（同一个昨收）。
+segments 是窗口里的时段（盘前 / 盘中……，同一个参照价的几段），图顶写名字、中间画竖线；prefix / decimals 是价格的写法（悬停时把涨跌换回价格）。
 返回的时间是 Unix 秒，已经加上本地时区的偏移（图表库按 UTC 显示，加上偏移后看到的就是本地墙上时间）。
 
 分钟线先查本地库（barstore.py，决策 21）：要取的每个代码库里都盖住了这段时间，就直接用库里的（不受 Yahoo 只保留约 30 天的限制），
@@ -28,6 +29,7 @@ from tickersentinel.config import Settings, is_pseudo, is_us_symbol
 from tickersentinel.detect.basket import add_baskets
 from tickersentinel.web import alert_text, i18n
 from tickersentinel.web.i18n import ui_display, ui_label
+from tickersentinel.web.overview_holdings import kind_label, price_format
 from tickersentinel.detect.splits import adjust_splits, split_events
 from tickersentinel.detect.baseline import prev_close_from_daily
 from tickersentinel.detect.clock import Segment
@@ -42,6 +44,7 @@ log = logging.getLogger(__name__)
 
 BEFORE = timedelta(hours=3)
 AFTER = timedelta(minutes=90)
+BEFORE_ANCHOR = timedelta(minutes=15)  # 起点早于异动前 3 小时（全天累计）：从起点前这么久画起，看得到那个高点 / 低点
 SPLIT_LOOKBACK = timedelta(days=2)  # 异动前这么久以内除权的也算进候选（除权日前一晚的夜盘、盘前卡在边界上）
 FETCH_TIMEOUT = 20.0  # 秒：取行情的总超时
 MAX_PEERS = 3
@@ -83,6 +86,12 @@ def _day_start(group: MonitorGroup, seg: Segment) -> datetime:
     return seg.open
 
 
+def anchor_of(alert: Alert) -> datetime | None:
+    """这一波的起点：标题那条触发的，没有时用其他触发的；不早于异动时刻的不算。"""
+    ts = alert.headline.anchor_ts or next((t.anchor_ts for t in alert.triggers if t.anchor_ts is not None), None)
+    return ts if ts is not None and ts < alert.ts else None
+
+
 def plan(settings: Settings, calendar, alert: Alert, now: datetime) -> dict[str, Any]:
     """要画哪些代码、哪段时间：{group, seg, start, end, bench, peers, fetch, baskets, prepost}。"""
     u = settings.universe
@@ -90,7 +99,8 @@ def plan(settings: Settings, calendar, alert: Alert, now: datetime) -> dict[str,
     group = find_group(settings, calendar, sym)
     seg = _segment(group, alert.ts)
     if group is not None and seg is not None:
-        start = max(_day_start(group, seg), alert.ts - BEFORE)
+        anchor = anchor_of(alert)
+        start = max(_day_start(group, seg), min(alert.ts - BEFORE, anchor - BEFORE_ANCHOR if anchor else alert.ts))
         end = min(seg.close, alert.ts + AFTER, now)
         bench = alert.benchmark or group.benchmarks.get(sym) or group.benchmark
         peers = [p for p in group.peers.get(sym, []) if p not in (sym, bench)][:MAX_PEERS]
@@ -167,6 +177,25 @@ def _ref_for(code: str, seg: Segment | None, intraday: dict[str, pd.DataFrame], 
     return None
 
 
+def _segments(p: dict[str, Any], tz) -> list[dict[str, Any]]:
+    """窗口 [start, end] 里的时段：[{label, start, end, regular}]（和点同一种时间）；不在任何时段里时为空。"""
+    seg: Segment | None = p["seg"]
+    if seg is None:
+        return []
+    segs = [seg]
+    if p["start"] < seg.open:  # 从盘前画起（_day_start）
+        try:
+            segs = [g for g in p["group"].clock.segments_on(seg.day) if g.key == seg.key] or segs
+        except Exception:  # 交易日历出问题：只写这一段
+            pass
+    out = []
+    for g in sorted(segs, key=lambda g: g.open):
+        a, b = max(g.open, p["start"]), min(g.close, p["end"])
+        if a < b:
+            out.append({"label": kind_label(g), "start": shift(a, tz), "end": shift(b, tz), "regular": g.kind in ("regular", "exchange")})
+    return out
+
+
 def _snap(times: list[int], t: int) -> int | None:
     """标记要落在已有的 K 线上：取不晚于 t 的最后一根（都晚于 t 时取第一根）。"""
     if not times:
@@ -222,7 +251,8 @@ async def build(settings: Settings, calendar, prices, alert: Alert, now: datetim
     u = settings.universe
     out: dict[str, Any] = {"available": False, "reason": "", "symbol": alert.symbol, "series": [], "marker": None,
                            "anchor_time": None, "window_start": None, "levels": [], "tz_label": tz_abbr(alert.ts, tz),
-                           "ref_label": i18n.t(alert.ref_label), "ref_note": None, "complete": False, "source": None}
+                           "ref_label": i18n.t(alert.ref_label), "ref_note": None, "complete": False, "source": None, "segments": []}
+    out["prefix"], out["decimals"] = ("", 2) if is_pseudo(alert.symbol) else price_format(alert.symbol)
     if prices is None and store is None:
         out["reason"] = i18n.t("没有行情数据源（预览或配置里没有启用），画不了走势")
         return out
@@ -333,7 +363,8 @@ async def build(settings: Settings, calendar, prices, alert: Alert, now: datetim
         if not ref or ref <= 0:
             ref = float(closes.iloc[0])
             notes.append(ui_display(u, code))
-        points = [{"time": shift(t, tz), "value": round((float(v) / ref - 1) * 100, 3)} for t, v in closes.sort_index().items()]
+        # 6 位小数：悬停框的价格由它乘回参照价（首尔的价格上百万韩元，3 位会差出几块钱）
+        points = [{"time": shift(t, tz), "value": round((float(v) / ref - 1) * 100, 6)} for t, v in closes.sort_index().items()]
         points = drop_repeated_hour(points, key=lambda p: p["time"])  # 冬令时切换那一小时
         dedup: dict[int, dict] = {}
         for pt in points:  # 同一分钟只留一根（数据源偶尔重复）
@@ -353,9 +384,10 @@ async def build(settings: Settings, calendar, prices, alert: Alert, now: datetim
     head = alert.headline
     out["marker"] = {"time": _snap(times, shift(alert.ts, tz)), "direction": alert.direction,
                      "text": alert_text.short(head, alert.ref_label)}
-    anchor = head.anchor_ts or next((t.anchor_ts for t in alert.triggers if t.anchor_ts is not None), None)
-    if anchor is not None and anchor < alert.ts:
+    anchor = anchor_of(alert)
+    if anchor is not None and anchor >= p["start"]:
         out["anchor_time"] = _snap(times, shift(anchor, tz))
+    out["anchor_earlier"] = anchor is not None and anchor < p["start"]  # 起点在更早的一段里（不在图上）：底色从左边缘铺起，不标起点
     win = head.window_minutes if head.rule in ("rapid", "idio") else None
     if win:
         ws = _snap(times, shift(alert.ts - timedelta(minutes=int(win)), tz))
@@ -363,6 +395,7 @@ async def build(settings: Settings, calendar, prices, alert: Alert, now: datetim
             out["window_start"] = ws
         out["window_minutes"] = int(win)
     out["levels"] = _levels(settings, alert)
+    out["segments"] = _segments(p, tz)
     if notes:
         out["ref_note"] = i18n.t("{s} 取不到参照价，按窗口里第一根 K 线归一", s=i18n.t("、").join(notes))
     out["available"] = True

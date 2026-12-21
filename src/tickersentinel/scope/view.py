@@ -102,7 +102,7 @@ def describe_scope(settings: Settings) -> str:
         if mc.treasury_auctions:
             parts.append("国债拍卖（" + "、".join(mc.treasury_auctions) + "）")
         parts += [n for flag, n in ((mc.boj, "日本央行"), (mc.korea_exports, "韩国出口"), (mc.opex, "期权到期"),
-                                    (mc.us_market, "美股休市")) if flag]
+                                    (mc.us_market, "美股休市"), (mc.index_rebalance, "指数调仓")) if flag]
         lines.append("**宏观日程**（settings.yaml 的 events.macro）：" + "、".join(parts))
     _, assets, themes = (Path(p) for p in settings.paths)
     lines += ["", "改范围：网页的“持仓”页或 /scope add（加 / 删持仓、板块联动），“灵敏度”页（警报阈值）；"

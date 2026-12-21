@@ -677,6 +677,24 @@ async def test_checks_by_group(make_app, monkeypatch):
         assert (await c.post("/api/settings/checks/basics", headers=write_headers(ctx2))).status_code == 503
 
 
+async def test_checks_in_english(make_app, monkeypatch):
+    """英文界面：体检的标题、说明都是英文（check_text；逐句的覆盖见 test_web_check_text.py）。"""
+    app = make_app(env_text=ENV_TEXT)
+    ctx = app.web_context("embedded")
+
+    async def fake_prices(a):
+        return [checks.Check("p.1", "prices", "bad", "日线 MU", "无数据"), checks.Check("p.2", "prices", "ok", "日线 LITE", "最新收盘 691.19（2026-12-18）")]
+
+    monkeypatch.setitem(checks.CHECKS, "prices", fake_prices)
+    async with client(ctx) as c:
+        c.cookies.set("tsen_lang", "en")
+        rows = (await c.post("/api/settings/checks/prices", headers=write_headers(ctx))).json()["checks"]
+        assert [(r["title"], r["detail"]) for r in rows] == [("Daily bars MU", "no data"), ("Daily bars LITE", "last close 691.19 (2026-12-18)")]
+        c.cookies.set("tsen_lang", "zh")
+        rows = (await c.post("/api/settings/checks/prices", headers=write_headers(ctx))).json()["checks"]
+        assert [r["title"] for r in rows] == ["日线 MU", "日线 LITE"]
+
+
 # ───────── 在 app 里打开、页面、英文 ─────────
 
 
@@ -756,7 +774,8 @@ async def test_settings_page_skeleton_and_assets(standalone):
     assert re.search(r'id="st-savebar"[^>]*\bhidden\b', html)
     assert re.search(r'id="restart-banner"[^>]*\bhidden\b', html) and re.search(r'id="restart-overlay"[^>]*\bhidden\b', html)
     assert 'data-readonly="0"' in html and 'href="/settings#pending"' in html
-    assert 'class="tab active" aria-current="page">设置</a>' in html
+    assert re.search(r'href="/settings" class="tab active" aria-current="page"><svg.*?</svg>设置</a>', html)
+    assert html.count('aria-current="page"') == 1
     # 预览模式：页面只读，横幅不提示重启
     async with client(make("preview")) as c:
         html = (await c.get("/settings")).text

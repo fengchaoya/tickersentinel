@@ -149,6 +149,7 @@ def settings(tmp_path) -> Settings:
     s.notify.provider = "console"
     s.notify.console_log_path = None
     s.events.macro.enabled = False  # 宏观日程的来源会联网；测试全部离线，需要时在测试里单独打开并替换来源
+    s.events.sources.sec_lockup = s.events.sources.index_changes = False  # 同上（tests/test_lockup_index.py 里打开）
     s.macro.fed_odds.enabled = False  # 议息概率要联网（纽约联储、Kalshi、美联储日程页）；tests/test_fed_odds.py 里换成假的再打开
     s.briefs.weekly.linkage_check = False  # 联动体检会查 Yahoo 的相似股票（联网）
     return s

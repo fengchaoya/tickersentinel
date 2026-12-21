@@ -203,8 +203,6 @@ struct ServiceStatusTests {
         #expect(!ServiceState.starting.showsWeb)
         #expect(ServiceState.crashing(exitCode: 1).serviceActive)
         #expect(!ServiceState.stopped.serviceActive)
-        #expect(ServiceState.running.tone == .green)
-        #expect(ServiceState.configError("x").tone == .red)
         let keys = ServiceState.allExamples.map(\.key)
         #expect(Set(keys).count == keys.count)
         #expect(Set(ServiceState.allExamples.map(\.title)).count == keys.count)

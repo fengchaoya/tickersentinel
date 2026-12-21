@@ -1,17 +1,208 @@
-/* 总览页：对话 / 消息流、宏观看板、今明日程、今日异动。颜色只用 app.css 的变量（浅色 / 深色、红涨 / 绿涨自动切换）。 */
+/* 总览页：标题行、持仓列表、接下来一周、宏观一条，右侧抽屉（对话 / 消息流）。走势图（.oc-*）和原因块（.ov-why）在 quiet.css，和异动、简报详情共用。
+   不用卡片边框，靠留白和细线分区。颜色只用 app.css 的变量（浅色 / 深色、红涨 / 绿涨自动切换）。
+   中间两栏的排法看 .ov 自己的宽度（container query）：抽屉停靠时主区会变窄，和窗口宽度对不上。 */
 
-.ov-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(470px, 0.85fr); gap: 16px; align-items: start; margin-top: 16px; }
-.ov-side { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
-@media (max-width: 1120px) {
-  /* 窄屏一列：宏观、日程、今日异动放在消息流前面（一眼能看到的先看），两张并排 */
-  .ov-grid { grid-template-columns: minmax(0, 1fr); }
-  .ov-side { order: -1; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; align-items: start; }
-  .ov-side > .card:first-child { grid-row: span 2; }
+.page-overview { background: var(--panel); --drawer-w: 420px; }
+.page-overview .container { max-width: 1560px; padding: 0; }
+.ov { container: ov / inline-size; display: flex; flex-direction: column; min-height: calc(100vh - var(--topbar-h)); }
+
+/* ── 标题行 ── */
+.ov-head { display: flex; align-items: center; gap: 12px; padding: 18px 28px 16px; min-width: 0; }
+.ov-head h1 { font-size: 22px; line-height: 1.25; font-weight: 700; letter-spacing: -0.2px; white-space: nowrap; }
+.ov-sub { flex: 1; min-width: 0; font-size: 13px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  font-variant-numeric: tabular-nums; padding-top: 4px; }
+.ov-ask { display: flex; align-items: center; flex: 0 1 300px; min-width: 130px; height: 34px; padding: 0 5px 0 15px; border-radius: 17px;
+  background: var(--panel-2); transition: box-shadow .12s; }
+.ov-ask:focus-within { box-shadow: 0 0 0 2px var(--accent); }
+.ov-ask input[type="text"] { flex: 1; min-width: 0; min-height: 0; height: 100%; padding: 0; border: 0; border-radius: 0; background: none; outline: 0; font-size: 13px; }
+.ov-ask input::placeholder { color: var(--muted); opacity: 1; }
+.ov-ask button { flex: none; display: grid; place-items: center; width: 24px; height: 24px; padding: 0; border: 0; border-radius: 50%;
+  background: var(--accent); cursor: pointer; }
+.ov-ask button svg, .ov-x svg { fill: none; stroke: currentColor; stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; }
+.ov-ask button { color: var(--on-accent); }
+.ov-ask button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.ov-feedbtn { flex: none; display: inline-flex; align-items: center; height: 34px; padding: 0 14px; border: 0; border-radius: 17px;
+  background: var(--panel-2); color: var(--text); font: 500 13px var(--font); cursor: pointer; }
+.ov-feedbtn:hover { background: var(--panel-3); }
+.ov-feedbtn[aria-expanded="true"] { background: var(--accent-soft); color: var(--accent); }
+.ov-feedbtn:focus-visible, .ov-row:focus-visible, .ov-x:focus-visible, .ov-tab:focus-visible, .ov-chips button:focus-visible, .ov a:focus-visible {
+  outline: 2px solid var(--accent); outline-offset: 1px; }
+
+/* ── 中间两栏：左列表 + 日程，右走势 + 原因 ── */
+.ov-mid { display: grid; grid-template-columns: 304px minmax(0, 1fr); grid-template-rows: auto 1fr; gap: 0 28px; padding: 0 28px 0 16px; }
+.ov-list { grid-area: 1 / 1; min-width: 0; }
+.ov-det { grid-area: 1 / 2 / span 2 / auto; min-width: 0; display: flex; flex-direction: column; padding-top: 4px; }
+.ov-more { grid-area: 2 / 1; min-width: 0; padding: 0 12px; display: flex; flex-direction: column; }
+.ov-week { padding-top: 22px; }
+.ov-h { display: flex; align-items: baseline; gap: 8px; margin-bottom: 7px; }
+.ov-h h2 { font-size: 13px; font-weight: 600; }
+.ov-h a { margin-left: auto; font-size: 12.5px; white-space: nowrap; }
+.ov-none { padding: 6px 0; font-size: 13px; line-height: 1.7; color: var(--muted); overflow-wrap: anywhere; }
+.ov-list .ov-none { padding: 10px 12px; }
+.ov-none .btn { margin-top: 8px; }
+
+/* 持仓列表：三列（名称 | 小走势 | 价格）由 .ov-hb 定、每行 subgrid 对齐——价格长的（$962,400,000.00）把整列撑宽，不溢出 */
+.ov-hb { display: grid; grid-template-columns: minmax(0, 1fr) var(--ov-sw, 56px) minmax(90px, max-content); }
+.ov-hb > * { grid-column: 1 / -1; }
+.ov-skel { display: flex; flex-direction: column; gap: 10px; padding: 8px 12px; }
+.ov-skel .skeleton { height: 46px; }
+.ov-row { display: grid; grid-template-columns: subgrid; gap: 10px; align-items: center; width: 100%; padding: 9px 12px;
+  border: 0; border-radius: 12px; background: none; color: var(--text); font: inherit; text-align: left; cursor: pointer; }
+.ov-row:hover { background: var(--panel-2); }
+.ov-row.on { background: var(--panel-2); box-shadow: inset 0 0 0 1px var(--border-strong); }  /* 底色不能更深：涨跌数字对它要 ≥ 4.5:1 */
+.ov-rn, .ov-rp { min-width: 0; }
+.ov-row b { display: block; font-size: 15px; font-weight: 600; line-height: 1.35; }
+.ov-row small { display: block; font-size: 12px; line-height: 1.5; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ov-rn small { display: flex; }
+.ov-nm { min-width: 0; overflow: hidden; text-overflow: ellipsis; }  /* 放不下时省略名称，不省略“N 条” */
+.ov-ct { flex: none; white-space: pre; }
+.ov-row.on .ov-rn small, .ov-row.on .ov-rx { color: var(--text-2); }
+.ov-rp { text-align: right; font-variant-numeric: tabular-nums; }
+.ov-rp b { font-weight: 500; white-space: nowrap; }
+.ov-rp small { font-size: 13px; font-weight: 600; }
+.ov-rp i { font-style: normal; }
+.ov-rp i.up { color: var(--up); }
+.ov-rp i.down { color: var(--down); }
+.ov-rp .ov-rc.has-tag { font-size: 12px; }  /* 涨跌前有时段名：和下一行小字一样大，英文窄列放得下 */
+.ov-rp .ov-rl { font-weight: 400; color: var(--muted); }  /* 大字是盘后 / 夜盘 / 盘前的价时，涨跌前写时段 */
+.ov-rp .ov-rx { font-size: 12px; font-weight: 400; overflow: visible; }
+html[lang="en"] .ov-hb { --ov-sw: 48px; }  /* “After-hours -0.3%” 比中文长 */
+html[lang="en"] .ov-row { gap: 8px; }
+.ov-row svg { max-width: 100%; }
+.ov-rp .ov-rc.is-old i { color: var(--muted); }
+.ov-row.is-stale .ov-rp b, .ov-row.is-stale .ov-sp { opacity: 0.55; }
+.ov-sp { display: block; line-height: 0; }
+.ov-sp svg { display: block; overflow: visible; }
+.ov-sp .ln { fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linejoin: round; stroke-linecap: round; }
+.ov-sp .bl { stroke: var(--muted); stroke-dasharray: 2 3; opacity: 0.6; }
+
+/* 也动了 */
+#ov-others:not(:empty) { padding-top: 20px; }
+.ov-oth { list-style: none; margin: 0; padding: 0; }
+.ov-oth a { display: grid; grid-template-columns: 12px auto minmax(0, 1fr) auto; gap: 7px; align-items: baseline; padding: 4px 8px; margin: 0 -8px; border-radius: 7px;
+  font-size: 13px; color: var(--text); }
+.ov-oth a:hover { background: var(--panel-2); text-decoration: none; }
+.ov-oth a > span:first-child { font-size: 10px; }
+.ov-on { font-weight: 500; white-space: nowrap; max-width: 130px; overflow: hidden; text-overflow: ellipsis; }
+.ov-on small, .ov-ow, .ov-oth time { font-size: 12px; font-weight: 400; color: var(--muted); }
+.ov-ow { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* 接下来一周 */
+.ev-list { list-style: none; margin: 0; padding: 0; }
+.ev-row { display: grid; grid-template-columns: 70px 38px minmax(0, 1fr); gap: 8px; align-items: baseline; padding: 3px 0; font-size: 13px; line-height: 1.5; }
+.ev-day, .ev-time { color: var(--muted); white-space: nowrap; }
+.ev-main { min-width: 0; overflow-wrap: anywhere; }
+.ev-title { color: var(--text); }
+a.ev-title:hover { color: var(--accent); }
+.ev-tag { font-size: 12px; color: var(--muted); white-space: nowrap; }
+.ev-tag::before { content: "· "; }
+.ev-tag.is-hold { color: var(--accent); }
+
+/* ── 选中的那一只 ── */
+.ov-det.is-empty { display: none; }
+.ov-dh { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
+.ov-dh h2 { font-size: 15px; font-weight: 600; white-space: nowrap; }
+.ov-dh .muted { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ov-px { display: flex; align-items: baseline; flex-wrap: wrap; gap: 0 12px; margin-top: 1px; min-height: 44px; font-variant-numeric: tabular-nums; }
+.ov-px b { font-size: 38px; line-height: 1.15; font-weight: 600; letter-spacing: -0.8px; }
+.ov-chg { font-size: 18px; font-weight: 600; }
+.ov-chl { font-size: 13px; color: var(--muted); }
+.ov-ext { min-height: 20px; font-size: 13px; line-height: 20px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.ov-ext b { font-weight: 500; color: var(--text-2); }
+.ov-plot { position: relative; flex: none; height: clamp(260px, calc(100vh - 500px), 440px);  /* 高度只看窗口：换一只、换一条异动时不跳 */
+  margin: 8px 0 10px; }
+.ov-plot-skel { position: absolute; inset: 24px 0; border-radius: 12px; opacity: 0.6; }
+
+/* ── 底部：宏观 ── */
+.ov-bot { margin: auto 28px 0; padding: 26px 0 20px; }
+.ov-bot > .ov-h { padding-top: 14px; border-top: 1px solid var(--border); margin-bottom: 10px; align-items: center; }
+.mq-strip { display: grid; gap: 12px 16px;
+  /* 一行最多 --cols 个，每个至少 104px：放不下时自动折行 */
+  grid-template-columns: repeat(auto-fit, minmax(max(104px, (100% - (var(--cols, 8) - 1) * 16px) / var(--cols, 8)), 1fr)); }
+.mq-skel { height: 52px; }
+.mq { display: block; min-width: 0; font-size: 12px; line-height: 1.45; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; border-radius: 4px; }
+.mq:hover { text-decoration: none; }
+.mq:hover .mq-n { color: var(--accent); }
+.mq-n { display: block; overflow: hidden; text-overflow: ellipsis; }
+.mq b { display: block; font-size: 15px; line-height: 1.5; font-weight: 500; color: var(--text); }
+.mq-c { font-weight: 600; }
+.mq-c.up { color: var(--up); }
+.mq-c.down { color: var(--down); }
+.mq small { font-size: 12px; }
+.mq-line { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 20px; margin-top: 14px; font-size: 13px; }
+.mq-fed { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 14px; color: var(--text); border-radius: 4px; }
+.mq-fed b { font-weight: 600; }
+.mq-fed:hover { text-decoration: none; }
+.mq-fed:hover > .muted:first-child { color: var(--accent); }
+.mq-at, .ov-foot { font-size: 12px; font-variant-numeric: tabular-nums; }
+.mq-retry { margin-left: 8px; }
+.ov-foot { margin-top: 12px; color: var(--muted); }
+
+/* ── 主区变窄（抽屉停靠、小窗口） ── */
+@container ov (max-width: 840px) {
+  .ov-head { padding: 16px 20px 12px; }
+  .ov-mid { grid-template-columns: 240px minmax(0, 1fr); gap: 0 20px; padding: 0 20px 0 8px; }
+  .ov-hb { grid-template-columns: minmax(0, 1fr) minmax(90px, max-content); }
+  .ov-sp { display: none; }
+  .ov-ow { display: none; }
+  .ov-oth a { grid-template-columns: 12px minmax(0, 1fr) auto; }
+  .ov-bot { margin: auto 20px 0; }
+  .ov-px b { font-size: 32px; }
+  /* 日程：日期和时间一行，标题另起一行 */
+  .ev-row { grid-template-columns: auto minmax(0, 1fr); gap: 0 8px; padding: 4px 0; }
+  .ev-row.is-same .ev-day { display: none; }
+  .ev-main { grid-column: 1 / -1; }
 }
-@media (max-width: 640px) {
-  .ov-side { grid-template-columns: minmax(0, 1fr); }
-  .ov-side > .card:first-child { grid-row: auto; }
+@container ov (max-width: 640px) {
+  .ov-head { flex-wrap: wrap; padding: 14px 16px 10px; gap: 8px 10px; }
+  .ov-ask { order: 1; flex: 1 1 100%; }
+  .ov-mid { grid-template-columns: minmax(0, 1fr); grid-template-rows: none; gap: 0; padding: 0 16px; }
+  .ov-list, .ov-det, .ov-more { grid-area: auto; }
+  .ov-list { margin: 0 -8px; }
+  .ov-hb { grid-template-columns: minmax(0, 1fr) var(--ov-sw, 56px) minmax(90px, max-content); }
+  .ov-row { padding: 9px 8px; }
+  .ov-sp { display: block; }
+  .ov-det { margin-top: 12px; padding-top: 14px; border-top: 1px solid var(--border); }
+  .ov-plot { height: 280px; }
+  .ov-more { padding: 0; }
+  .ov-bot { margin: 0 16px; }
+  .ov-why { padding: 13px 14px 14px; }
+  .ov-ow { display: block; }
+  .ov-oth a { grid-template-columns: 12px auto minmax(0, 1fr) auto; }
+  .ev-row { grid-template-columns: 70px 38px minmax(0, 1fr); padding: 3px 0; }
+  .ev-row.is-same .ev-day { display: block; }
+  .ev-main { grid-column: auto; }
 }
+
+/* ── 右侧抽屉：对话 | 消息流 ── */
+.ov-drawer { position: fixed; top: var(--topbar-h); right: 0; bottom: 0; z-index: 25; width: min(var(--drawer-w), 100vw); display: flex; flex-direction: column;
+  background: var(--panel); border-left: 1px solid var(--border); box-shadow: -10px 0 36px rgba(0, 0, 0, 0.14); animation: ov-in .18s ease-out; }
+.ov-drawer[hidden] { display: none; }
+@keyframes ov-in { from { transform: translateX(24px); opacity: 0; } to { transform: none; opacity: 1; } }
+@media (min-width: 1360px) {  /* 停靠：主区让出宽度 */
+  .ov-drawer { box-shadow: none; animation: none; }
+  body.ov-open .shell-main { padding-right: var(--drawer-w); }
+}
+/* 抽屉开着时提示条挪开，不盖住最底下的输入框和“发送”：放到抽屉左边；窄到左边放不下时放到输入框上方 */
+body.ov-open .toast { right: calc(var(--drawer-w) + 20px); }
+@media (max-width: 760px) { body.ov-open .toast { right: 20px; bottom: 100px; } }
+.ov-tabs { display: flex; align-items: center; gap: 10px; padding: 8px 10px 0 12px; border-bottom: 1px solid var(--border); flex: none; }
+.ov-tablist { display: flex; gap: 2px; }
+.ov-tab { position: relative; padding: 8px 12px 10px; font: inherit; font-size: 14px; font-weight: 600; color: var(--muted);
+  background: none; border: 0; border-bottom: 2px solid transparent; margin-bottom: -1px; cursor: pointer; }
+.ov-tab:hover { color: var(--text); }
+.ov-tab.on { color: var(--text); border-bottom-color: var(--accent); }
+.ov-tabs .ov-live { margin-left: auto; }
+.ov-x { display: grid; place-items: center; width: 28px; height: 28px; padding: 0; border: 0; border-radius: 50%; background: none; color: var(--muted); cursor: pointer; }
+.ov-x svg { stroke-width: 1.6; }
+.ov-x:hover { background: var(--panel-2); color: var(--text); }
+.ov-pane { flex: 1; min-height: 0; }
+.ov-pane[hidden] { display: none; }
+#tab-feed { overflow-y: auto; overscroll-behavior: contain; }
+.ov-unread { display: inline-block; min-width: 18px; height: 18px; padding: 0 5px; margin-left: 6px; border-radius: 9px;
+  font-size: 11.5px; line-height: 18px; text-align: center; font-weight: 600; color: var(--text-2); background: var(--panel-2); }
+.ov-unread.alert { color: var(--on-accent); background: var(--accent); }
+.ov-unread[hidden] { display: none; }
 
 /* ── 实时指示 ── */
 .ov-live { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
@@ -40,7 +231,7 @@
 .fc-failed { background: color-mix(in srgb, var(--red-soft) 40%, transparent); }
 .fc-main { min-width: 0; }
 .fc-h { display: flex; align-items: center; gap: 8px; margin-bottom: 2px; }
-.fc-kind { font-size: 11.5px; color: var(--muted); font-weight: 500; }
+.fc-kind { font-size: 12px; color: var(--muted); font-weight: 500; }
 .fc-meta { margin-left: auto; display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); white-space: nowrap; }
 .fc-time { font-variant-numeric: tabular-nums; }
 .fc-title { font-weight: 600; color: var(--text); font-size: 14px; line-height: 1.45; overflow-wrap: anywhere; }
@@ -74,7 +265,7 @@ details > summary::-webkit-details-marker { display: none; }
 .fc-reply { border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--panel-2); }
 .fc-reply > summary { display: flex; align-items: center; gap: 8px; padding: 7px 28px 7px 10px; position: relative; font-size: 13px; }
 .fc-reply > summary::after { top: 6px; right: 10px; }
-.fc-rtag { flex: none; font-size: 11px; font-weight: 600; padding: 2px 6px; border-radius: 4px; background: var(--purple-soft); color: var(--purple); }
+.fc-rtag { flex: none; font-size: 12px; font-weight: 600; padding: 2px 6px; border-radius: 4px; background: var(--purple-soft); color: var(--purple); }
 .fc-reply-alert .fc-rtag { background: var(--panel-3); color: var(--text-2); }
 .fc-reply-alert .fc-rtag.up { color: var(--up); background: var(--up-soft); }
 .fc-reply-alert .fc-rtag.down { color: var(--down); background: var(--down-soft); }
@@ -95,93 +286,17 @@ details > summary::-webkit-details-marker { display: none; }
 .feed-more, .feed-end { text-align: center; padding: 12px; border-top: 1px solid var(--border); }
 .feed-empty { padding: 48px 16px; line-height: 1.8; }
 
-/* ── 宏观看板 ── */
-.ov-macro { padding-top: 8px; }
-.mq-skel { display: flex; flex-direction: column; gap: 8px; padding: 4px 0; }
-.mq-group { margin-bottom: 10px; }
-.mq-gname { font-size: 11.5px; color: var(--muted); font-weight: 500; margin: 4px 0 2px; letter-spacing: 0.2px; }
-/* 所有分组同一套固定列宽（_macro.html 的 colgroup）：名称 | 走势线 | 数值 | 口径 | 涨跌 | 1h，上下对齐 */
-table.mq { width: 100%; border-collapse: collapse; font-size: 13px; table-layout: fixed; }
-table.mq col.c-name { width: 98px; }
-table.mq col.c-spark { width: 76px; }
-table.mq col.c-lbl { width: 72px; }
-table.mq col.c-chg { width: 64px; }
-table.mq col.c-1h { width: 68px; }
-table.mq td { padding: 3px 0; border-bottom: 1px dashed var(--border); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-table.mq tr:last-child td { border-bottom: 0; }
-.mq-name { color: var(--text-2); }
-td.mq-val { text-align: right; font-weight: 600; color: var(--text); }
-td.mq-lbl { text-align: right; font-size: 10.5px; color: var(--muted); padding-right: 4px !important; }
-td.mq-chg { text-align: right; font-weight: 500; }
-td.mq-1h { text-align: right; font-size: 11.5px; opacity: 0.75; }
-.mq-curve { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 13px; }
-.mq-fed { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 4px; font-size: 13px; color: var(--text); }
-.mq-fed:hover { text-decoration: none; background: var(--panel-2); border-radius: var(--radius-sm); }
-.mq-theme { padding-top: 6px; border-top: 1px solid var(--border); }
-.mq-foot { font-size: 11.5px; color: var(--muted); line-height: 1.6; margin-top: 4px; }
-.mq-retry { margin-top: 10px; }
-/* 整行点进 /macro：名称上的链接用 ::after 铺满它所在的表格行（tr.mq-row 是定位的祖先）。
-   选择器限定在 tr.mq-row 里：放到别处时 ::after 会一路找到 body、铺满整页，盖住页面上别的按钮（2026-11-07“对话”跳到宏观页的 bug） */
-table.mq tr.mq-row { position: relative; }
-table.mq tr.mq-row:hover td { background: var(--panel-2); }
-.mq-link { color: inherit; }
-.mq-link:hover { text-decoration: none; }
-table.mq tr.mq-row .mq-link::after { content: ""; position: absolute; inset: 0; }
-td.mq-spark { padding: 0 6px !important; line-height: 0; vertical-align: middle; }
-/* 走势线用中性色：线是最近 24 小时，旁边的涨跌是较昨收 / 较美股收盘，两者方向可能相反，同色会误导 */
-td.mq-spark svg { display: block; color: var(--muted); }
-
-/* ── 今明日程 ── */
-.ov-events { padding-top: 8px; }
-.ev-day + .ev-day { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--border); }
-.ev-dname { font-size: 12.5px; font-weight: 600; margin-bottom: 4px; }
-.ev-list { list-style: none; margin: 0; padding: 0; }
-.ev-row { display: grid; grid-template-columns: 74px minmax(0, 1fr); gap: 8px; padding: 4px 0; font-size: 13px; align-items: baseline; }
-.ev-time { color: var(--text-2); white-space: nowrap; }
-.ev-time small { color: var(--muted); font-size: 10.5px; }
-.ev-main { min-width: 0; display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 6px; }
-.ev-title { color: var(--text); overflow-wrap: anywhere; }
-a.ev-title:hover { color: var(--accent); }
-.ev-none { padding: 2px 0 4px; }
-
-/* ── 今日异动 ── */
-.ta-list { list-style: none; margin: 0; padding: 0; }
-.ta-list li + li { border-top: 1px solid var(--border); }
-.ta-row { display: grid; grid-template-columns: 16px minmax(0, 1fr) auto auto 42px; gap: 8px; align-items: center; padding: 9px 16px;
-  color: var(--text); font-size: 13px; }
-.ta-row:hover { background: var(--panel-2); text-decoration: none; }
-.ta-dir { font-size: 11px; }
-.ta-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
-.ta-count { font-size: 11.5px; color: var(--muted); background: var(--panel-2); border-radius: 999px; padding: 1px 7px; }
-.ta-move { font-weight: 600; text-align: right; min-width: 64px; }
-.ta-time { text-align: right; font-size: 12px; }
-.ta-foot { padding: 8px 16px; border-top: 1px solid var(--border); }
-
-/* ── 左边的大面板：对话 | 消息流两个选项卡，占满一屏高度，各自在框里滚动（不随消息累积把整页往下拉）── */
-.ov-main { display: flex; flex-direction: column; height: calc(100vh - 140px); min-height: 520px; overflow: hidden; }
-.ov-tabs { display: flex; align-items: center; gap: 4px; padding: 8px 12px 0; border-bottom: 1px solid var(--border); flex: none; }
-.ov-tab { position: relative; padding: 8px 14px 10px; font: inherit; font-size: 14px; font-weight: 600; color: var(--muted);
-  background: none; border: 0; border-bottom: 2px solid transparent; margin-bottom: -1px; cursor: pointer; }
-.ov-tab:hover { color: var(--text); }
-.ov-tab.on { color: var(--text); border-bottom-color: var(--accent); }
-.ov-tabs .actions { margin-left: auto; }
-.ov-unread { display: inline-block; min-width: 18px; height: 18px; padding: 0 5px; margin-left: 6px; border-radius: 9px;
-  font-size: 11px; line-height: 18px; text-align: center; font-weight: 600; color: var(--text-2); background: var(--panel-2); }
-.ov-unread.alert { color: var(--on-accent); background: var(--accent); }
-.ov-unread[hidden] { display: none; }
-.ov-pane { flex: 1; min-height: 0; }
-.ov-pane[hidden] { display: none; }
-#tab-feed { overflow-y: auto; overscroll-behavior: contain; }
 /* 消息卡片上的“问一下” */
-.fc-ask { margin-left: 4px; padding: 1px 8px; font: inherit; font-size: 11.5px; color: var(--accent); background: none;
+.fc-ask { margin-left: 4px; padding: 1px 8px; font: inherit; font-size: 12px; color: var(--accent); background: none;
   border: 1px solid color-mix(in srgb, var(--accent) 35%, transparent); border-radius: 10px; cursor: pointer; }
 .fc-ask:hover { background: color-mix(in srgb, var(--accent) 10%, transparent); }
 
 /* ── 对话选项卡（网页提问）── */
-.ov-chat { display: flex; flex-direction: column; padding: 12px 16px; }
+.ov-chat { display: flex; flex-direction: column; padding: 14px 16px 16px; }
+.ov-chat[hidden] { display: none; }
 .chat-log { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 10px; overflow-y: auto; overscroll-behavior: contain; }
 .chat-log:not(:empty) { margin-bottom: 10px; }
-.chat-msg { max-width: 88%; padding: 8px 12px; border-radius: var(--radius-sm); font-size: 13.5px; line-height: 1.6;
+.chat-msg { max-width: 92%; padding: 8px 12px; border-radius: var(--radius-sm); font-size: 13.5px; line-height: 1.6;
   overflow-wrap: anywhere; }
 .chat-user { align-self: flex-end; background: color-mix(in srgb, var(--accent) 12%, var(--panel)); white-space: pre-wrap; }
 .chat-assistant { align-self: flex-start; background: var(--panel-2); }
@@ -192,7 +307,7 @@ a.ev-title:hover { color: var(--accent); }
 .chat-err { color: var(--text); background: color-mix(in srgb, var(--amber) 10%, var(--panel)); }
 .chat-note { padding: 4px 0; }
 .chat-form { display: flex; gap: 8px; align-items: flex-end; }
-.chat-form textarea { flex: 1; min-height: 36px; max-height: 160px; resize: none; padding: 8px 10px; font: inherit; font-size: 13.5px;
+.chat-form textarea { flex: 1; min-height: 36px; max-height: 160px; overflow-y: hidden; resize: none; padding: 8px 10px; font: inherit; font-size: 13.5px;
   line-height: 1.5; color: var(--text); background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius-sm); }
 .chat-form textarea:focus { outline: 2px solid color-mix(in srgb, var(--accent) 40%, transparent); outline-offset: 0; border-color: var(--accent); }
 .chat-form .btn { height: 36px; }
@@ -204,3 +319,4 @@ a.ev-title:hover { color: var(--accent); }
 .chat-ctx-t { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chat-ctx-x { flex: none; border: 0; background: none; color: var(--muted); font-size: 16px; line-height: 1; cursor: pointer; }
 .chat-quote { font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+@media print { .ov-drawer, .ov-ask, .ov-feedbtn { display: none; } }

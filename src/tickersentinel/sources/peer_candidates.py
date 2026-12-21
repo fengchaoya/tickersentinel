@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from dataclasses import dataclass
+from datetime import UTC, date, datetime
 
 import httpx
 
@@ -37,6 +38,17 @@ class Profile:
     sector: str = ""
     industry: str = ""
     industry_key: str = ""
+    first_trade: date | None = None  # 首个交易日（只有批量报价带）：认出刚上市的股票
+
+
+def _first_trade(ms: object) -> date | None:
+    """firstTradeDateMilliseconds（首个交易日开盘的毫秒时间戳，早年的是负数）→ 日期；没有或不像数字时 None。"""
+    if isinstance(ms, bool) or not isinstance(ms, (int, float)):
+        return None
+    try:
+        return datetime.fromtimestamp(ms / 1000, UTC).date()
+    except (OverflowError, OSError, ValueError):
+        return None
 
 
 def _quotes_sync(symbols: list[str], timeout: float) -> dict[str, Profile]:
@@ -53,7 +65,8 @@ def _quotes_sync(symbols: list[str], timeout: float) -> dict[str, Profile]:
             if sym:
                 out[sym] = Profile(sym, q.get("longName") or q.get("shortName") or sym,
                                    exchange=q.get("fullExchangeName") or q.get("exchange") or "",
-                                   quote_type=q.get("quoteType") or "")
+                                   quote_type=q.get("quoteType") or "",
+                                   first_trade=_first_trade(q.get("firstTradeDateMilliseconds")))
     return out
 
 

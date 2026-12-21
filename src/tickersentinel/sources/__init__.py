@@ -23,6 +23,7 @@ __all__ = [
 ]
 
 DART_CORP_CODES_FILE = "dart_corp_codes.json"  # 代码表缓存：放在正式库所在的 data 目录
+SEC_LOCKUPS_FILE = "sec_lockups.json"  # 招股书解禁表的解析结果，同一个目录
 _dart_key_warned = False
 
 
@@ -158,8 +159,8 @@ def build_news_sources(settings: Settings, sec: "SecEdgarFilings | None" = None,
 
 
 def build_event_sources(settings: Settings, sec: "SecEdgarFilings | None" = None,
-                        dart: "DartClient | None" = None) -> list[EventSource]:
-    """事件来源（财报日、内部人拟减持、宏观日程……）。缺 key 或未启用的来源跳过。"""
+                        dart: "DartClient | None" = None, *, read_only: bool = False) -> list[EventSource]:
+    """事件来源（财报日、内部人拟减持、宏观日程……）。缺 key 或未启用的来源跳过。read_only（预览模式）：不写缓存文件。"""
     from tickersentinel.sources.events_earnings import JPXEarningsCalendar, YFinanceEarnings
     from tickersentinel.sources.events_sec import Earnings6KEvents, Form144Events
     from tickersentinel.sources.news_finnhub import FinnhubSource
@@ -189,6 +190,21 @@ def build_event_sources(settings: Settings, sec: "SecEdgarFilings | None" = None
             insider = DartInsiderEvents(dart, names)
             insider.rescope(settings.universe)  # 只看持仓（两种持仓写法下都含首尔主上市）
             out.append(insider)
+    if sec is not None and ev.sources.sec_lockup:
+        from tickersentinel.sources.events_lockup import LockupEvents
+
+        lockup = LockupEvents(sec, names, cache_path=dart_cache_path(settings).with_name(SEC_LOCKUPS_FILE), read_only=read_only)
+        lockup.rescope(settings.universe)
+        out.append(lockup)
+    if ev.sources.index_changes:
+        from tickersentinel.sources.events_index import IndexNewsEvents, SPDJIEvents
+
+        index_sources: list[EventSource] = [SPDJIEvents(names, timeout)]
+        if settings.sources.news.google_news_rss.enabled:
+            index_sources.append(IndexNewsEvents(names, {}, timeout))
+        for src in index_sources:
+            src.rescope(settings.universe)
+        out += index_sources
     key = settings.secrets.get("finnhub_api_key")
     if key:
         out.append(FinnhubSource(key, timeout, names=names))

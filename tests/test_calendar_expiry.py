@@ -1,10 +1,13 @@
 """交易日历到期：exchange_calendars 的日历有收录范围（多数交易所到“构造当天 + 1 年”，XSHG 4.13.2 只到 2026-12-31）。
 越界时 MarketCalendar 先试着往后延，延不了抛 CalendarExpired；盯盘时只停那一组并提醒一次，其他组照常检测、推送。"""
 
+import threading
+import time
 from datetime import date, timedelta
 
 import pytest
 
+from tickersentinel import market_calendar
 from tickersentinel.jobs.monitor import MonitorGroup
 from tickersentinel.market_calendar import CalendarExpired, MarketCalendar
 
@@ -95,3 +98,31 @@ def test_calendar_warnings_before_expiry(calendar, settings):
     (w,) = mon.calendar_warnings(xshg.last_day + timedelta(days=1))
     assert "已经到期" in w
     assert all("XNYS" not in x for x in mon.calendar_warnings(date(2026, 11, 21)))  # 能往后延的日历不提醒
+
+
+def test_calendars_are_built_one_at_a_time(monkeypatch):
+    """exchange_calendars 算韩国节假日时改全局状态：网页的几个线程同时建日历会抛“Length of values…”，所以构造要排队。"""
+    real, inside, most = market_calendar.xcals.get_calendar, [], []
+
+    def slow(*a, **k):
+        inside.append(1)
+        most.append(len(inside))
+        time.sleep(0.02)
+        inside.pop()
+        return real("XNYS")
+
+    monkeypatch.setattr(market_calendar.xcals, "get_calendar", slow)
+    threads = [threading.Thread(target=MarketCalendar, args=("XKRX",)) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(most) == 4 and max(most) == 1
+
+
+def test_calendars_are_only_built_through_the_lock():
+    from pathlib import Path
+
+    root = Path(market_calendar.__file__).parent
+    users = [p.name for p in root.rglob("*.py") if "xcals.get_calendar(" in p.read_text(encoding="utf-8")]
+    assert users == ["market_calendar.py"]

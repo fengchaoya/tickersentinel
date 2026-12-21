@@ -41,6 +41,7 @@ from fastapi.responses import JSONResponse
 
 from tickersentinel.secrets_store import EnvError, EnvFile
 from tickersentinel.settings_store import SettingsError
+from tickersentinel.web import check_text
 from tickersentinel.web import settings_data as sd
 from tickersentinel.web.context import WebContext
 from tickersentinel.web.i18n import t
@@ -78,7 +79,7 @@ class BindJob:
     bot_name: str | None = None
     chat: dict[str, Any] | None = None
     error: str | None = None  # 中文原文（输出时过 t）
-    detail: str | None = None  # 原始的出错说明（异常类型和消息，已去掉密钥；不翻译）
+    detail: str | None = None  # 原始的出错说明（异常类型和消息，已去掉密钥；输出时过 check_text）
     hint: str | None = None
     reused: bool = False  # 挂在正在运行的推送渠道上（没有开第二条长连接）
     secret: str | None = field(default=None, repr=False)  # 只用来从出错说明里去掉它
@@ -91,7 +92,7 @@ class BindJob:
 
     def to_json(self, timeout: float) -> dict[str, Any]:
         return {"id": self.id, "state": self.state, "bot_name": self.bot_name, "chat": self.chat,
-                "error": t(self.error) if self.error else None, "detail": self.detail,
+                "error": t(self.error) if self.error else None, "detail": check_text.text(self.detail),
                 "hint": t(self.hint) if self.hint else None,
                 "reused": self.reused, "elapsed": round(time.monotonic() - self.started, 1), "timeout": timeout}
 
@@ -608,5 +609,5 @@ async def api_test(request: Request):
         from tickersentinel.checks import scrub
 
         msg = scrub(f"{type(exc).__name__}: {exc}", [app_secret, app_id])
-        return JSONResponse({"ok": False, "detail": t("发送失败：{e}", e=msg)}, status_code=502)
+        return JSONResponse({"ok": False, "detail": t("发送失败：{e}", e=check_text.text(msg))}, status_code=502)
     return {"ok": True, "message_id": mid, "chat_id": chat_id, "note": t("已发送测试消息，请在飞书里查看。")}

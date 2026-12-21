@@ -263,12 +263,13 @@ class Quote:
         return (self.price / self.prev_close - 1) * 100
 
 
-EventKind = Literal["earnings", "insider_sale", "lockup_expiry", "custom", "macro"]
+EventKind = Literal["earnings", "insider_sale", "lockup_expiry", "index_change", "custom", "macro"]
 # 事件来源的可靠程度（越小越可靠）：手工录入 > 公司 / 交易所 / 官方机构公告 > 按规则推算 > Finnhub > yfinance 估计
 EVENT_SOURCE_RANK: dict[str, int] = {
     "config": 0, "sec_6k": 1, "jpx": 1, "sec_144": 1, "dart_ir": 1, "dart_insider": 1,
-    "fed": 1, "bls": 1, "bea": 1, "census": 1, "treasury": 1, "boj": 1, "calendar_rules": 2,  # 宏观日程（sources/events_macro.py）
-    "finnhub": 3, "yfinance": 4,
+    "fed": 1, "bls": 1, "bea": 1, "census": 1, "treasury": 1, "boj": 1, "msci": 1, "calendar_rules": 2,  # 宏观日程（sources/events_macro.py）
+    "sec_424b": 1, "spdji": 1,  # 招股书里的解禁安排、标普的成分调整（events_lockup.py、events_index.py）
+    "finnhub": 3, "yfinance": 4, "index_news": 5,
 }
 
 
@@ -293,7 +294,7 @@ class Event:
     at: datetime | None = None
     time_hint: str = ""
     confirmed: bool = False
-    source: str = ""  # yfinance / jpx / sec_6k / sec_144 / dart_ir / dart_insider / finnhub / config，可靠程度见 EVENT_SOURCE_RANK
+    source: str = ""  # yfinance / jpx / sec_6k / sec_144 / dart_ir / dart_insider / sec_424b / finnhub / config……，可靠程度见 EVENT_SOURCE_RANK
     url: str = ""
     details: dict[str, Any] = field(default_factory=dict, compare=False, hash=False)  # 结构化补充信息
 

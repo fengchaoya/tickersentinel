@@ -92,7 +92,7 @@
 
 /* 底部保存条 */
 .st-root.st-has-savebar { padding-bottom: 76px; }
-.st-savebar { position: fixed; left: 0; right: 0; bottom: var(--ui-space-4); z-index: 30; display: flex; justify-content: center;
+.st-savebar { position: fixed; left: var(--side-w); right: 0; bottom: var(--ui-space-4); z-index: 30; display: flex; justify-content: center;
   pointer-events: none; padding: 0 var(--ui-space-4); animation: st-up var(--ui-dur-slow) var(--ui-ease); }
 .st-savebar-inner { pointer-events: auto; display: flex; align-items: center; gap: var(--ui-space-3); flex-wrap: wrap;
   padding: 10px 10px 10px var(--ui-space-4); border-radius: var(--ui-radius-lg); background: var(--panel); border: 1px solid var(--border-strong);
@@ -102,7 +102,7 @@
 @keyframes st-up { from { opacity: 0; transform: translateY(12px); } to { opacity: 1; transform: none; } }
 
 /* 窄屏：侧栏变成顶部可横向滑动的一行 */
-@media (max-width: 860px) {
+@media (max-width: 920px) {
   .st-layout { grid-template-columns: minmax(0, 1fr); gap: var(--ui-space-3); }
   .st-side { position: sticky; top: var(--topbar-h); z-index: 5; background: var(--bg); padding: var(--ui-space-2) 0; margin: 0 -4px; }
   .st-side .ui-sidenav { flex-direction: row; overflow-x: auto; scrollbar-width: none; padding: 0 4px; }

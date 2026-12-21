@@ -21,8 +21,9 @@ from tickersentinel.config import EXCHANGE_NAMES, NIGHT_PREFIX, Settings, exchan
 from tickersentinel.models import Alert, Event
 from tickersentinel.sources.macro import MacroQuote
 from tickersentinel.storage import Storage
-from tickersentinel.timeutil import ET, UTC, fmt_local, tz_abbr, weekday_cn
+from tickersentinel.timeutil import ET, UTC, fmt_local, tz_abbr
 from tickersentinel.web import alert_text, i18n
+from tickersentinel.web.common import day_head
 from tickersentinel.web.event_text import event_title
 from tickersentinel.web.i18n import ui_display, ui_label
 
@@ -39,9 +40,9 @@ SEGMENT_BADGES = {"night": "badge-purple", "pre": "badge-amber", "regular": "", 
 RULES = [("rapid", "急涨急跌"), ("day", "全天累计"), ("idio", "个股特异")]
 RULE_NAMES = {"rapid": "急涨急跌", "day": "全天累计", "idio": "个股特异", "level": "关口（旧）"}
 LABELED = [("yes", "已标注"), ("no", "未标注")]
-DRIVER_BADGES = {"个股": "badge-purple", "板块": "badge-accent", "宏观": "badge-teal", "不明": "badge-outline"}
-CONFIDENCE_BADGES = {"高": "badge-accent", "中": "badge-amber", "低": ""}
+DRIVER_BADGES = {"个股": "badge-amber", "板块": "badge-accent", "宏观": "badge-teal", "不明": "badge-outline"}
 MAX_ROWS = 500  # 列表最多显示这么多条（CSV 不限）
+MAX_SYMBOLS = 10  # 代码那一组筛选项先列这么多个，其余收起来
 MAX_TEXT = 2000  # 标注每一栏最多多少字
 
 
@@ -115,30 +116,49 @@ def has_label(row: dict) -> bool:
     return bool((row.get("label") or "").strip() or (row.get("notes") or "").strip())
 
 
+def _matches(row: dict, f: Filters) -> tuple[dict[str, bool], set[str]]:
+    """这条合不合各项筛选（时间范围除外）：({symbol, seg, rule, labeled: 是否符合}, 触发的规则)。"""
+    rules = row_rules(row)
+    return {"symbol": not f.symbol or row.get("symbol") == f.symbol,
+            "seg": not f.seg or (row.get("segment") or "regular") == f.seg,
+            "rule": not f.rule or f.rule in rules,
+            "labeled": not f.labeled or has_label(row) == (f.labeled == "yes")}, rules
+
+
+def _in_range(rows: list[dict], f: Filters, now: datetime, tz) -> list[dict]:
+    since = f.since(now, tz)
+    if since is None:
+        return rows
+    return [r for r in rows if (ts := parse_ts(r.get("ts"))) is not None and ts >= since]
+
+
 def filter_rows(rows: list[dict], f: Filters, now: datetime, tz) -> list[dict]:
     """按筛选条件过滤（rows 按时间升序，返回同样的顺序）。"""
-    since = f.since(now, tz)
-    out = []
-    for r in rows:
-        if since is not None:
-            t = _parse_ts(r.get("ts"))
-            if t is None or t < since:
-                continue
-        if f.symbol and r.get("symbol") != f.symbol:
-            continue
-        if f.seg and (r.get("segment") or "regular") != f.seg:
-            continue
-        if f.rule and f.rule not in row_rules(r):
-            continue
-        if f.labeled == "yes" and not has_label(r):
-            continue
-        if f.labeled == "no" and has_label(r):
-            continue
-        out.append(r)
-    return out
+    return [r for r in _in_range(rows, f, now, tz) if all(_matches(r, f)[0].values())]
 
 
-def _parse_ts(s: Any) -> datetime | None:
+def facet_counts(rows: list[dict], f: Filters, now: datetime, tz) -> tuple[list[dict], dict[str, dict[str, int]]]:
+    """(符合筛选的行, 右栏每个筛选项的条数 {symbol / seg / rule / labeled: {值: 条数}})。
+    每一组的条数按其他几组的筛选算、不管自己这一组选了什么：选了 MU 之后还看得到别的代码各有几条，可以直接换。"""
+    picked: list[dict] = []
+    counts: dict[str, dict[str, int]] = {"symbol": {}, "seg": {}, "rule": {}, "labeled": {}}
+    for r in _in_range(rows, f, now, tz):
+        ok, rules = _matches(r, f)
+        if all(ok.values()):
+            picked.append(r)
+        values = {"symbol": [r.get("symbol") or "?"], "seg": [r.get("segment") or "regular"], "rule": sorted(rules),
+                  "labeled": ["yes" if has_label(r) else "no"]}
+        for name, vs in values.items():
+            if all(v for k, v in ok.items() if k != name):
+                for v in vs:
+                    counts[name][v] = counts[name].get(v, 0) + 1
+    for name in counts:  # 选中的那一项没有记录时也要列出来（条数 0），不然没法取消
+        if cur := getattr(f, name):
+            counts[name].setdefault(cur, 0)
+    return picked, counts
+
+
+def parse_ts(s: Any) -> datetime | None:
     if isinstance(s, datetime):
         return s if s.tzinfo else s.replace(tzinfo=UTC)
     if not s:
@@ -190,6 +210,10 @@ class Cause:
     links: list[tuple[str, str]] = field(default_factory=list)  # (文字, 网址)
     notes: list[str] = field(default_factory=list)  # 日程：…… / 无法还原的 #n
 
+    @property
+    def high(self) -> bool:
+        return self.confidence == "高"
+
 
 _MD_LINK = re.compile(r"\[([^\]\n]+)\]\((https?://[^\s)]+)\)")
 _CAUSE_LINE = re.compile(r"^\s*(\d+)\.\s")
@@ -222,7 +246,8 @@ def parse_attribution(row: dict) -> dict[str, Any]:
         out["summary"] = str(data.get("summary") or "").strip() or None
         driver = str(data.get("driver") or "").strip()
         out["driver"] = driver or None
-        out["watch"] = str(data.get("watch") or "").strip() or None
+        # 页面上前面已经写着“关注”，去掉模型重复写的这两个字（“关注度”“关注点”是另外的词）
+        out["watch"] = re.sub(r"^关注(?!度|点|焦点|重点|的|者|力|到)\s*[：:]?\s*", "", str(data.get("watch") or "").strip()) or None
         links = _text_links_by_cause(text)
         causes = data.get("causes") if isinstance(data.get("causes"), list) else []
         for i, c in enumerate(causes, 1):
@@ -251,6 +276,40 @@ def parse_attribution(row: dict) -> dict[str, Any]:
     return out
 
 
+def attribution_source(storage: Storage, row: dict) -> tuple[dict, dict[str, Any], int | None]:
+    """这条异动的原因写在哪一条上：跟帖沿 same_wave_as 一直找到源头（一般只有一层；坏数据互相指也会停）。
+    返回 (源头那一行, 它的归因, 这条直接指向的编号)；不是跟帖时是自己和 None，指向的那条已经不在时停在能找到的最后一条。"""
+    attr = parse_attribution(row)
+    lead_id = attr["same_wave_as"] if attr["same_wave_as"] != row.get("id") else None
+    src, seen, nxt = row, {row.get("id")}, lead_id
+    while nxt is not None and nxt not in seen:
+        seen.add(nxt)
+        lead = storage.alert_row(nxt)
+        if lead is None:
+            break
+        src, attr = lead, parse_attribution(lead)
+        nxt = attr["same_wave_as"]
+    return src, attr, lead_id
+
+
+_FALLBACK_HEAD = re.compile(r"^（(?P<reason>[^）]*?)，以下为.*相关新闻")
+_FALLBACK_NEWS = re.compile(r"^- (?P<when>[^\[]*)\[(?P<title>[^\]\n]+)\]\((?P<url>https?://[^\s)]+)\)(?: — (?P<source>.+))?$")
+
+
+def parse_fallback(text: str | None) -> dict[str, Any] | None:
+    """没用上大模型时的归因（agents/render.render_attribution_fallback 的正文）→ {reason, judgment, news: [{at, when, title, url, source}]}
+    （when =“09:20（异动前 5 分钟）”，at 只有时刻）；不是这种正文时为 None。第一行只是说明为什么没有归因，不能当成结论。"""
+    lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+    head = _FALLBACK_HEAD.match(lines[0]) if lines else None
+    if head is None:
+        return None
+    judgment = next((m.group(1) for ln in lines if (m := re.match(r"^- 初步判断：(.+?)(?:（基于板块拆分）)?$", ln))), None)
+    news = [{k: (v or "").strip() for k, v in m.groupdict().items()} for ln in lines[1:] if (m := _FALLBACK_NEWS.match(ln))]
+    for n in news:
+        n["at"] = n["when"].partition("（")[0].strip()
+    return {"reason": head.group("reason"), "judgment": judgment, "news": news}
+
+
 def _safe_alert(row: dict) -> Alert | None:
     try:
         return Storage._row_to_alert(row)  # type: ignore[arg-type]
@@ -262,7 +321,7 @@ def to_view(row: dict, settings: Settings) -> dict[str, Any]:
     """一行 → 模板用的字段。坏数据退回 broken 的最小版本。"""
     u = settings.universe
     sym = str(row.get("symbol") or "?")
-    ts = _parse_ts(row.get("ts"))
+    ts = parse_ts(row.get("ts"))
     seg = row.get("segment") or "regular"
     base: dict[str, Any] = {
         "id": row.get("id"), "symbol": sym, "display": ui_display(u, sym), "name": symbol_name(settings, sym),
@@ -325,55 +384,24 @@ def split_bar(v: dict[str, Any]) -> dict[str, float] | None:
     return {"sector": round(100 * abs(s) / total, 1), "idio": round(100 * abs(i) / total, 1)}
 
 
-def _weekday(ts: datetime, tz) -> str:
-    return i18n.weekday(ts.astimezone(tz).weekday()) if i18n.is_en() else weekday_cn(ts, tz)
-
-
-def group_by_day(views: list[dict], tz) -> list[dict[str, Any]]:
-    """按本地日期分组（views 已按时间倒序）：[{day, title, rows}]。"""
+def group_by_day(views: list[dict], tz, now: datetime | None = None) -> list[dict[str, Any]]:
+    """按本地日期分组（views 已按时间倒序）：[{day, date, weekday, rel, title, rows, n（这天的条数）}]。"""
     groups: list[dict[str, Any]] = []
     for v in views:
         ts = v.get("ts")
         day = ts.astimezone(tz).date() if ts else None
         if not groups or groups[-1]["day"] != day:
-            title = f"{fmt_local(ts, tz, '%Y-%m-%d')} {_weekday(ts, tz)}" if ts else i18n.t("时间未知")
-            groups.append({"day": day, "title": title, "rows": []})
+            groups.append({"day": day, **day_head(ts, tz, now), "rows": [], "n": 0})
         groups[-1]["rows"].append(v)
+        groups[-1]["n"] += 1
     return groups
 
 
-def summarize(rows: list[dict], settings: Settings) -> dict[str, Any]:
-    """总数、按代码、按时段的条数（列表上方的一行）。"""
-    by_sym: dict[str, int] = {}
-    by_seg: dict[str, int] = {}
-    up = down = 0
-    for r in rows:
-        by_sym[r.get("symbol") or "?"] = by_sym.get(r.get("symbol") or "?", 0) + 1
-        seg = r.get("segment") or "regular"
-        by_seg[seg] = by_seg.get(seg, 0) + 1
-        if (r.get("direction") or 0) > 0:
-            up += 1
-        elif (r.get("direction") or 0) < 0:
-            down += 1
+def symbol_counts(counts: dict[str, int], settings: Settings) -> tuple[list[tuple[str, str, int]], dict[str, str]]:
+    """代码那一组筛选项：([(代码, 显示, 条数)]，条数多的在前, {代码: 名称})。"""
     u = settings.universe
-    return {
-        "total": len(rows), "up": up, "down": down,
-        "symbols": [{"symbol": s, "display": ui_display(u, s), "count": n}
-                    for s, n in sorted(by_sym.items(), key=lambda kv: (-kv[1], kv[0]))],
-        "segments": [{"seg": s, "name": SEGMENT_NAMES.get(s, s), "count": by_seg[s]}
-                     for s, _ in SEGMENTS if s in by_seg],
-    }
-
-
-def symbol_options(rows: list[dict], settings: Settings, selected: str = "") -> list[dict[str, str]]:
-    """代码下拉框：数据里出现过的代码，持仓在前。"""
-    u = settings.universe
-    seen = list(dict.fromkeys(r.get("symbol") for r in rows if r.get("symbol")))
-    if selected and selected not in seen:
-        seen.append(selected)
-    holdings = set(u.symbols)
-    seen.sort(key=lambda s: (s not in holdings, is_pseudo(s), s))
-    return [{"value": s, "text": ui_display(u, s) + (f" · {n}" if (n := symbol_name(settings, s)) else "")} for s in seen]
+    order = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    return [(s, ui_display(u, s), n) for s, n in order], {s: symbol_name(settings, s) for s in counts}
 
 
 # ───────── CSV ─────────
@@ -455,7 +483,7 @@ def parse_macro(raw: Any, settings: Settings) -> dict[str, Any] | None:
                 return None
 
         q = MacroQuote(key=key, name=name, symbol=str(d.get("symbol") or ""), kind=kind, group=group, value=value,
-                       ts=_parse_ts(d.get("ts")) or datetime.now(UTC), change=num(d.get("change")),
+                       ts=parse_ts(d.get("ts")) or datetime.now(UTC), change=num(d.get("change")),
                        change_label=str(d.get("change_label") or "较昨收"), change_1h=num(d.get("change_1h")),
                        off_hours=off)
         item = {"name": i18n.t(q.name), "symbol": q.symbol, "value": q.fmt_value(), "change": q.fmt_change(q.change),
@@ -479,7 +507,7 @@ def parse_macro(raw: Any, settings: Settings) -> dict[str, Any] | None:
             curve.append(("2s10s", f"{(float(tr['10Y']) - float(tr['2Y'])) * 100:+.0f}bp"))
         except (KeyError, TypeError, ValueError):
             pass
-    out = {"at": _parse_ts(data.get("at")), "groups": [(g, groups[g]) for g in order if g in groups],
+    out = {"at": parse_ts(data.get("at")), "groups": [(g, groups[g]) for g in order if g in groups],
            "themes": list(themes.items()), "curve": curve, "curve_day": tr.get("day") if isinstance(tr, dict) else None}
     return out if out["groups"] or out["themes"] or out["curve"] else None
 

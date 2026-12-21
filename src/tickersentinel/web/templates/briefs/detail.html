@@ -1,40 +1,56 @@
 {% extends "base.html" %}
+{# 简报详情（2026-12-20 重排，和总览同一套样式）：标题行；总览那句放进底色块；正文按小标题分节（briefs_data.split_sections），左边代码、右边内容。
+   分不出节的整篇按普通正文显示 #}
 {% block title %}{{ e.clean_title }} · {{ _('简报') }} · tickersentinel{% endblock %}
-{% block head %}<link rel="stylesheet" href="{{ static('css/briefs.css') }}">{% endblock %}
+{% block head %}<link rel="stylesheet" href="{{ static('css/quiet.css') }}"><link rel="stylesheet" href="{{ static('css/detail.css') }}"><link rel="stylesheet" href="{{ static('css/briefs.css') }}">{% endblock %}
+{% block body_class %} is-detail{% endblock %}
 {% block content %}
-<nav class="br-nav">
-  <a href="{{ back }}" class="back">{{ _('← 简报列表') }}</a>
-  <span class="muted small num">{{ position }} / {{ count }}{% if f.active %}{{ _('（筛选结果）') }}{% endif %}</span>
-  <span class="spacer"></span>
-  {% if older %}<a class="btn btn-sm" href="/briefs/{{ older.key }}{{ keep }}" data-nav="older" title="{{ older.clean_title }}{{ _('（快捷键 ←）') }}">{{ _('‹ 上一份') }}</a>
-  {% else %}<span class="btn btn-sm" aria-disabled="true" disabled>{{ _('‹ 上一份') }}</span>{% endif %}
-  {% if newer %}<a class="btn btn-sm" href="/briefs/{{ newer.key }}{{ keep }}" data-nav="newer" title="{{ newer.clean_title }}{{ _('（快捷键 →）') }}">{{ _('下一份 ›') }}</a>
-  {% else %}<span class="btn btn-sm" aria-disabled="true" disabled>{{ _('下一份 ›') }}</span>{% endif %}
-</nav>
-
-<article class="card br-detail">
-  <header class="card-b br-head">
-    <div class="br-head-t">
-      <span class="badge bk bk-{{ e.kind or 'other' }}">{{ e.full_name }}</span>
-      <h1>{{ e.clean_title }}</h1>
+<article class="dt">
+  <header class="dt-head" data-drag>
+    <div class="dt-ht">
+      <a href="{{ back }}" class="dt-back">{{ _('← 简报列表') }}</a>
+      <div class="dt-line">
+        <h1>{{ e.clean_title }}</h1>
+        <div class="dt-sub">
+          <span title="{{ _('简报的定时点（新闻、行情截到这一刻）') }}">{{ e.at|local('%Y-%m-%d %H:%M') }} {{ e.at|tzabbr }}</span>
+          {% if e.delay_minutes %}<span title="{{ _('大模型写简报用的时间') }}">{{ _('{t} 推送（晚 {n} 分钟）', t=e.sent_at|local('%H:%M'), n=e.delay_minutes) }}</span>{% endif %}
+          <span>{{ e.at|ago }}</span>
+          {% if e.ok %}<span>{{ e.status_name }}</span>{% else %}<span class="is-bad">{{ _('未送达') }}</span>{% if e.channel_name %}<span>{{ e.channel_name }}</span>{% endif %}{% endif %}
+          <span>{{ position }} / {{ count }}{% if f.active %}{{ _('（筛选结果）') }}{% endif %}</span>
+        </div>
+      </div>
     </div>
-    <div class="br-head-m muted small">
-      <span class="num" title="{{ _('简报的定时点（新闻、行情截到这一刻）') }}">{{ e.at|local('%Y-%m-%d %H:%M') }} {{ e.at|tzabbr }}</span>
-      <span>{{ e.at|weekday }}</span>
-      <span>{{ e.at|ago }}</span>
-      {% if e.delay_minutes %}<span class="num" title="{{ _('大模型写简报用的时间') }}">{{ _('{t} 推送（晚 {n} 分钟）', t=e.sent_at|local('%H:%M'), n=e.delay_minutes) }}</span>{% endif %}
-      {% if e.ok %}<span class="badge badge-green">{{ e.status_name }}</span>
-      {% else %}<span class="badge badge-red">{{ _('未送达') }}</span>{% if e.channel_name %}<span>{{ e.channel_name }}</span>{% endif %}{% endif %}
-      {% if e.length %}<span class="num">{{ _('{n} 字', n=e.length) }}</span>{% endif %}
-    </div>
-    {% if not e.ok and e.error %}<div class="br-error small">{{ e.error }}</div>{% endif %}
-    <div class="row br-actions">
-      <a class="btn btn-sm btn-primary" href="/?ask_brief={{ e.key }}" title="{{ _('到总览的对话里，带着这份简报提问（像在飞书里回复这条推送）') }}">{{ _('问一下') }}</a>
-      <button type="button" class="btn btn-sm" data-copy="brief-raw" title="{{ _('复制标题和正文（推送时的原文，含链接）') }}">{{ _('复制正文') }}</button>
+    <div class="dt-acts">
+      <a class="dt-pill" href="/?ask_brief={{ e.key }}" title="{{ _('到总览的对话里，带着这份简报提问（像在飞书里回复这条推送）') }}">{{ _('问一下') }}</a>
+      <button type="button" class="dt-pill" data-copy="brief-raw" title="{{ _('复制标题和正文（推送时的原文，含链接）') }}">{{ _('复制正文') }}</button>
+      {% if older %}<a class="dt-pill" href="/briefs/{{ older.key }}{{ keep }}" data-nav="older" title="{{ older.clean_title }}{{ _('（快捷键 ←）') }}">{{ _('‹ 上一份') }}</a>
+      {% else %}<span class="dt-pill" aria-disabled="true">{{ _('‹ 上一份') }}</span>{% endif %}
+      {% if newer %}<a class="dt-pill" href="/briefs/{{ newer.key }}{{ keep }}" data-nav="newer" title="{{ newer.clean_title }}{{ _('（快捷键 →）') }}">{{ _('下一份 ›') }}</a>
+      {% else %}<span class="dt-pill" aria-disabled="true">{{ _('下一份 ›') }}</span>{% endif %}
     </div>
   </header>
-  <div class="card-b br-body prose">{{ e.body|md }}</div>
-  {% if not e.body %}<div class="card-b empty">{{ _('（没有正文）') }}</div>{% endif %}
+
+  <div class="br-doc">
+    {% if not e.ok and e.error %}<div class="br-error">{{ e.error }}</div>{% endif %}
+    {% if sections %}
+      {% if lead or intro %}
+      <section class="ov-why br-lead">
+        {% if lead %}<h2 class="prose">{{ lead|md_inline }}</h2>{% endif %}
+        {% if intro %}<div class="prose br-body">{{ intro|md|long_links }}</div>{% endif %}
+      </section>
+      {% endif %}
+      {% for s in sections %}
+      <section class="br-sec">
+        <header><h2>{{ s.title }}</h2>{% if s.note %}<p>{{ s.note }}</p>{% endif %}</header>
+        <div class="prose br-body">{{ s.body|md|long_links }}</div>
+      </section>
+      {% endfor %}
+    {% elif e.body %}
+      <div class="prose br-body">{{ e.body|md|long_links }}</div>
+    {% else %}
+      <p class="dt-none">{{ _('（没有正文）') }}</p>
+    {% endif %}
+  </div>
 </article>
 <textarea id="brief-raw" class="br-raw" hidden readonly aria-hidden="true">{{ e.title }}
 

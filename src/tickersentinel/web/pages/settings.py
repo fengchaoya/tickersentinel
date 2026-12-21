@@ -35,6 +35,7 @@ from fastapi.responses import JSONResponse
 from tickersentinel import checks, settings_schema
 from tickersentinel.secrets_store import EnvError, EnvFile
 from tickersentinel.settings_store import SettingsConflict, SettingsError, is_private_host
+from tickersentinel.web import check_text
 from tickersentinel.web import settings_data as sd
 from tickersentinel.web.common import in_app, render
 from tickersentinel.web.context import WebContext
@@ -276,8 +277,8 @@ def _secret_values(ctx: WebContext) -> list[str]:
 def _check_json(check: checks.Check, secrets: list[str | None] = ()) -> dict[str, Any]:
     d = check.to_dict()
     for k in ("title", "detail", "hint"):
-        d[k] = t(checks.scrub(str(d.get(k) or ""), secrets))
-    return d
+        d[k] = checks.scrub(str(d.get(k) or ""), secrets)
+    return check_text.check(d)
 
 
 def _lmstudio_origin(url: str) -> str | None:
@@ -322,7 +323,7 @@ async def api_lmstudio(request: Request, base_url: str | None = None):
     except TimeoutError:
         got = {"installed": None, "running": False, "models": [], "error": "超时"}
     got = dict(got)
-    got["error"] = t(got.get("error")) if got.get("error") else None
+    got["error"] = check_text.text(got.get("error")) if got.get("error") else None
     return {**got, "base_url": base_url, "download_url": LMSTUDIO_DOWNLOAD, "min_context": MIN_CONTEXT}
 
 
@@ -340,8 +341,7 @@ class ProbeJob:
     def to_json(self) -> dict[str, Any]:
         check = None
         if self.check is not None:
-            check = {**self.check, "title": t(self.check.get("title")), "detail": t(self.check.get("detail")),
-                     "hint": t(self.check.get("hint"))}
+            check = check_text.check(self.check)
         return {"id": self.id, "target": self.target, "label": self.label, "status": self.status, "check": check,
                 "elapsed": round((self.finished or time.monotonic()) - self.started, 1)}
 

@@ -67,6 +67,8 @@ final class AppModel: ObservableObject {
     @Published private(set) var setupError: String?
     /// 用户明确要求跳到某一页（“盯盘设置…”）时加一：窗口即使已经装着同一个网页也重新导航
     @Published private(set) var navigationSerial = 0
+    /// “刷新”（⌘R、左下角菜单）加一：窗口重新加载网页
+    @Published private(set) var reloadSerial = 0
     let setupServer = SetupServerController()
     /// 网页（向导最后一步、修复页）通过 JS 桥要求启动盯盘：到这个时间之前，刷新看到的“已停止”不让窗口离开设置模式网页、
     /// 也不把 wantsSettings 置上（WindowRoute.stick 的 keepCurrent）。动作进行中是 distantFuture，成功后再留一会儿等状态跟上，失败时清掉
@@ -381,6 +383,24 @@ final class AppModel: ObservableObject {
         Task { await refresh(force: true) }
     }
 
+    /// 重新加载窗口里的网页，并刷新服务状态
+    func reloadPage() {
+        reloadSerial += 1
+        refreshNow()
+    }
+
+    // 菜单栏图标的菜单、应用菜单“盯盘”、网页左下角的“⋯”共用
+    var canStartService: Bool { busy == nil && !state.serviceActive && state.canStart && installProblem == nil }
+    var canStopService: Bool { busy == nil && observation?.launchd != nil }
+    var canRestartService: Bool { canStopService && installProblem == nil }
+
+    /// 窗口顶上有原生提示条（NoticeBanners）
+    var hasNotices: Bool {
+        guard installProblem == nil else { return false }
+        if case .portConflict = state, route.isSetupWeb { return true }
+        return serviceOutdated || configWarning != nil
+    }
+
     // MARK: - 服务控制
 
     private func perform(_ label: String, _ action: @escaping (ServiceManager) async throws -> String, quietSuccess: Bool = true)
@@ -604,11 +624,10 @@ final class AppModel: ObservableObject {
         NotificationCenter.default.post(name: .tsenLanguageChanged, object: lang)
     }
 
-    /// 网页里点了“中 / EN”（cookie 变了）：外壳跟着变
-    func adoptWebLanguage(_ lang: AppLanguage) {
+    /// 网页里点了“中 / EN”（cookie 变了）、或在欢迎页选了语言：整个外壳跟着变
+    func adoptLanguage(_ lang: AppLanguage) {
         guard lang != language else { return }
-        let system = LanguagePreference.system.resolve(preferredLanguages: Preferences.systemPreferredLanguages)
-        languagePreference = (lang == system && languagePreference == .system) ? .system : (lang == .zh ? .zh : .en)
+        languagePreference = languagePreference.choosing(lang, preferredLanguages: Preferences.systemPreferredLanguages)
     }
 
     // MARK: - 其他操作
@@ -689,10 +708,14 @@ final class AppModel: ObservableObject {
         loginItemEnabled = LoginItem.isEnabled
     }
 
-    /// 主窗口：已有就拿到前面，没有就新开
+    /// 主窗口：已有就拿到前面（最小化了先还原），没有就新开
     func showMainWindow(open: () -> Void) {
         NSApp.activate(ignoringOtherApps: true)
-        if let w = NSApp.windows.first(where: { $0.identifier?.rawValue.hasPrefix(AppScene.mainWindowID) == true && $0.canBecomeMain }) {
+        // 最小化的窗口 canBecomeMain 是 false（不可见），要单独算上：否则点图标 / “打开主窗口”会另开第二个窗口
+        if let w = NSApp.windows.first(where: {
+            $0.identifier?.rawValue.hasPrefix(AppScene.mainWindowID) == true && ($0.canBecomeMain || $0.isMiniaturized)
+        }) {
+            if w.isMiniaturized { w.deminiaturize(nil) }
             w.makeKeyAndOrderFront(nil)
         } else {
             open()

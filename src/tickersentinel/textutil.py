@@ -68,3 +68,18 @@ def title_similarity(a: str, b: str) -> float:
 def truncate(s: str, n: int) -> str:
     s = re.sub(r"\s+", " ", s or "").strip()
     return s if len(s) <= n else s[: n - 1] + "…"
+
+
+_SUFFIXES = re.compile(r"[,.]?\s+(inc\.?|corp\.?|corporation|holdings?|co\.?,?\s*ltd\.?|ltd\.?|plc|group|limited|company|"
+                       r"technologies?|n\.v\.?|s\.a\.?|ag|se|pbc)$", re.I)
+
+
+def short_name(name: str) -> str:
+    """“Lumentum Holdings Inc.” → “Lumentum”；“NXP Semiconductors N.V.” → “NXP Semiconductors”。"""
+    s = (name or "").strip()
+    for _ in range(3):
+        t = _SUFFIXES.sub("", s).strip(" ,.")
+        if t == s or not t:
+            break
+        s = t
+    return s or name

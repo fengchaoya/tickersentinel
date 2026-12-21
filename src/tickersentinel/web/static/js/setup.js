@@ -535,7 +535,7 @@
     var html = document.documentElement;
     html.dataset.up = v;
     html.dataset.upDefault = v;
-    if (T.store) T.store.set("tsen.up", null);  // 网页右上角临时切换的记录让位给刚保存的设置
+    if (T.store) T.store.set("tsen.up", null);  // 网页导航栏里临时切换的记录让位给刚保存的设置
   }
 
   function renderBasics() {
@@ -582,7 +582,7 @@
       h("div", { class: "ui-card" }, h("div", { class: "ui-rows" }, [
         h("div", { class: "ui-row" }, [
           h("div", { class: "ui-row-text" }, [h("div", { class: "ui-row-label", text: L("界面语言") }),
-            h("div", { class: "ui-row-help", text: L("网页上的文字。推送、简报、归因的正文是中文。切换后页面会刷新，和右上角的“中 / EN”是同一个开关。") })]),
+            h("div", { class: "ui-row-help", text: L("网页上的文字。推送、简报、归因的正文是中文。切换后页面会刷新，和导航栏里的“中 / EN”是同一个开关。") })]),
           h("div", { class: "ui-row-control" }, langSeg)
         ]),
         h("div", { class: "ui-row" + (tzErr ? " is-error" : ""), "data-field": "timezone" }, [

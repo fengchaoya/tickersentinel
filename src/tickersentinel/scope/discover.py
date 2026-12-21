@@ -13,6 +13,7 @@
    - 催化剂公司：大模型给的大客户 / 供应商，不按相关性筛（平时不一定同涨同跌，但财报会牵动板块）；
 4. 警报标准按目标自己的日波动换算：类别默认值 × 日波动 / 默认值针对的日波动（suggest_rapid / suggest_day）；
 5. 方案里写明数字、样本天数、候选从哪来、没选上的是谁，读者确认后才写入。
+刚上市、日线不到 MIN_DAYS 天的打不了分：不报错，退成“直接添加”那样的方案（归入默认主题或指定的主题，NEW_LISTING_NOTE）。
 
 阈值是经验值（2026-10-23 用 LITE / SKHY 实测校准，见 docs/decisions.md 决策 19），不是统计检验；样本短时会注明。
 """
@@ -23,7 +24,7 @@ import logging
 import re
 from collections import Counter
 from dataclasses import asdict, dataclass, field
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -41,6 +42,7 @@ from tickersentinel.sources.peer_candidates import (
     yahoo_profile,
     yahoo_similar,
 )
+from tickersentinel.textutil import short_name
 from tickersentinel.timeutil import utcnow
 
 if TYPE_CHECKING:
@@ -65,22 +67,6 @@ GAP_WINDOW = 160
 MAX_PEERS, MAX_OVERNIGHT, MAX_CATALYSTS, MAX_INDICATORS = 6, 3, 10, 2
 LOOKBACK_DAYS = 260
 _KEY = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
-
-
-_SUFFIXES = re.compile(r"[,.]?\s+(inc\.?|corp\.?|corporation|holdings?|co\.?,?\s*ltd\.?|ltd\.?|plc|group|limited|company|"
-                       r"technologies?|n\.v\.?|s\.a\.?|ag|se)$", re.I)
-
-
-def short_name(name: str) -> str:
-    """“Lumentum Holdings Inc.” → “Lumentum”；“NXP Semiconductors N.V.” → “NXP Semiconductors”。"""
-    s = (name or "").strip()
-    for _ in range(3):
-        t = _SUFFIXES.sub("", s).strip(" ,.")
-        if t == s or not t:
-            break
-        s = t
-    return s or name
-
 
 CANDIDATES_DIR = "scope_candidates"  # data/scope_candidates/<代码>.json：在 Claude Code 里准备的候选（见 .claude/skills/add-holding）
 CANDIDATES_MAX_AGE_DAYS = 30
@@ -367,6 +353,33 @@ def unsupported_exchange(symbol: str) -> bool:
     return str(symbol).strip().upper().endswith(UNSUPPORTED_SUFFIXES)
 
 
+# ───────── 刚上市的股票 ─────────
+
+# 打不了分时写进方案的说明（propose 和持仓页的“直接添加”共用；固定文案，网页上有英文版）
+NEW_LISTING_NOTE = ("刚上市，日线不到 60 个交易日，没法给联动打分：这次没有找同业、板块基准、夜间信号；"
+                    "满了以后删掉再用“找联动”重新加")
+DEFAULT_ALERT_NOTE = "没有足够的日线算日波动，警报标准用类别默认"
+
+
+def listing_progress(first_trade: date | None, now: datetime | None = None) -> tuple[int, date] | None:
+    """美股刚上市、还打不了分时：(已经收盘了几个交易日, 大约哪天起够打分)；够了或不知道首个交易日时 None。
+    MIN_DAYS 个日收益要 MIN_DAYS + 1 个收盘价。"""
+    from tickersentinel.market_calendar import MarketCalendar
+
+    now = now or utcnow()
+    if first_trade is None or (now.date() - first_trade).days > MIN_DAYS * 2:  # 老股票（60 个交易日不到 90 天）：不用翻日历
+        return None
+    cal = MarketCalendar()
+    sessions = cal.sessions_between(first_trade, now.date())
+    done = sum(1 for s in sessions if s.close <= now)
+    if done > MIN_DAYS:
+        return None
+    ready = sessions[-1].day if sessions else first_trade - timedelta(days=1)
+    for _ in range(MIN_DAYS + 1 - len(sessions)):
+        ready = cal.next_session(ready + timedelta(days=1)).day  # next_session 含当天
+    return done, ready
+
+
 # ───────── 大模型给候选 ─────────
 
 SCOPE_SCHEMA: dict = {
@@ -532,6 +545,28 @@ async def propose(settings: Settings, symbol: str, prices: PriceSource, *, llm: 
         prop.queries = {"en": [profile.name]}
         return prop
 
+    # 0) 刚上市、日线太短：打不了分，不去收集候选，退成“直接添加”那样的方案（归入默认主题，或指定的主题）
+    try:
+        own = await prices.daily_bars([sym], lookback_days=LOOKBACK_DAYS)
+    except Exception as exc:
+        raise ScopeError(f"取日线失败，没法打分：{type(exc).__name__}: {exc}") from exc
+    closes = own[sym]["close"].dropna() if own.get(sym) is not None and not own[sym].empty else []
+    if not len(closes):  # 没取到不等于刚上市：不能当成新股加进去
+        raise ScopeError(f"没取到 {sym} 的日线，没法打分：稍后再试")
+    if len(closes) <= MIN_DAYS:
+        r = log_returns(own)
+        prop.sigma_pct = daily_sigma(r[sym]) if sym in r else None
+        prop.theme_key = theme or DEFAULT_THEME
+        prop.theme_name = u.themes[prop.theme_key].name
+        prop.benchmark = u.themes[prop.theme_key].benchmark
+        prepared = candidates if candidates is not None else load_candidates(settings, sym, candidates_file) or {}
+        prop.queries = _queries(prepared.get("company_queries")) or {"en": [short_name(profile.name)]}
+        d_rapid, d_day, ref = class_rules(settings, cls)
+        prop.day_pct = suggest_day(prop.sigma_pct, d_day, ref)
+        prop.rapid = suggest_rapid(prop.sigma_pct, d_rapid, ref)
+        prop.notes = [NEW_LISTING_NOTE, *([DEFAULT_ALERT_NOTE] if prop.sigma_pct is None else [])]
+        return prop
+
     # 1) 已有主题的成员（美股），用来判断能不能并进去
     theme_members: dict[str, list[str]] = {}
     for key, th in u.themes.items():
@@ -628,7 +663,7 @@ async def propose(settings: Settings, symbol: str, prices: PriceSource, *, llm: 
         raise ScopeError(f"取日线失败，没法打分：{type(exc).__name__}: {exc}") from exc
     r = log_returns(daily)
     if sym not in r or r[sym].dropna().shape[0] < MIN_DAYS:
-        raise ScopeError(f"{sym} 的历史太短（不到 {MIN_DAYS} 个交易日），打不了分；可以先手工写进某个主题")
+        raise ScopeError(f"{sym} 的日线没取全（上市够久，这次却不到 {MIN_DAYS} 天），没法打分：稍后再试")
     prop.sigma_pct = daily_sigma(r[sym])
 
     def label(s: str) -> str:
@@ -868,5 +903,5 @@ def render_proposal(p: Proposal, settings: Settings) -> str:
 
 
 __all__ = ["Pick", "Proposal", "ScopeError", "propose", "render_proposal", "residual_corr", "overnight_signal", "short_name",
-           "load_candidates", "candidates_path", "candidates_brief",
+           "load_candidates", "candidates_path", "candidates_brief", "listing_progress", "NEW_LISTING_NOTE", "DEFAULT_ALERT_NOTE",
            "r_squared", "suggest_rapid", "suggest_day", "log_returns", "basket_series", "alert_text"]

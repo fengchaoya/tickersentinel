@@ -1,13 +1,8 @@
-/* 简报存档页的脚本：
-   - 列表：月份下拉框改了就提交（日期、搜索按“筛选”或回车）
-   - 详情：复制正文（推送时的原文）；← / → 快捷键翻到上一份（更早）/ 下一份（更新） */
+/* 简报详情的脚本（列表页不用脚本）：
+   - 复制正文（推送时的原文）；← / → 快捷键翻到上一份（更早）/ 下一份（更新） */
 (function () {
   "use strict";
   var T = window.tsen || {};
-
-  document.querySelectorAll("form[data-autosubmit] select").forEach(function (sel) {
-    sel.addEventListener("change", function () { sel.form.submit(); });
-  });
 
   function copyText(text) {
     if (navigator.clipboard && window.isSecureContext) return navigator.clipboard.writeText(text);

@@ -23,7 +23,7 @@ import pandas as pd
 
 from tickersentinel.market_calendar import MarketCalendar, night_windows
 from tickersentinel.models import Quote
-from tickersentinel.sources.base import PriceSource, SourceError
+from tickersentinel.sources.base import PriceSource, SourceError, SourceUnavailable
 from tickersentinel.sources.http import make_client, post_json
 from tickersentinel.sources.prices_yfinance import Bars
 from tickersentinel.timeutil import UTC, utcnow
@@ -35,6 +35,11 @@ MARKETS_TTL = 6 * 3600  # 合约列表缓存 6 小时（新上架的当天就能
 MARKETS_RETRY = 300  # 到期刷新失败时沿用旧列表，过这么久（秒）再刷
 MAX_CANDLES = 5000  # 接口每种周期只保留最近 5000 根
 MIN_GAP = 0.15  # 两次请求至少隔这么久（接口按 IP 限每分钟 1200 权重，一次 K 线请求约 20–100）
+# 熔断：连不上（SourceUnavailable）以后暂停这么久（秒），期间的请求直接失败；之后只试一次（不重试），还连不上就翻倍，最多 PAUSE_MAX。
+# 2026-12-17 本机 DNS 对 api.hyperliquid.xyz 卡了几个小时：原来每个请求都重试 3 次、每次等满连接超时，盘中检测和分钟线采集
+# 排在同一把锁后面，盘中检测整轮超过 4 分钟被放弃（排在后面的首尔、东京、沪深也没检测到）
+PAUSE_BASE = 60.0
+PAUSE_MAX = 300.0
 
 
 class HyperliquidPriceSource(PriceSource):
@@ -50,16 +55,33 @@ class HyperliquidPriceSource(PriceSource):
         self._markets_at = 0.0
         self._lock = asyncio.Lock()
         self._last = 0.0
+        self._strikes = 0  # 连续几次连不上（熔断用；成功一次清零）
+        self._paused_until = 0.0  # time.monotonic()；在这之前的请求直接失败
+        self._down_reason = ""
 
     async def _post(self, payload: dict):
         async with self._lock:  # 串行、留间隔：几只股票每分钟一起取也不会撞限流
+            left = self._paused_until - time.monotonic()
+            if left > 0:  # 熔断中：不发请求，直接失败（几只股票、监控和采集都不再各等一遍超时）
+                raise SourceUnavailable(f"{self._down_reason}（连不上，暂停取数，{left:.0f} 秒后再试）")
             wait = MIN_GAP - (time.monotonic() - self._last)
             if wait > 0:
                 await asyncio.sleep(wait)
-            try:
-                return await post_json(self._client, URL, payload, source=self.name)
+            try:  # 熔断后的试探只发一次、不重试
+                data = await post_json(self._client, URL, payload, source=self.name, retries=0 if self._strikes else 2)
+            except SourceUnavailable as exc:
+                self._strikes += 1
+                pause = min(PAUSE_MAX, PAUSE_BASE * 2 ** (self._strikes - 1))
+                self._paused_until = time.monotonic() + pause
+                self._down_reason = str(exc)
+                log.warning("%s 连不上（连续第 %d 次），暂停取数 %.0f 秒：%s", self.name, self._strikes, pause, exc)
+                raise
             finally:
                 self._last = time.monotonic()
+            if self._strikes:
+                log.info("%s 已恢复（之前连续 %d 次连不上）", self.name, self._strikes)
+                self._strikes, self._paused_until = 0, 0.0
+            return data
 
     async def markets(self) -> set[str]:
         if not self._markets or time.monotonic() - self._markets_at > MARKETS_TTL:
@@ -107,7 +129,7 @@ class HyperliquidPriceSource(PriceSource):
         end = end or utcnow()
         await self.markets()  # 合约列表取不到（又没有旧的）：整次失败
         out = Bars()
-        tried = 0
+        tried, down = 0, 0  # down：连不上（SourceUnavailable）的合约数
         for sym in symbols:
             coin = await self.coin(sym)
             if coin is None:
@@ -121,12 +143,14 @@ class HyperliquidPriceSource(PriceSource):
                     rows = pd.concat([older[older.index < first], rows]) if len(older) else rows
             except SourceError as exc:
                 out.failed[sym] = str(exc)
+                down += isinstance(exc, SourceUnavailable)
                 continue
             if len(rows):
                 out[sym] = rows[(rows.index >= start) & (rows.index < end)]
         if tried and len(out.failed) == tried:
             first = next(iter(out.failed.values()))
-            raise SourceError(f"[{self.name}] 夜盘 K 线全部取数失败（{'、'.join(out.failed)}）：{first[:200]}")
+            err = SourceUnavailable if down == tried else SourceError
+            raise err(f"[{self.name}] 夜盘 K 线全部取数失败（{'、'.join(out.failed)}）：{first[:200]}")
         if out.failed:
             log.warning("%s：%s 的 K 线取数失败（其余照常）：%s", self.name, "、".join(out.failed),
                         next(iter(out.failed.values()))[:200])

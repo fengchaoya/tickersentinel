@@ -486,7 +486,7 @@
     return {
       stage: "input",      // input（查代码 / 选方式）→ running（出方案）→ plan（方案）；error：出方案失败
       sym: "", lookup: null, lookupBusy: false, lookupError: null,
-      mode: canLookupPrices ? "linked" : "simple", theme: "",
+      mode: canLookupPrices ? "linked" : "simple", forced: false, theme: "",  // forced：“直接添加”是程序替读者换的，换代码时换回来
       job: null, progress: "", elapsed: 0, plan: null, planError: null, applyError: null, retryable: false,
       busy: false, toggling: null
     };
@@ -578,15 +578,16 @@
   }
 
   function modeChooser(A) {
+    var fresh = A.lookup && A.lookup.new_listing;  // 刚上市：日线不够打分，只能直接添加
     var opts = [
-      { mode: "linked", title: L("找联动（推荐）"), text: L("同业、基准、夜间信号、阈值按它自己的波动算；要 10–60 秒。"),
-        off: !canLookupPrices ? L("没有行情数据源：现在只能直接添加") : null },
-      { mode: "simple", title: L("直接添加"), text: L("先按默认设置盯，以后可以再找联动。"), off: null }
+      { mode: "linked", title: fresh ? L("找联动") : L("找联动（推荐）"), text: L("同业、基准、夜间信号、阈值按它自己的波动算；要 10–60 秒。"),
+        off: !canLookupPrices ? L("没有行情数据源：现在只能直接添加") : fresh ? fresh.text : null },
+      { mode: "simple", title: L("直接添加"), text: fresh ? L("先按默认设置盯，日线够了以后删掉再加，就能找联动。") : L("先按默认设置盯，以后可以再找联动。"), off: null }
     ];
-    if (opts[0].off && A.mode === "linked") A.mode = "simple";
+    if (opts[0].off && A.mode === "linked") { A.mode = "simple"; A.forced = true; }
     var group = h("div", { class: "hd-modes", role: "radiogroup", "aria-label": L("怎么加") }, opts.map(function (o) {
       return h("button", { type: "button", class: "hd-mode", role: "radio", "aria-checked": A.mode === o.mode ? "true" : "false",
-                           "data-mode": o.mode, disabled: !!o.off, onclick: function () { A.mode = o.mode; redrawLookup(); } }, [
+                           "data-mode": o.mode, disabled: !!o.off, onclick: function () { A.mode = o.mode; A.forced = false; redrawLookup(); } }, [
         h("span", { class: "hd-mode-radio", "aria-hidden": "true" }),
         h("span", { class: "hd-mode-text" }, [
           h("span", { class: "hd-mode-title", text: o.title }),
@@ -624,6 +625,7 @@
     if (!sym) { A.lookupError = L("先输入一个代码"); redrawLookup(); return; }
     var my = ++lookupSeq;
     A.lookupBusy = true; A.lookupError = null; A.lookup = null; A.planError = null;
+    if (A.forced) { A.mode = "linked"; A.forced = false; }
     renderAdd();
     api("GET", "/api/holdings/lookup?symbol=" + encodeURIComponent(sym)).then(function (r) {
       if (my !== lookupSeq || S.add !== A) return;
@@ -719,6 +721,8 @@
         h("span", { class: "ui-banner-text", text: A.planError || L("出方案失败") }),
         h("span", { class: "ui-banner-actions" }, [
           h("button", { type: "button", class: "ui-btn ui-btn-sm", text: L("返回"), onclick: function () { A.stage = "input"; A.planError = null; renderAdd(); } }),
+          A.mode === "linked" ? h("button", { type: "button", class: "ui-btn ui-btn-sm", "data-hd": "fallback", text: L("改用直接添加"),
+                                              onclick: function () { A.mode = "simple"; A.forced = true; startPlan(true); } }) : null,
           h("button", { type: "button", class: "ui-btn ui-btn-sm ui-btn-primary", text: L("重新出方案"), onclick: function () { startPlan(true); } })
         ])
       ])

@@ -69,7 +69,7 @@ FIELDS: tuple[Field, ...] = (
           "推送里显示的时间、定时简报和事件汇总都按这个时区（IANA 名称，如 America/Chicago、Asia/Shanghai）。"
           "一般和这台电脑的时区一样。"),
     Field("web.up_color", "general", "choice", "涨跌颜色",
-          "red：红涨绿跌（A 股、港股习惯）；green：绿涨红跌（美股习惯）。网页右上角也能临时切换。",
+          "red：红涨绿跌（A 股、港股习惯）；green：绿涨红跌（美股习惯）。网页导航栏里也能临时切换。",
           choices=(("red", "红涨绿跌"), ("green", "绿涨红跌")), apply="hot"),
     Field("llm.reader_profile", "general", "text", "读者画像",
           "写进大模型提示词的一段话：你是谁、熟悉什么、喜欢什么样的表达。简报、归因、对话都会参考。", apply="hot"),

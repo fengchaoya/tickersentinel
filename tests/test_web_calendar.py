@@ -139,7 +139,7 @@ async def test_month_view_places_events_by_local_day(settings):
     assert "is-past" in cell(html, "2026-10-20") and "拟减持" in cell(html, "2026-10-20")
     # 下个月的 11-01 在网格末尾（相邻月份，淡化）
     assert "is-out" in cell(html, "2026-11-01") and "韩国 10 月进出口" in cell(html, "2026-10-31")
-    assert "日历更新于" in html and "3 小时前" in html
+    assert "更新于 3 小时前" in html
     assert "&lt;script&gt;" in html and "<script>alert(1)" not in html
 
 
@@ -199,7 +199,7 @@ async def test_list_view_groups_by_local_day(settings):
     block = html[i28:html.index(">10-29<")]
     assert "美联储" in block and "13:00" in block
     wdc = html[html.index("西部数据 财报") - 1200: html.index("西部数据 财报") + 600]
-    assert "预计" in wdc and "盘后" in wdc and "badge-outline" in wdc
+    assert "预计" in wdc and "盘后" in wdc and "cal-flag is-est" in wdc
     assert "持仓</span>" in html[i27:i28]
     assert "感恩节" not in html  # 10-26 + 30 天 = 11-25，感恩节 11-26 不在范围
 
@@ -241,7 +241,7 @@ async def test_without_event_hub_reads_storage(settings):
     async with client(ctx) as c:
         html = (await c.get("/calendar")).text
         assert "SK海力士 三季度业绩" in cell(html, "2026-10-27") and "英特尔" not in html
-        assert "日历更新于" in html
+        assert "更新于" in html
         data = (await c.get("/api/events?start=2026-10-27&end=2026-10-27")).json()
     assert [e["key"] for e in data["events"]] == [SKHY_EARN.key]
 
@@ -305,11 +305,11 @@ async def test_list_range_and_tz_label(settings):
     async with client(ctx_for(settings)) as c:
         html = (await c.get("/calendar?view=list&days=14")).text
         assert "10-26 – 11-08" in html  # 今天算第 1 天，共 14 天
-        assert "（CDT/CST）" in html  # 11-01 夏令时结束，跨两个缩写
+        assert "时间为 CDT/CST" in html  # 11-01 夏令时结束，跨两个缩写
         oct_html = (await c.get("/calendar?month=2026-10")).text  # 网格 09-28 – 11-01：11-01 中午已是 CST
-        assert "America/Chicago 本地时间" in oct_html
+        assert "时间为 CDT/CST" in oct_html and 'title="America/Chicago"' in oct_html
         dec = (await c.get("/calendar?month=2026-12")).text
-        assert "本地时间（CST）" in dec  # 12 月整屏都是 CST（上面的“日历更新于”按更新那一刻，仍是 CDT）
+        assert "时间为 CST" in dec  # 12 月整屏都是 CST
         assert 'role="table"' in dec and 'role="cell"' in dec and 'role="grid' not in dec
 
 
@@ -328,7 +328,7 @@ async def test_event_detail_partial(settings):
 
         t = (await c.get("/partials/calendar/event", params={"key": WDC_EARN.key})).text
         assert "预计日期" in t and "Yahoo Finance" in t and "1.53（区间 1.40 ~ 1.70）" in t and "26.1 亿美元" in t
-        assert "盘后" in t and "badge-outline" in t
+        assert "盘后" in t and "ev-detail tone-co is-est" in t
 
         t = (await c.get("/partials/calendar/event", params={"key": MU_144.key})).text
         assert "张三（CEO）" in t and "10.0 万股，约 1,250 万美元" in t and "全天" not in t and "2026-10-21" in t
@@ -393,5 +393,23 @@ async def test_page_has_dialog_and_controls(settings):
         html = (await c.get("/calendar")).text
     assert '<dialog id="cal-dialog"' in html and "data-cal-close" in html
     assert 'data-ev-key="earnings:SKHY:2026Q4"' in html
-    for name in ("月历", "列表", "全部", "宏观", "公司", "持仓", "美联储", "虚线 = 预计日期"):
+    for name in ("月历", "列表", "全部", "宏观", "公司", "持仓", "美联储", "空心 = 预计日期"):
         assert name in html
+
+
+def test_tz_text_names_the_zone_outside_the_americas():
+    from zoneinfo import ZoneInfo
+
+    d = date(2026, 12, 1)
+    assert cv.tz_text(ZoneInfo("America/Chicago"), d, d) == "CST"
+    assert cv.tz_text(ZoneInfo("America/Chicago"), date(2026, 10, 26), date(2026, 11, 8)) == "CDT/CST"
+    assert cv.tz_text(ZoneInfo("Asia/Shanghai"), d, d) == "CST（Asia/Shanghai）"  # 和美国中部的 CST 重名
+    assert cv.tz_text(ZoneInfo("Asia/Singapore"), d, d) == "+08（Asia/Singapore）"
+
+
+async def test_view_class_does_not_clash_with_list_container(settings):
+    async with client(ctx_for(settings)) as c:
+        html = (await c.get("/calendar?view=list&days=30")).text
+        month = (await c.get("/calendar")).text
+    assert 'class="dt cal cal-v-list"' in html and 'class="dt cal cal-v-month"' in month
+    assert 'class="cal-item-tag"><i class="cal-dot" aria-hidden="true"></i><span>' in html  # 标签文字单独一层，放不下时省略号

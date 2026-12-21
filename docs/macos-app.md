@@ -194,7 +194,7 @@ TickerSentinel.app/Contents/
     网页据此认出在 app 窗口里（`web/common.py` 的 in_app），才显示“启动盯盘”“现在重启”“打开配置文件夹”这类按钮。
   - `WKUserContentController.add(弱引用代理, name: "tsen")`；网页 `window.webkit.messageHandlers.tsen.postMessage({id, action, payload})`。
     **只接受**主框架、且页面来自窗口里现在装的那个本机网页（正式网页的 web.port，或这一次的设置模式端口：http + 回环地址 + 该端口）的消息，其余静默丢掉
-    （`NativeBridge.accepts`）。`NativeBridge.parse`：id 是 1–64 个 `[A-Za-z0-9_-]`，action ∈ {start, restart, openDataFolder, chooseFolder}，
+    （`NativeBridge.accepts`）。`NativeBridge.parse`：id 是 1–64 个 `[A-Za-z0-9_-]`，action ∈ {start, restart, openDataFolder, chooseFolder, showMenu, dragWindow, syncWindow}（没有 stop：停止只能由用户在原生菜单里点），
     payload 为 null 或对象（只取字符串值）。
   - 回复一律在主线程 `evaluateJavaScript(window.tsenNativeReply(id, result))`（`NativeBridge.replyScript`：id 和 result 都经 JSONSerialization 编码，
     result 只放字符串 / 布尔 / 数字）；`result.error` 非空 = 失败，网页显示原文。同一个动作还没做完又来一次：回 `{error: "正在进行"}`。
@@ -204,6 +204,7 @@ TickerSentinel.app/Contents/
     回复早晚都行）。启动 / 重启的 busy 一直占到回复网页、刷新完状态（`AppModel.performFromWeb`），这期间原生的“启动”按钮不能点。
     `openDataFolder` → 在 Finder 里打开数据文件夹（`payload.sub == "config"` 时打开 settings.yaml 所在的文件夹：config/ 或 config.local/；修复页的按钮带它），回 `{ok:true}`。
     `chooseFolder` → NSOpenPanel，回 `{path}` 或 `{cancelled:true}`（页面暂不用）。都不弹原生的错误对话框（失败原因交回网页）。
+    `showMenu` / `dragWindow` / `syncWindow`：没有标题栏的窗口用，见 4.2「没有标题栏」。
   - 导航白名单（`WebEndpoint.classify(url, allowedPorts:)`）同样只放行现在装的那个端口：设置模式进程换了端口，旧端口和别的端口一样交给默认浏览器。
 - **`--home` 不动正式服务**：用 `--home` 临时指定数据文件夹、又没设 `TSEN_LAUNCHD_LABEL`（用的是正式 label）时，启动 / 停止 / 重启一律拒绝
   （`LaunchAgent.overrideRefusal`）：否则启动、重启会把常驻的 LaunchAgent 改成指向临时目录（RunAtLoad，以后每次登录都跑它），停止会停掉设置里那个数据文件夹的服务。
@@ -212,7 +213,20 @@ TickerSentinel.app/Contents/
 
 - 文案写中文原文、配英文表，和网页的做法一样：`L("中文")`。语言设置：跟随系统（默认）/ 中文 / English。
   选定后同时写进 WKWebView 的 cookie `tsen_lang`，网页跟着变；网页里点了“中 / EN”，外壳也跟着变（观察 cookie）。
-- **主窗口**：工具栏有状态标签、启动 / 停止 / 重启、刷新、“在浏览器中打开”（窗口里是设置模式网页时打开它的地址）。内容由
+  欢迎页（`SetupView`）和“请先拖到应用程序”那一屏（`InstallProblemView`）右上角有同一个开关（`LanguageSwitch`）：第一次打开、还没进网页时就能换，
+  语言名各用自己的文字写。跟随系统时选回系统那一种仍记成跟随系统（`LanguagePreference.choosing`，有测试）。
+- **没有标题栏**（2026-12-20，作者定：和总览样稿 A 一样）：`.windowStyle(.hiddenTitleBar)`，没有应用标题、状态标签和工具栏，网页铺到窗口最上面，红黄绿按钮落在侧栏上。
+  - 按钮搬到网页左下角运行状态旁的“⋯”：网页经 `showMenu`（payload 是按钮左上角的位置）请外壳弹**原生菜单**（`ServiceMenu`：状态、启动 / 停止 / 重启盯盘、刷新、
+    在浏览器中打开——窗口里是设置模式网页时打开它的地址）。应用菜单另有“盯盘”（启动 / 停止 / 重启）和“显示 → 刷新（⌘R）/ 在浏览器中打开”，原生占位页上也够得着。
+    能不能点只在 `AppModel.canStartService / canStopService / canRestartService` 里判断一次。
+  - 让位：`WindowChrome`（Core，有测试）把红黄绿按钮占的高、宽写成 `<html data-chrome="inline">` 上的 `--titlebar-h` / `--titlebar-w`；全屏、上面有原生提示条时是 0。
+    `ShellWebView` 的 `safeAreaInsets` 归零，不让 WebKit 自己把页面往下推。
+  - 拖窗口：网页在侧栏空白处、页头（`.page-head`、`[data-drag]`）、最上面一条的非交互处按下鼠标时发 `dragWindow`，外壳用记下的那次 mouseDown 调 `performDrag`；
+    连按两下照系统设置缩放 / 最小化。
+  - `syncWindow`：每次 `pageshow`、切换深浅色时发。外壳把 `NSApp.appearance` 设成和网页一样（不然系统浅色、网页深色时滚动条是白的），并把尺寸重写一次
+    （从后退缓存里拿出来的页面不重跑 WKUserScript：全屏时离开、退出全屏后返回，按钮会压住第一项）。
+  - 窗口上挂了一条空的 `NSToolbar`，只为让红黄绿按钮往里收一点；全屏时它会留在屏幕顶上盖住页头，所以进全屏前摘掉、完全退出后再装（装早了不生效）。
+- **主窗口**：内容由
   `WindowRoute.decide(state, setup, wantsSettings, wantsRepair, installProblem, pendingSetupPath, configBroken, holdServiceWeb)`（`TickerSentinelCore/SetupMode.swift`，有测试）决定：
   | 状态 | 窗口里 |
   |---|---|
@@ -277,7 +291,7 @@ TickerSentinel.app/Contents/
 ## 5. 打包（`packaging/macos/build.py`，只用标准库，`python3 packaging/macos/build.py [--clean] [--dmg] [--smoke]`；全部选项见 packaging/README.md）
 
 1. 从 `src/tickersentinel/__init__.py` 读版本（§1）；`swift build -c release --arch arm64`（在 packaging/macos 下）。
-2. 组装 `dist/TickerSentinel.app`：二进制、Info.plist（填版本）、图标（图标由脚本画出来：`make_icon.swift` 画 1024 图 → `sips` 缩放 → `iconutil`）。
+2. 组装 `dist/app.noindex/TickerSentinel.app`：二进制、Info.plist（填版本）、图标（图标由脚本画出来：`make_icon.swift` 画 1024 图 → `sips` 缩放 → `iconutil`）。
 3. 内核 wheel：把源码拷到 `.build-app/wheel-src/` 再 `uv build --wheel`（工作区不留 build/、egg-info），核对版本、`example_config/`、网页模板都在。
 4. Python 运行时：`uv python install 3.12` 拿到 uv 管理的 python-build-standalone（`uv python find --managed-python --no-project 3.12`，不加时会返回开发 .venv 的 python），
    整个目录拷进 `Resources/python`；去掉 `EXTERNALLY-MANAGED`；`uv pip install --python <它> --link-mode copy -r requirements.lock`，再 `--no-deps` 装内核 wheel、

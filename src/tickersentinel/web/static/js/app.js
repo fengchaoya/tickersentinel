@@ -7,7 +7,9 @@
    - 在 macOS app 的窗口里（<html data-shell="app">）：tsen.inApp = true；tsen.native 是和外壳通信的桥
      （available：window.webkit.messageHandlers.tsen 在不在；call(action, payload) → Promise，postMessage {id, action, payload}，
      外壳回调 window.tsenNativeReply(id, result)，result.error 是字符串时 reject；15 秒没回应 reject）。
-     约定的 action：restart、start、openDataFolder、chooseFolder（Swift 侧在第 5 段）
+     约定的 action：restart、start、openDataFolder、chooseFolder、showMenu、dragWindow、syncWindow（Swift 侧 SetupMode.swift 的 NativeAction）
+   - app 的窗口没有标题栏（<html data-chrome="inline">，外壳写上）：侧栏空白处、页面标题行、页面最上面一条按下鼠标 = 拖窗口；
+     侧栏左下角的“⋯”请外壳弹出原生菜单
    - 全局“要重启才生效”横幅（base.html 的 #restart-banner）：每 30 秒、每次写请求之后读 /api/status 的 restart_required；
      有外壳的桥时“现在重启”调 tsen.native.call("restart")，显示遮罩直到 /api/status 换了进程（pid）或待重启项清空。
      每次读到状态派发 "tsen:status"（detail = /api/status 的 JSON），重启完成派发 "tsen:restarted" */
@@ -116,6 +118,7 @@
       var nxt = cur === "" ? "light" : cur === "light" ? "dark" : "";
       if (nxt) html.dataset.theme = nxt; else delete html.dataset.theme;
       store.set("tsen.theme", nxt || null);
+      syncWindow();
       emitColors();
       toast(nxt === "light" ? t("浅色") : nxt === "dark" ? t("深色") : t("跟随系统"));
     } else if (act === "restart-monitor") {
@@ -143,7 +146,7 @@
   // htmx 的请求也带上 token
   document.addEventListener("htmx:configRequest", function (e) { e.detail.headers["X-Tsen-Token"] = token; });
 
-  // 顶栏运行状态（#status-dot，每 30 秒轮询）取不到时：连不上不 swap，绿点“运行中”会一直留着（审查 frontother-7）。
+  // 导航栏里的运行状态（#status-dot，每 30 秒轮询）取不到时：连不上不 swap，绿点“运行中”会一直留着（审查 frontother-7）。
   // 换成红点“网页服务连不上”（DOM 接口写），下一次成功的轮询自然覆盖回来；连不上的提示只在第一次弹，不是每 30 秒一次
   var statusDown = false;
   function inStatusDot(elt) { return !!(elt && elt.closest && elt.closest("#status-dot")); }
@@ -156,7 +159,15 @@
     var dot = document.createElement("span");
     dot.className = "dot dot-bad";
     pill.appendChild(dot);
-    pill.appendChild(document.createTextNode(t("网页服务连不上")));
+    // 同 partials/status_dot.html：整句给宽的侧栏，短的给窄屏
+    [["st", t("网页服务连不上")], ["st-s", t("断开")]].forEach(function (x) {
+      var s = document.createElement("span");
+      s.className = x[0];
+      s.textContent = x[1];
+      pill.appendChild(s);
+    });
+    pill.setAttribute("role", "img");
+    pill.setAttribute("aria-label", t("网页服务连不上"));
     box.textContent = "";
     box.appendChild(pill);
   }
@@ -168,7 +179,7 @@
   // 自己处理错误的区域加 data-own-errors，这里就不再弹提示
   document.addEventListener("htmx:responseError", function (e) {
     var elt = e.detail.elt;
-    if (inStatusDot(elt)) {  // 运行状态的轮询出错：顶栏自己显示，不弹提示
+    if (inStatusDot(elt)) {  // 运行状态的轮询出错：小标自己显示，不弹提示
       var st = e.detail.xhr ? e.detail.xhr.status : 0;
       if (st >= 500 || st === 0) { markStatusDown(t("网页服务出错（{s}）", { s: st || t("网络") })); }
       return;
@@ -237,6 +248,35 @@
       });
     }
   };
+
+  // app 自己画的滚动条、菜单、提示条跟着网页用同一种外观（空 = 跟随系统），并拿到现在的标题栏尺寸
+  // （pageshow：后退 / 前进从缓存里拿出来的页面留着离开时的尺寸，比如那时是全屏）
+  function syncWindow() {
+    if (native.available) native.call("syncWindow", { theme: html.dataset.theme || "" }).catch(function () { });
+  }
+  window.addEventListener("pageshow", syncWindow);
+
+  // ───── 没有标题栏的 app 窗口：拖动、左下角的菜单 ─────
+  var NO_DRAG = "a, button, input, select, textarea, label, summary, canvas, [data-no-drag], [role=button], [role=tab], [role=menuitem], [tabindex], [contenteditable], [draggable=true], dialog";
+  function dragZone(e) {
+    var el = e.target;
+    if (!el || !el.closest || el.closest(NO_DRAG) || getComputedStyle(el).cursor === "pointer") return false;
+    // 整页的滚动条（覆盖式的不占宽度，从右边缘算 16px）
+    if (html.scrollHeight > html.clientHeight && e.clientX >= Math.min(html.clientWidth, window.innerWidth - 16)) return false;
+    if (el.closest(".side, .page-head, [data-drag]")) return true;
+    return e.clientY < (parseFloat(html.style.getPropertyValue("--titlebar-h")) || 0);
+  }
+  document.addEventListener("mousedown", function (e) {
+    if (html.dataset.chrome !== "inline" || !native.available || e.button !== 0 || e.ctrlKey || e.defaultPrevented || !dragZone(e)) return;
+    e.preventDefault();  // 不选中文字
+    native.call("dragWindow").catch(function () { /* 拖不动就算了 */ });
+  });
+  document.addEventListener("click", function (e) {
+    var btn = e.target.closest && e.target.closest('[data-action="shell-menu"]');
+    if (!btn) return;
+    var r = btn.getBoundingClientRect(), v = window.visualViewport || { offsetLeft: 0, offsetTop: 0, scale: 1 };  // 双指放大过时换成窗口里的位置
+    native.call("showMenu", { left: String((r.left - v.offsetLeft) * v.scale), top: String((r.top - v.offsetTop) * v.scale) }, { timeout: 600000 }).catch(function () { /* 菜单没弹出来：应用菜单里还有 */ });
+  });
 
   // ───── 要重启才生效：全局横幅 + 重启遮罩 ─────
   var STATUS_EVERY = 30000;
@@ -361,6 +401,19 @@
     statusTimer = setInterval(function () { if (!document.hidden && !restarting) refreshStatus(); }, STATUS_EVERY);
     document.addEventListener("visibilitychange", function () { if (!document.hidden && !restarting) refreshStatus(); });
   }
+
+  // 弹出框（<details data-pop>，如宏观页的“自定义”）：点外面、按 Esc 收起，Esc 后焦点回到按钮
+  document.addEventListener("click", function (e) {
+    document.querySelectorAll("details[data-pop][open]").forEach(function (d) { if (!d.contains(e.target)) d.removeAttribute("open"); });
+  });
+  document.addEventListener("keydown", function (e) {
+    if (e.key !== "Escape") return;
+    document.querySelectorAll("details[data-pop][open]").forEach(function (d) {
+      d.removeAttribute("open");
+      var s = d.querySelector("summary");
+      if (s && d.contains(document.activeElement)) s.focus();
+    });
+  });
 
   window.tsen = { token: token, fetch: tfetch, json: json, colors: colors, toast: toast, fmtPct: fmtPct, store: store,
                   refreshToken: refreshToken, t: t, lang: lang, inApp: inApp, native: native,

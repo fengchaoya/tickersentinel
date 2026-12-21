@@ -1,143 +1,93 @@
 {% extends "base.html" %}
+{# 异动列表（2026-12-20 重排，和总览、详情页同一套样式）：标题行（时间范围、导出）；左边按天分组、每条两行（发生了什么 / 原因），
+   右边窄栏是带条数的筛选项。数据见 pages/alerts.page、alerts_data.facet_counts #}
 {% block title %}{{ _('异动') }} · tickersentinel{% endblock %}
-{% block head %}<link rel="stylesheet" href="{{ static('css/alerts.css') }}">{% endblock %}
-{% block content %}
-<div class="page-head">
-  <div>
-    <h1>{{ _('异动') }}</h1>
-    <div class="sub">{{ _('每一次急涨急跌的记录：触发条件、板块 / 个股拆分、当时的归因与你的标注。时间为 {tz}（{zone}）。', tz=now|tzabbr, zone=settings.timezone) }}</div>
-  </div>
-  <div class="row">
-    <a class="btn btn-sm" href="{{ csv_href }}" download title="{{ _('按当前筛选导出全部记录（UTF-8，Excel 可直接打开）') }}">{{ _('导出 CSV') }}</a>
-  </div>
-</div>
-
-<form class="card filter-bar" method="get" action="/alerts" data-autosubmit>
-  <div class="seg-ctl" role="group" aria-label="{{ _('时间范围') }}">
-    {% for key, name, _days in ranges %}
-    <a href="/alerts{{ f.query(range=key) }}" class="{% if f.range == key %}on{% endif %}"{% if f.range == key %} aria-current="true"{% endif %}>{{ _(name) }}</a>
-    {% endfor %}
-  </div>
-  <input type="hidden" name="range" value="{{ f.range }}">
-  <label class="fb-item"><span>{{ _('代码') }}</span>
-    <select name="symbol">
-      <option value="">{{ _('全部') }}</option>
-      {% for o in symbols %}<option value="{{ o.value }}"{% if f.symbol == o.value %} selected{% endif %}>{{ o.text }}</option>{% endfor %}
-    </select>
-  </label>
-  <label class="fb-item"><span>{{ _('时段') }}</span>
-    <select name="seg">
-      <option value="">{{ _('全部') }}</option>
-      {% for key, name in segments %}<option value="{{ key }}"{% if f.seg == key %} selected{% endif %}>{{ _(name) }}</option>{% endfor %}
-    </select>
-  </label>
-  <label class="fb-item"><span>{{ _('规则') }}</span>
-    <select name="rule">
-      <option value="">{{ _('全部') }}</option>
-      {% for key, name in rules %}<option value="{{ key }}"{% if f.rule == key %} selected{% endif %}>{{ _(name) }}</option>{% endfor %}
-    </select>
-  </label>
-  <label class="fb-item"><span>{{ _('标注') }}</span>
-    <select name="labeled">
-      <option value="">{{ _('全部') }}</option>
-      {% for key, name in labeled_opts %}<option value="{{ key }}"{% if f.labeled == key %} selected{% endif %}>{{ _(name) }}</option>{% endfor %}
-    </select>
-  </label>
-  <noscript><button class="btn btn-sm" type="submit">{{ _('筛选') }}</button></noscript>
-  {% if f.active %}<a class="btn btn-sm fb-clear" href="/alerts{{ f.query(symbol='', seg='', rule='', labeled='') }}">{{ _('清除筛选') }}</a>{% endif %}
-</form>
-
-{% if summary.total %}
-<div class="summary-line">
-  <span class="sum-total"><strong class="num">{{ summary.total }}</strong> {{ _('条') }}</span>
-  <span class="muted small">{{ _('涨') }} <span class="up num">{{ summary.up }}</span> · {{ _('跌') }} <span class="down num">{{ summary.down }}</span></span>
-  <span class="sum-sep"></span>
-  {% for s in summary.symbols[:12] %}
-  <a class="chip{% if f.symbol == s.symbol %} on{% endif %}" href="/alerts{{ f.query(symbol='' if f.symbol == s.symbol else s.symbol) }}" title="{{ _('只看 {s}', s=s.display) }}">{{ s.display }} <span class="num">{{ s.count }}</span></a>
-  {% endfor %}
-  {% if summary.symbols|length > 12 %}<span class="muted small">{{ _('等 {n} 个', n=summary.symbols|length) }}</span>{% endif %}
-  <span class="sum-sep"></span>
-  {% for s in summary.segments %}
-  <a class="chip chip-quiet{% if f.seg == s.seg %} on{% endif %}" href="/alerts{{ f.query(seg='' if f.seg == s.seg else s.seg) }}">{{ _(s.name) }} <span class="num">{{ s.count }}</span></a>
-  {% endfor %}
-</div>
+{% block head %}<link rel="stylesheet" href="{{ static('css/detail.css') }}"><link rel="stylesheet" href="{{ static('css/list.css') }}"><link rel="stylesheet" href="{{ static('css/alerts.css') }}">{% endblock %}
+{% block body_class %} is-detail{% endblock %}
+{% macro why(v) %}
+{% if v.lead %}
+<p class="al-y">{% if v.lead.missing %}<span class="muted">{{ _('同一波行情，原来那条已经不在了') }}</span>
+  {%- else %}<a class="al-same" href="/alerts/{{ v.lead.id }}">{% set at = v.lead.ts|local('%H:%M' if v.lead.ts|local('%F') == v.ts|local('%F') else '%m-%d %H:%M') %}{{ _('和 {t} {s} 那条是同一波', t=at, s=v.lead.other) if v.lead.other else _('和 {t} 那条是同一波', t=at) }}</a>{% endif %}</p>
+{% elif v.fallback %}
+<p class="al-y muted">{{ _('没有大模型的归因，列了 {n} 条相关新闻', n=v.fallback.news|length) if v.fallback.news else _('没有大模型的归因，也没有找到相关新闻') }}</p>
+{% elif v.summary %}
+<p class="al-y">{% if v.driver %}<span class="al-drv" title="{{ _('主导') }}">{{ _(v.driver) }}</span>{% endif %}{{ v.summary }}</p>
+{% else %}
+<p class="al-y muted">{{ _('还没有归因') }}</p>
 {% endif %}
+{% if v.label or v.notes %}
+<p class="al-tag" title="{{ v.label or v.notes }}{% if v.label and v.notes %}{{ _('（{x}）', x=v.notes) }}{% endif %}"><span>{{ _('标注') if v.label else _('备注') }}</span>{{ v.label or v.notes }}{% if v.label and v.notes %} <span class="nt">{{ v.notes }}</span>{% endif %}</p>
+{% endif %}
+{% endmacro %}
+{% block content %}
+<div class="dt ls">
+  <header class="dt-head" data-drag>
+    <div class="dt-ht dt-line">
+      <h1>{{ _('异动') }}</h1>
+      <div class="dt-sub">
+        <span>{{ _('{n} 条', n=total) }}</span>
+        {% if total %}<span>{{ _('涨') }} <b class="up">{{ up }}</b></span><span>{{ _('跌') }} <b class="down">{{ down }}</b></span>{% endif %}
+        <span title="{{ settings.timezone }}">{{ _('时间为 {tz}', tz=now|tzabbr) }}</span>
+      </div>
+    </div>
+    <div class="dt-acts">
+      <nav class="ls-seg" aria-label="{{ _('时间范围') }}">
+        {% for key, name, _days in ranges %}
+        <a href="/alerts{{ f.query(range=key) }}"{% if f.range == key %} class="on" aria-current="true"{% endif %}>{{ _(name) }}</a>
+        {% endfor %}
+      </nav>
+      <a class="dt-pill" href="{{ csv_href }}" download title="{{ _('按当前筛选导出全部记录（UTF-8，Excel 可直接打开）') }}">{{ _('导出 CSV') }}</a>
+    </div>
+  </header>
 
-<div class="card">
-  {% if not groups %}
-    <div class="empty">
-      {% if total_all == 0 %}
+  <div class="ls-mid{{ ' is-bare' if not facets }}">
+    {% if facets %}
+    <aside class="ls-rail" aria-label="{{ _('筛选') }}">
+      {% if clear_href %}<a class="dt-pill ls-clear" href="{{ clear_href }}">{{ _('清除筛选') }}</a>{% endif %}
+      {% include "partials/facets.html" %}
+    </aside>
+    {% endif %}
+    <div class="ls-main">
+      {% if not groups %}
+      <div class="ls-empty">
+        {% if total_all == 0 %}
         <p><strong>{{ _('还没有异动记录') }}</strong></p>
         <p>{{ _('tsen run 检测到急涨急跌时会记在这里（只在出现异动时才有记录）。') }}</p>
-      {% else %}
+        {% else %}
         <p><strong>{{ _('这个筛选条件下没有异动') }}</strong></p>
         <p>
           {% if f.range != 'all' %}<a href="/alerts{{ f.query(range='all') }}">{{ _('看全部时间') }}</a>{% endif %}
-          {% if f.active %}{% if f.range != 'all' %} · {% endif %}<a href="/alerts{{ f.query(symbol='', seg='', rule='', labeled='') }}">{{ _('清除筛选') }}</a>{% endif %}
+          {% if clear_href %}{% if f.range != 'all' %} · {% endif %}<a href="{{ clear_href }}">{{ _('清除筛选') }}</a>{% endif %}
         </p>
+        {% endif %}
+      </div>
       {% endif %}
-    </div>
-  {% else %}
-  <div class="table-wrap">
-    <table class="data alerts-table">
-      <thead>
-        <tr>
-          <th>{{ _('时间') }}</th><th>{{ _('代码') }}</th><th>{{ _('时段') }}</th><th>{{ _('触发') }}</th><th class="num">{{ _('涨跌') }}</th><th class="num">{{ _('较参照') }}</th>
-          <th>{{ _('拆分') }}</th><th>{{ _('归因') }}</th><th>{{ _('标注') }}</th>
-        </tr>
-      </thead>
       {% for g in groups %}
-      <tbody>
-        <tr class="day-row"><th colspan="9">{{ g.title }} <span class="muted">· {{ _('{n} 条', n=g.rows|length) }}</span></th></tr>
-        {% for v in g.rows %}
-        <tr class="clickable{% if v.broken %} broken{% endif %}" data-href="/alerts/{{ v.id }}">
-          <td class="nowrap"><a class="t-link" href="/alerts/{{ v.id }}"><span class="num">{{ v.ts|local('%H:%M') }}</span></a>
-            <div class="muted small num">{{ v.ts|local('%m-%d') }}</div></td>
-          <td class="nowrap">
-            <strong class="sym">{{ v.display }}</strong>
-            {% if v.kind %}<span class="badge badge-outline">{{ v.kind }}</span>{% endif %}
-            {% if v.name %}<div class="muted small ellipsis" title="{{ v.name }}">{{ v.name }}</div>{% endif %}
-          </td>
-          <td><span class="badge {{ v.seg_badge }}">{{ v.seg_name }}</span></td>
-          <td class="trig" title="{{ v.describes|join(_('；')) }}">
-            <span>{{ v.headline }}</span>
-            {% if v.is_escalation %}<span class="badge badge-amber">{{ _('扩大') }}</span>{% endif %}
-            {% if v.describes|length > 1 %}<span class="muted small">+{{ v.describes|length - 1 }}</span>{% endif %}
-          </td>
-          <td class="num nowrap {{ 'up' if v.direction > 0 else 'down' if v.direction < 0 else 'flat' }}">
-            {{ '▲' if v.direction > 0 else '▼' if v.direction < 0 else '' }} {{ v.move_pct|pct }}
-          </td>
-          <td class="num nowrap"><span class="{{ v.day_change_pct|ud }}">{{ v.day_change_pct|pct }}</span>
-            <div class="muted small">{{ v.ref_label }}</div></td>
-          <td class="split-cell">
-            {% if v.sector_pct is not none and v.idio_pct is not none %}
-              {% if v.bar %}<div class="split-bar" title="{{ _('板块 {a}% · 个股 {b}%（按绝对值）', a=v.bar.sector, b=v.bar.idio) }}"><i class="sb-sector" style="width: {{ v.bar.sector }}%"></i><i class="sb-idio" style="width: {{ v.bar.idio }}%"></i></div>{% endif %}
-              <div class="small nowrap">{{ _('板块') }} <span class="{{ v.sector_pct|ud }}">{{ v.sector_pct|pct }}</span> · {{ _('个股') }} <span class="{{ v.idio_pct|ud }}">{{ v.idio_pct|pct }}</span></div>
-            {% else %}<span class="muted">—</span>{% endif %}
-          </td>
-          <td class="attr-cell">
-            {% if v.same_wave_as %}
-              <span class="badge badge-outline">{{ _('同一波') }}</span> <a href="/alerts/{{ v.same_wave_as }}" class="small">{{ _('见 #{i}', i=v.same_wave_as) }}</a>
-            {% elif v.summary %}
-              {% if v.driver %}<span class="badge {{ v.driver_badge }}">{{ _(v.driver) }}</span>{% endif %}
-              <span class="small" title="{{ v.summary }}">{{ v.summary|truncate(56, true, '…') }}</span>
-            {% else %}<span class="muted small">{{ _('还没有归因') }}</span>{% endif %}
-          </td>
-          <td class="label-cell">
-            {% if v.label %}<span class="small" title="{{ v.label }}{% if v.notes %}{{ _('（{x}）', x=v.notes) }}{% endif %}">{{ v.label|truncate(28, true, '…') }}</span>
-            {% elif v.notes %}<span class="small muted" title="{{ v.notes }}">{{ _('备注：') }}{{ v.notes|truncate(20, true, '…') }}</span>
-            {% else %}<span class="muted">—</span>{% endif %}
-          </td>
-        </tr>
-        {% endfor %}
-      </tbody>
+      <section class="ls-day" aria-label="{{ g.title }}">
+        <h2 class="ls-dh" title="{{ g.title }}">{% if g.rel %}{{ g.rel }} <span>{{ g.date }} {{ g.weekday }}</span>{% else %}{{ g.date }} {{ g.weekday }}{% endif %} <span class="n">{{ _('{n} 条', n=g.n) }}</span></h2>
+        <ol>
+          {% for v in g.rows %}
+          <li class="al-row{{ ' is-follow' if v.lead }}{{ ' is-broken' if v.broken }}">
+            <div class="al-t"><b>{{ v.ts|local('%H:%M') }}</b><small>{{ v.seg_name }}</small></div>
+            <div class="al-s"><b>{{ v.display }}</b>{% if v.name or v.kind %}<small>{{ v.name }}{% if v.name and v.kind %} · {% endif %}{{ v.kind or '' }}</small>{% endif %}</div>
+            <div class="al-w">
+              <a class="al-h {{ 'up' if v.direction > 0 else 'down' if v.direction < 0 else 'flat' }}" href="/alerts/{{ v.id }}" title="{{ v.describes|join(_('；')) }}">{{ v.headline }}</a>
+              {%- if v.is_escalation %} <small title="{{ _('同一波行情幅度扩大到 2 倍以上，突破冷却又推了一次') }}">{{ _('扩大') }}</small>{% endif %}
+              {%- if v.describes|length > 1 %} <small title="{{ v.describes|join(_('；')) }}">{{ _('另有 {n} 项触发', n=v.describes|length - 1) }}</small>{% endif %}
+              {{ why(v) }}
+            </div>
+            <div class="al-n">
+              {% if v.day_change_pct is not none %}<span><small>{{ v.ref_label }}</small> <b class="{{ v.day_change_pct|ud }}">{{ v.day_change_pct|pct }}</b></span>{% endif %}
+              {% if v.sector_pct is not none and v.idio_pct is not none %}<small title="{{ _('这一波里板块带动的部分和个股自己的部分') }}">{{ _('板块') }} {{ v.sector_pct|pct }} · {{ _('个股') }} {{ v.idio_pct|pct }}</small>{% endif %}
+            </div>
+          </li>
+          {% endfor %}
+        </ol>
+      </section>
       {% endfor %}
-    </table>
+      {% if truncated %}<p class="ls-foot">{{ _('只显示最近 {n} 条（共 {t} 条）：缩小时间范围，或导出 CSV 看全部。', n=max_rows, t=total) }}</p>{% endif %}
+    </div>
   </div>
-  {% if truncated %}
-  <div class="card-f note">{{ _('只显示最近 {n} 条（共 {t} 条）：缩小时间范围，或导出 CSV 看全部。', n=max_rows, t=summary.total) }}</div>
-  {% endif %}
-  {% endif %}
 </div>
 {% endblock %}
 {% block scripts %}<script src="{{ static('js/alerts.js') }}"></script>{% endblock %}

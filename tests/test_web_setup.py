@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import shutil
 from pathlib import Path
 
@@ -188,6 +189,9 @@ async def test_setup_mode_nav_and_redirects(setup_home):
         assert r.status_code == 200
         assert 'href="/settings"' in r.text and 'href="/holdings"' in r.text and 'href="/setup"' in r.text
         assert 'href="/alerts"' not in r.text and 'data-mode="setup"' in r.text
+        side = r.text[r.text.index('<header class="side">'):r.text.index("</header>")]  # 同一个左侧栏，只有三页、不分组
+        assert re.findall(r'class="tab[^"]*"[^>]*><svg.*?</svg>([^<]+)</a>', side) == ["设置", "持仓", "向导"]
+        assert "tab-gap" not in side and 'class="tab active" aria-current="page"' in side and 'id="status-dot"' in side
         for path in ("/settings", "/holdings", "/setup/repair"):
             assert (await c.get(path)).status_code == 200, path
         r = await c.get("/api/status")

@@ -428,7 +428,7 @@ class BriefBuilder:
             "【行情】", *(snapshot or ["（无）"]),
         ]
         if events:
-            parts += ["【近期日程】（宏观：议息、经济数据、国债拍卖、休市等；公司：财报、内部人拟减持、锁定期到期等）",
+            parts += ["【近期日程】（宏观：议息、经济数据、国债拍卖、休市等；公司：财报、内部人拟减持、解禁、指数纳入 / 移出等）",
                       *events_prompt_lines(events, tz)]
         if recap:
             parts += ["【盘中异动记录】", *recap]

@@ -2,46 +2,8 @@ import AppKit
 import SwiftUI
 import TickerSentinelCore
 
-extension ServiceState.Tone {
-    var color: Color {
-        switch self {
-        case .green: return .green
-        case .yellow: return .orange
-        case .red: return .red
-        case .gray: return .secondary
-        }
-    }
-}
-
-/// 彩色小圆点 + 状态文字
-struct StatusBadge: View {
-    @ObservedObject var model: AppModel
-
-    var body: some View {
-        HStack(spacing: 6) {
-            Circle()
-                .fill(model.state.tone.color)
-                .frame(width: 8, height: 8)
-                .shadow(color: model.state.tone.color.opacity(0.6), radius: model.state == .running ? 2 : 0)
-            Text(L(model.state.title))
-                .font(.callout.weight(.medium))
-            if let busy = model.busy {
-                ProgressView().controlSize(.small)
-                Text(busy).font(.callout).foregroundStyle(.secondary)
-            }
-        }
-        .padding(.horizontal, 8)
-        .help(statusHelp)
-    }
-
-    private var statusHelp: String {
-        var parts = [L("数据文件夹：{0}", model.home)]
-        if let hb = model.heartbeatText { parts.append(L("最后一次心跳：{0}", hb)) }
-        return parts.joined(separator: "\n")
-    }
-}
-
-/// 主窗口：工具栏（状态、启动 / 停止 / 重启、刷新、在浏览器中打开）+ 网页或原生占位页。
+/// 主窗口：网页或原生占位页，没有标题栏和工具栏——网页铺到窗口最上面，红黄绿按钮落在它的侧栏上（WindowChrome 告诉网页让出多大）。
+/// 运行状态在网页左下角；启动 / 停止 / 重启、刷新、在浏览器中打开在它旁边的“⋯”（ServiceMenu）和应用菜单里。
 struct MainWindow: View {
     @ObservedObject var model: AppModel
     @StateObject private var web: WebController
@@ -52,12 +14,16 @@ struct MainWindow: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            if model.installProblem == nil { NoticeBanners(model: model) }
-            content
+        GeometryReader { geo in
+            VStack(spacing: 0) {
+                if model.hasNotices { NoticeBanners(model: model) }
+                content
+            }
+            .onAppear { web.titlebar(height: titlebarHeight(geo)) }
+            .onChange(of: titlebarHeight(geo)) { _, h in web.titlebar(height: h) }
         }
+            .background(WindowSetup())
             .frame(minWidth: 720, minHeight: 480)
-            .toolbar { toolbar }
             .navigationTitle("TickerSentinel")
             .onAppear {
                 model.windowAppeared()
@@ -67,6 +33,9 @@ struct MainWindow: View {
             .onChange(of: model.route) { _, _ in syncWeb() }
             .onChange(of: model.port) { _, _ in syncWeb() }
             .onChange(of: model.setupBaseURL) { _, _ in syncWeb() }
+            .onChange(of: model.reloadSerial) { _, _ in
+                if model.route.isServiceWeb || (model.route.isSetupWeb && model.setupBaseURL != nil) { web.reload() }
+            }
             .onChange(of: model.navigationSerial) { _, _ in syncWeb(force: true) }
             // 正式网页加载失败（服务重启中、换端口的那一下）之后服务跑起来了：自动再加载一次，不用手动点“重试”
             .onChange(of: model.state) { _, new in
@@ -77,6 +46,11 @@ struct MainWindow: View {
             }
     }
 
+    /// 网页要给标题栏让出的高度：上面有提示条时提示条已经垫在标题栏下面，全屏时没有标题栏，都是 0
+    private func titlebarHeight(_ geo: GeometryProxy) -> Double {
+        model.hasNotices ? 0 : geo.safeAreaInsets.top
+    }
+
     @ViewBuilder private var content: some View {
         switch model.route {
         case .installProblem:
@@ -85,7 +59,7 @@ struct MainWindow: View {
             if let err = web.loadError {
                 PlaceholderView(model: model, override: .webFailed(err), retry: { web.reload(); model.refreshNow() })
             } else {
-                WebViewRepresentable(controller: web)
+                WebViewRepresentable(controller: web).ignoresSafeArea(edges: .top)
             }
         case .setupWeb:
             if let err = model.setupError {
@@ -99,7 +73,7 @@ struct MainWindow: View {
             } else if let err = web.loadError {
                 PlaceholderView(model: model, override: .setupWebFailed(err), retry: { web.reload(); model.refreshNow() })
             } else {
-                WebViewRepresentable(controller: web)
+                WebViewRepresentable(controller: web).ignoresSafeArea(edges: .top)
             }
         case .native:
             PlaceholderView(model: model, override: nil, retry: nil)
@@ -121,33 +95,37 @@ struct MainWindow: View {
             web.reset()
         }
     }
+}
 
-    @ToolbarContentBuilder private var toolbar: some ToolbarContent {
-        ToolbarItem(placement: .navigation) {
-            StatusBadge(model: model)
+/// 给窗口挂一条空的工具栏：只为了让标题栏高一点、红黄绿按钮往里收（没有工具栏时按钮紧贴窗口左上角）。里面什么都没有，也看不见。
+/// 全屏时工具栏会一直占着屏幕顶上一条、盖住页头：进全屏前摘掉，退出后装回。
+private struct WindowSetup: NSViewRepresentable {
+    final class Probe: NSView {
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            NotificationCenter.default.removeObserver(self)
+            guard let window else { return }
+            let center = NotificationCenter.default
+            center.addObserver(self, selector: #selector(remove), name: NSWindow.willEnterFullScreenNotification, object: window)
+            center.addObserver(self, selector: #selector(install), name: NSWindow.didExitFullScreenNotification, object: window)
+            if !window.styleMask.contains(.fullScreen) { install() }
         }
-        ToolbarItemGroup(placement: .primaryAction) {
-            Button { model.start() } label: { Label(L("启动"), systemImage: "play.fill") }
-                .help(L("启动盯盘"))
-                .disabled(model.busy != nil || model.state.serviceActive || !model.state.canStart || model.installProblem != nil)
-            Button { model.stop() } label: { Label(L("停止"), systemImage: "stop.fill") }
-                .help(L("停止盯盘"))
-                .disabled(model.busy != nil || model.observation?.launchd == nil)
-            Button { model.restart() } label: { Label(L("重启"), systemImage: "arrow.triangle.2.circlepath") }
-                .help(L("重启盯盘"))
-                .disabled(model.busy != nil || model.observation?.launchd == nil || model.installProblem != nil)
-            Divider()
-            Button {
-                if model.route.isServiceWeb || (model.route.isSetupWeb && model.setupBaseURL != nil) { web.reload() }
-                model.refreshNow()
-            } label: { Label(L("刷新"), systemImage: "arrow.clockwise") }
-                .help(L("刷新"))
-                .keyboardShortcut("r", modifiers: .command)
-            Button { model.openInBrowser() } label: { Label(L("在浏览器中打开"), systemImage: "safari") }
-                .help(L("在浏览器中打开"))
-                .disabled(!model.canOpenInBrowser)
+
+        @objc private func remove() { window?.toolbar = nil }
+
+        @objc private func install() {
+            guard let window, window.toolbar == nil else { return }
+            let bar = NSToolbar(identifier: "main")
+            bar.displayMode = .iconOnly
+            bar.allowsUserCustomization = false
+            window.toolbarStyle = .unifiedCompact
+            window.toolbar = bar
+            window.titlebarSeparatorStyle = .none
         }
     }
+
+    func makeNSView(context: Context) -> Probe { Probe() }
+    func updateNSView(_ nsView: Probe, context: Context) {}
 }
 
 /// 主窗口顶部的提示条：服务还在跑旧版本、服务在跑但配置读不通（网页照常显示）、端口被占（设置模式网页上方）。
@@ -158,7 +136,7 @@ struct NoticeBanners: View {
         VStack(spacing: 0) {
             if case .portConflict(let port, let serviceLoaded) = model.state, model.route.isSetupWeb {
                 if serviceLoaded {
-                    // 盯盘照常在跑，只是没起网页：改了端口要重启才用上（工具栏的“启动”是灰的）
+                    // 盯盘照常在跑，只是没起网页：改了端口要重启才用上（菜单里的“启动盯盘”是灰的）
                     banner("exclamationmark.triangle.fill",
                            L("端口 {0} 被另一个 tickersentinel 占用，盯盘在跑但没有网页：在下面的“网页端口”改一个、保存，再重启盯盘。",
                              String(port))) {
@@ -202,8 +180,24 @@ struct NoticeBanners: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
-        .background(Color.orange.opacity(0.12))
+        .background(Color.orange.opacity(0.12).ignoresSafeArea(edges: .top))
         .overlay(alignment: .bottom) { Divider() }
+    }
+}
+
+/// “中文 / English”切换：第一次打开时（还没进网页、也还不知道设置在哪）就能换语言。和“设置”里的语言、网页的“中 / EN”是同一个开关。
+struct LanguageSwitch: View {
+    @ObservedObject var model: AppModel
+
+    var body: some View {
+        Picker(L("语言"), selection: Binding(get: { model.language }, set: { model.adoptLanguage($0) })) {
+            // 语言名用它自己的文字写：看不懂当前界面的人也认得
+            Text(LanguagePreference.zh.displayName).tag(AppLanguage.zh)
+            Text(LanguagePreference.en.displayName).tag(AppLanguage.en)
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .fixedSize()
     }
 }
 
@@ -214,7 +208,8 @@ struct InstallProblemView: View {
 
     var body: some View {
         VStack(spacing: 18) {
-            Spacer(minLength: 40)
+            HStack { Spacer(); LanguageSwitch(model: model) }
+            Spacer(minLength: 20)
             Image(systemName: "arrow.down.app")
                 .font(.system(size: 52, weight: .light))
                 .foregroundStyle(Color.orange)
@@ -370,6 +365,13 @@ struct PlaceholderView: View {
                 case (nil, .running):
                     ProgressView()
                 }
+                // 启动中 / 停止中自己有转圈，首次设置自己显示
+                if let busy = model.busy, ![.starting, .stopping, .notInitialized].contains(model.state) {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text(busy).font(.callout).foregroundStyle(.secondary)
+                    }
+                }
                 Spacer(minLength: 40)
             }
             .frame(maxWidth: 640)
@@ -410,6 +412,8 @@ struct SetupView: View {
                     Text(L("欢迎使用 TickerSentinel")).font(.title.weight(.semibold))
                     Text(L("先准备一个数据文件夹：配置、密钥、数据库和日志都放在里面。")).foregroundStyle(.secondary)
                 }
+                Spacer(minLength: 12)
+                LanguageSwitch(model: model)
             }
 
             GroupBox {

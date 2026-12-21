@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
@@ -65,10 +66,21 @@ class CalendarExpired(Exception):
                          f"请升级 exchange_calendars（uv pip install -U exchange-calendars）后重启")
 
 
+# exchange_calendars 算节假日时会改全局状态（韩国的 KoreanHoliday._computed_holidays 是类上的一张 pandas 表，边算边写）：
+# 两个线程同时建首尔日历会抛 “Length of values does not match length of index”。算节假日的地方（构造、延长、列休市日）一律持这把锁。
+_HOLIDAY_LOCK = threading.RLock()
+
+
+def exchange_calendar(exchange: str, **bounds) -> xcals.ExchangeCalendar:
+    """xcals.get_calendar 的线程安全版；取日历一律走这里（默认范围的那一份 exchange_calendars 自己会缓存）。"""
+    with _HOLIDAY_LOCK:
+        return xcals.get_calendar(exchange, **bounds)
+
+
 class MarketCalendar:
     def __init__(self, exchange: str = "XNYS"):
         self.exchange = exchange
-        self._cal = xcals.get_calendar(exchange)
+        self._cal = exchange_calendar(exchange)
         self.tz = ZoneInfo(str(self._cal.tz))
 
     @property
@@ -95,7 +107,7 @@ class MarketCalendar:
         if end.date() <= self.last_day:
             return False
         try:
-            self._cal = xcals.get_calendar(self.exchange, start=self._cal.first_session, end=end)
+            self._cal = exchange_calendar(self.exchange, start=self._cal.first_session, end=end)
         except ValueError:
             return False
         return day <= self.last_day
@@ -138,7 +150,8 @@ class MarketCalendar:
             hol = self._cal.regular_holidays
             if hol is None:
                 return {}
-            names = hol.holidays(pd.Timestamp(start), pd.Timestamp(end), return_name=True)
+            with _HOLIDAY_LOCK:
+                names = hol.holidays(pd.Timestamp(start), pd.Timestamp(end), return_name=True)
         except Exception:
             return {}
         return {ts.date(): str(name) for ts, name in names.items()}

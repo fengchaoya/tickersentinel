@@ -182,7 +182,7 @@
 .hd-plan-actions { display: flex; gap: var(--ui-space-2); margin-left: auto; flex-wrap: wrap; justify-content: flex-end; }
 .hd-plan-note { flex: 1 1 260px; min-width: 0; font-size: var(--ui-font-sm); display: flex; flex-direction: column; gap: 4px; }
 
-@media (max-width: 720px) {
+@media (max-width: 780px) {
   .hd-modes { grid-template-columns: minmax(0, 1fr); }
   .ui-row.hd-prow { grid-template-columns: minmax(0, 1fr); }
   .hd-rejected-b { padding-left: var(--ui-space-4); }

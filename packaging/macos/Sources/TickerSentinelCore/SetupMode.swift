@@ -182,6 +182,39 @@ public enum NativeAction: String, CaseIterable, Sendable {
     case openDataFolder
     /// 选一个文件夹，回 {path} 或 {cancelled: true}
     case chooseFolder
+    /// 侧栏左下角的“⋯”：在按钮旁弹出原生菜单（启动 / 停止 / 重启盯盘、刷新、在浏览器中打开）。payload 的 left / top 是按钮左上角（CSS 像素）。
+    /// 网页只能请外壳弹菜单，停止盯盘这些由用户在菜单里点
+    case showMenu
+    /// 窗口没有标题栏：在侧栏空白处、页面顶上按下鼠标时拖动窗口（连按两下按系统设置缩放 / 最小化）
+    case dragWindow
+    /// 页面显示出来、或换了外观时对一下：payload 的 theme（light / dark，空 = 跟随系统）给外壳自己画的滚动条、菜单、提示条用；
+    /// 外壳把 WindowChrome 重新写给页面（后退 / 前进从缓存里拿出来的页面不重跑 WKUserScript，留着离开时的尺寸）
+    case syncWindow
+}
+
+/// 网页顶到窗口最上面（没有标题栏）时，红黄绿按钮占着左上角多大一块。高度 0 = 不用让（全屏，或者上面有原生提示条）。
+/// 外壳把它写成 <html data-chrome="inline"> 上的 CSS 变量（app.css 的 --titlebar-h / --titlebar-w）。
+public struct WindowChrome: Equatable, Sendable {
+    public var height: Double
+    public var width: Double
+
+    public init(height: Double = 0, width: Double = 0) {
+        let h = height.isFinite ? max(0, height) : 0
+        self.height = h
+        self.width = h > 0 && width.isFinite ? max(0, width) : 0
+    }
+
+    /// 页面开始加载时（WKUserScript）和尺寸变了时各执行一次
+    public var script: String {
+        """
+        (function (h) {
+          if (!h) return;
+          h.dataset.chrome = "inline";
+          h.style.setProperty("--titlebar-h", "\(Int(height.rounded(.up)))px");
+          h.style.setProperty("--titlebar-w", "\(Int(width.rounded(.up)))px");
+        })(document.documentElement);
+        """
+    }
 }
 
 public struct NativeRequest: Equatable, Sendable {

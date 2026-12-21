@@ -2,6 +2,7 @@
 
 import json
 import shutil
+from datetime import UTC, date, datetime
 
 import numpy as np
 import pandas as pd
@@ -183,6 +184,53 @@ async def test_propose_joins_an_existing_theme_when_linked(settings, yahoo):
     assert not prop.new_theme and prop.theme_key == "optics" and prop.join_score > discover.JOIN_MIN
     assert {p.symbol for p in prop.peers} == {"PEER1", "PEER2"}
     assert any("add-holding" in n and "不花 API 的钱" in n for n in prop.notes)  # 没有候选文件、也没配大模型：提示怎么准备
+
+
+@pytest.mark.parametrize("days, sigma", [(1, False), (4, False), (21, False), (45, True), (60, True)])
+async def test_propose_new_listing_falls_back_to_a_plain_add(settings, yahoo, monkeypatch, days, sigma):
+    """刚上市的股票打不了分：不报错，给一个能写入的方案（默认主题、没有联动），也不去收集用不上的候选。"""
+    async def no(*a, **k):
+        raise AssertionError("打不了分就不该去取候选")
+
+    monkeypatch.setattr(discover, "yahoo_similar", no)
+    daily = synthetic_daily()
+    daily["NEWCO"] = daily["NEWCO"].tail(days)
+    prop = await propose(settings, "NEWCO", FakePrices(daily), llm=fake_llm(settings))
+    assert prop.theme_key == "default" and not prop.new_theme and not prop.peers and not prop.overnight
+    assert discover.NEW_LISTING_NOTE in prop.notes and prop.queries == {"en": ["NewCo"]}
+    assert (prop.sigma_pct is not None) == sigma and (discover.DEFAULT_ALERT_NOTE in prop.notes) == (not sigma)
+    assert prop.rapid and prop.day_pct
+    assert discover.NEW_LISTING_NOTE in render_proposal(prop, settings)
+    joined = await propose(settings, "NEWCO", FakePrices(daily), theme="memory")
+    assert joined.theme_key == "memory" and not joined.new_theme
+
+
+async def test_propose_scores_from_61_days_and_never_takes_missing_data_for_a_new_listing(settings, yahoo):
+    daily = synthetic_daily()
+    daily["NEWCO"] = daily["NEWCO"].tail(discover.MIN_DAYS + 1)
+    prop = await propose(settings, "NEWCO", FakePrices(daily), llm=None)
+    assert discover.NEW_LISTING_NOTE not in prop.notes and prop.bench_scores
+    del daily["NEWCO"]
+    with pytest.raises(ScopeError, match="没取到 NEWCO 的日线"):
+        await propose(settings, "NEWCO", FakePrices(daily), llm=None)
+
+
+def test_listing_progress_counts_sessions_by_the_exchange_calendar():
+    sat = datetime(2026, 12, 19, 18, tzinfo=UTC)
+    days, ready = discover.listing_progress(date(2026, 11, 19), sat)  # 感恩节不算，提前收盘的 11-27 算
+    assert days == 21 and ready == date(2027, 2, 18)
+    assert discover.listing_progress(date(2026, 11, 19), datetime(2026, 12, 18, 16, tzinfo=UTC))[0] == 20  # 当天还没收盘
+    assert discover.listing_progress(date(2026, 11, 19), datetime(2027, 2, 18, 22, tzinfo=UTC)) is None  # 第 61 个收盘：够了
+    assert discover.listing_progress(date(2015, 7, 20), sat) is None and discover.listing_progress(None, sat) is None
+    assert discover.listing_progress(date(2026, 12, 21), sat)[0] == 0  # 下周一才上市
+
+
+def test_first_trade_and_short_name():
+    from tickersentinel.sources.peer_candidates import _first_trade
+
+    assert _first_trade(1795098600000) == date(2026, 11, 19) and _first_trade(-252322200000).year == 1962
+    assert _first_trade(None) is None and _first_trade("x") is None and _first_trade(10**30) is None
+    assert discover.short_name("Anthropic, PBC") == "Anthropic"
 
 
 async def test_propose_rejects_existing_holdings_and_unknown_codes(settings, yahoo):

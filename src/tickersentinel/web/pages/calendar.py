@@ -76,7 +76,7 @@ async def page(request: Request, view: str | None = None, month: str | None = No
         view=view_, cat=cat_, days=days_, list_days=cv.LIST_DAYS, categories=cv.CATEGORIES, views=cv.VIEWS,
         today=today, horizon=horizon, beyond=visible_end > horizon, refreshed=refreshed, stale=stale,
         any_events=any_events, legend=cv.LEGEND, weekdays=cv.WEEKDAYS, chips_per_day=cv.CHIPS_PER_DAY,
-        tzname=str(settings.tz), tz_label=cv.tz_label(settings.tz, visible_start, visible_end), lookahead=settings.events.lookahead_days, **data,
+        tzname=str(settings.tz), tz_text=cv.tz_text(settings.tz, visible_start, visible_end), lookahead=settings.events.lookahead_days, **data,
     )
 
 

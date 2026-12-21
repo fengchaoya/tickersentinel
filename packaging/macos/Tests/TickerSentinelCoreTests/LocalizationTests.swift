@@ -125,6 +125,10 @@ struct LocalizationTests {
         #expect(LanguagePreference.system.resolve(preferredLanguages: ["fr"]) == .en)
         #expect(LanguagePreference.zh.resolve(preferredLanguages: ["fr"]) == .zh)
         #expect(LanguagePreference.en.resolve(preferredLanguages: ["zh-Hans"]) == .en)
+        // 欢迎页、网页里选了语言：跟随系统时选回系统那一种仍是跟随系统，其余记住选的
+        #expect(LanguagePreference.system.choosing(.en, preferredLanguages: ["zh-Hans"]) == .en)
+        #expect(LanguagePreference.system.choosing(.zh, preferredLanguages: ["zh-Hans"]) == .system)
+        #expect(LanguagePreference.en.choosing(.zh, preferredLanguages: ["zh-Hans"]) == .zh)
         #expect(AppLanguage(cookieValue: " EN ") == .en)
         #expect(AppLanguage(cookieValue: "zh") == .zh)
         #expect(AppLanguage(cookieValue: "fr") == nil)

@@ -6,7 +6,7 @@
 - 过滤器：local(ts, fmt)（本地时间；接受 datetime 或 ISO 字符串）、tzabbr、pct(x, digits)（带正负号）、ud(x)（up / down / flat，
   配合 CSS 的 .up / .down 着色，红涨绿跌还是绿涨红跌由 html[data-up] 决定）、md（推送正文 → 安全 HTML）、plain（去掉 Markdown）、
   display(symbol)（代码 + 名称）、label(symbol)（名称）、ago(ts)（“3 分钟前”）、weekday(ts)、evtitle(event)（事件标题，英文界面按模板换）
-- 界面文案：`_("中文")` / `_("{n} 次", n=3)`（i18n.py；英文时查词表）、变量 lang（"zh" / "en"）；
+- 界面文案：`_("中文")` / `_("{n} 条", n=3)`（i18n.py；英文时查词表）、变量 lang（"zh" / "en"）；
   `_h("…<strong>…</strong>…")` 用于带少量 HTML 标签的固定文案（原文和译文都是我们自己写的，不带变量）
 """
 
@@ -25,7 +25,7 @@ from tickersentinel.web import i18n
 from tickersentinel.web.context import MODE_NAMES, WebContext
 from tickersentinel.web.event_text import event_title
 from tickersentinel.web.i18n import t, ui_display, ui_label  # noqa: F401 - ui_display / ui_label 供各页面从这里取
-from tickersentinel.web.markdown import md_to_html, strip_md
+from tickersentinel.web.markdown import long_links, md_line, md_to_html, strip_md
 
 HERE = Path(__file__).resolve().parent
 TEMPLATES_DIR = HERE / "templates"
@@ -96,6 +96,34 @@ def ago(ts: Any, now: datetime) -> str:
     return f"{n} {unit}{'后' if future else '前'}"
 
 
+def day_head(ts: datetime | None, tz, now: datetime | None = None) -> dict[str, str]:
+    """列表页按天分组的小标题：{date: 12-18（不是今年时带年份）, weekday, rel: 今天 / 昨天 / 空, title: 2026-12-18 周五}。"""
+    if ts is None:
+        return {"date": t("时间未知"), "weekday": "", "rel": "", "title": t("时间未知")}
+    day = ts.astimezone(tz).date()
+    wd = i18n.weekday(day.weekday()) if i18n.is_en() else weekday_cn(ts, tz)
+    rel, same_year = "", False
+    if now is not None:
+        today = now.astimezone(tz).date()
+        same_year = day.year == today.year
+        rel = {0: t("今天"), 1: t("昨天")}.get((today - day).days, "")
+    return {"date": f"{day:%m-%d}" if same_year else day.isoformat(), "weekday": wd, "rel": rel, "title": f"{day.isoformat()} {wd}"}
+
+
+def facet(title: str, f: Any, name: str, options: list[tuple[str, str, int]], base: str, *, hints: dict[str, str] | None = None,
+          limit: int = 0) -> dict[str, Any] | None:
+    """右栏的一组筛选项（templates/partials/facets.html）：options = [(值, 显示, 条数)]；选中的再点一下就是取消。
+    f 是页面的 Filters（query(**改哪几项) 给出带着其他筛选的网址）。超过 limit 个的收进“其余”，选中的总在外面。没有可选的时为 None。"""
+    cur = getattr(f, name)
+    items = [{"text": text, "count": n, "on": value == cur, "hint": (hints or {}).get(value, ""),
+              "href": base + f.query(**{name: "" if value == cur else value})} for value, text, n in options]
+    if not items:
+        return None
+    cut = limit if limit and len(items) > limit + 1 else len(items)  # 只多一个时不值得收起来
+    shown, more = items[:cut] + [i for i in items[cut:] if i["on"]], [i for i in items[cut:] if not i["on"]]
+    return {"title": title, "items": shown, "more": more, "clear": base + f.query(**{name: ""}) if cur else ""}
+
+
 def static_url(path: str) -> str:
     """静态文件的网址带上版本号（文件修改时间）：改了 css / js 之后浏览器一定取新的。
     不带的话 Safari 会按 Last-Modified 自己判断“还新鲜”、继续用缓存里的旧脚本（2026-11-01：网页提问发不出去就是这个原因）。"""
@@ -126,6 +154,8 @@ def build_templates(ctx: WebContext) -> Jinja2Templates:
         "pct": fmt_pct,
         "ud": up_down,
         "md": md_to_html,
+        "md_inline": md_line,
+        "long_links": long_links,
         "plain": strip_md,
         "display": lambda s: ui_display(u(), s),
         "label": lambda s: ui_label(u(), s),
@@ -133,7 +163,7 @@ def build_templates(ctx: WebContext) -> Jinja2Templates:
         "evtitle": event_title,
     })
     env.globals.update({"ctx": ctx, "nav_items": NAV, "group_names": GROUP_NAMES, "static": static_url,
-                        "_": t, "_h": lambda msg: Markup(t(msg)), "wkday": i18n.weekday,
+                        "_": t, "_many": i18n.many, "_h": lambda msg: Markup(t(msg)), "wkday": i18n.weekday,
                         "prior_close_label": "较昨收"})  # 宏观快照里“较昨收”不另外标注：和数据里的原文比
     return templates
 

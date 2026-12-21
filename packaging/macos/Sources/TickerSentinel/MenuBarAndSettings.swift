@@ -35,12 +35,7 @@ struct MenuBarMenu: View {
         Button(L("在浏览器中打开")) { model.openInBrowser() }
             .disabled(!model.canOpenInBrowser)
         Divider()
-        Button(L("启动盯盘")) { model.start() }
-            .disabled(model.busy != nil || model.state.serviceActive || !model.state.canStart || model.installProblem != nil)
-        Button(L("停止盯盘")) { model.stop() }
-            .disabled(model.busy != nil || model.observation?.launchd == nil)
-        Button(L("重启盯盘")) { model.restart() }
-            .disabled(model.busy != nil || model.observation?.launchd == nil || model.installProblem != nil)
+        ServiceButtons(model: model)
         Divider()
         Button(L("打开数据文件夹")) { model.openDataFolder() }
         Button(L("打开配置文件夹")) { model.openConfigFolder() }
@@ -56,6 +51,17 @@ struct MenuBarMenu: View {
             .keyboardShortcut("q", modifiers: .command)
         Button(L("停止盯盘并退出")) { model.stopAndQuit() }
             .disabled(model.busy != nil)
+    }
+}
+
+/// 启动 / 停止 / 重启盯盘：菜单栏图标的菜单和应用菜单“盯盘”共用。
+struct ServiceButtons: View {
+    @ObservedObject var model: AppModel
+
+    var body: some View {
+        Button(L("启动盯盘")) { model.start() }.disabled(!model.canStartService)
+        Button(L("停止盯盘")) { model.stop() }.disabled(!model.canStopService)
+        Button(L("重启盯盘")) { model.restart() }.disabled(!model.canRestartService)
     }
 }
 
@@ -78,11 +84,18 @@ struct MonitorSettingsButton: View {
 /// 菜单栏图标：运行中用实心，其余用描边。
 struct MenuBarIcon: View {
     @ObservedObject var model: AppModel
+    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         Image(systemName: model.state == .running ? "waveform.path.ecg.rectangle.fill" : "waveform.path.ecg.rectangle")
             .accessibilityLabel(Text("TickerSentinel: \(L(model.state.title))"))
-            .onAppear { model.wake() }
+            .onAppear {
+                model.wake()
+                // 菜单栏图标从启动到退出一直在：在这里登记“打开主窗口”，点程序坞图标时用（AppDelegate.applicationShouldHandleReopen）
+                AppScene.reopenMainWindow = { [model, openWindow] in
+                    model.showMainWindow { openWindow(id: AppScene.mainWindowID) }
+                }
+            }
     }
 }
 

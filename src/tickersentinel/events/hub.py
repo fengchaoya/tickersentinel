@@ -159,6 +159,9 @@ def event_in_scope(settings: Settings, e: Event) -> bool:
     （卖掉一个主题的最后一只持仓后，它的同业和相关公司的旧事件不再出现在汇总、简报、对话和飞书日历里；数据仍留在库里）。"""
     if e.kind == "macro" or e.source == "config":
         return True
+    if e.source == "sec_424b":  # 只给持仓收集：不再持有、但还是主题同业的，日期不会再跟着财报更新
+        u = settings.universe
+        return e.symbol in {*u.filing_symbols, *(u.underlying_map.get(s, s) for s in u.filing_symbols)}
     return e.symbol in scope_symbols(settings)
 
 
@@ -220,18 +223,25 @@ class EventHub:
         today = now.astimezone(self.settings.tz).date()
         start, end = today - timedelta(days=7), today + timedelta(days=self.settings.events.lookahead_days)
         syms = self.symbols
-        results = await asyncio.gather(*(s.collect(self.scoped(s, syms), start, end) for s in self.sources),
-                                       return_exceptions=True)
-        collected: list[Event] = []
         per_source: dict[str, int] = {}
         errors: dict[str, str] = {}
-        for src, res in zip(self.sources, results):
-            if isinstance(res, BaseException):
-                errors[src.name] = f"{type(res).__name__}: {res}"
-                log.warning("事件来源 %s 失败：%s", src.name, res)
-                continue
-            per_source[src.name] = len(res)
-            collected.extend(res)
+        results: dict[int, object] = {}  # 来源在 self.sources 里的位置 → 返回的事件或异常
+
+        async def gather(later: bool) -> list[Event]:
+            picked = [(i, s) for i, s in enumerate(self.sources) if bool(getattr(s, "after_earnings", False)) == later]
+            got = await asyncio.gather(*(s.collect(self.scoped(s, syms), start, end) for _, s in picked), return_exceptions=True)
+            out: list[Event] = []
+            for (i, src), res in zip(picked, got):
+                results[i] = res
+                if isinstance(res, BaseException):
+                    errors[src.name] = f"{type(res).__name__}: {res}"
+                    log.warning("事件来源 %s 失败：%s", src.name, res)
+                    continue
+                per_source[src.name] = len(res)
+                out.extend(res)
+            return out
+
+        collected = await gather(later=False)
         canon = [self.canonical(e) for e in [*collected, *self.manual_events()]]
         known = self.storage.earnings_index({e.symbol for e in canon if e.kind == "earnings"})
         events = merge(assign_earnings_keys(canon, known, today))
@@ -242,9 +252,14 @@ class EventHub:
         for e in events:
             if e.kind == "earnings" and e.confirmed:
                 removed += self.storage.drop_superseded_estimates(e, keep_keys=reported, skip_sources=set(errors))
+        if self._feed_earnings(syms):  # 日期跟着财报算的来源：财报入库之后再收集
+            later = merge([self.canonical(e) for e in await gather(later=True)])
+            changes += [(e, c) for e in later if (c := self.storage.upsert_event(e, now))]
+            events = sorted([*events, *later], key=lambda e: e.day)
         # 只清理本次成功返回的来源；失败的来源保留上次的结果
         removed += self.storage.prune_stale_estimates(list(per_source), now, today)
-        for src, res in zip(self.sources, results):
+        for i, src in enumerate(self.sources):
+            res = results.get(i)
             gone = self._reconcile(src, res, events, now, today, end)
             moves = pair_moves(gone, [e for e, c in changes if c == "new" and e.source == src.name])
             for old in gone:
@@ -261,6 +276,14 @@ class EventHub:
         log.info("事件日历刷新：%d 条（%s），变化 %d 条", len(events),
                  "，".join(f"{k} {v}" for k, v in per_source.items()) or "无来源", len(changes))
         return RefreshResult(events, changes, per_source, errors)
+
+    def _feed_earnings(self, syms: list[str]) -> bool:
+        """把库里的财报交给日期要跟着财报算的来源（EventSource.after_earnings）；没有这样的来源返回 False。"""
+        later = [s for s in self.sources if getattr(s, "after_earnings", False)]
+        target = self.settings.universe.underlying_map
+        for src in later:
+            src.earnings = {s: self.storage.events_for([target.get(s, s)], kind="earnings") for s in self.scoped(src, syms)}
+        return bool(later)
 
     def _reconcile(self, src: EventSource, res, events: list[Event], now: datetime, today: date, end: date) -> list[Event]:
         """权威来源（宏观官方日程、按规则推算：每次都返回窗口内的完整清单）的对账：这一轮完整成功时，删掉库里它名下

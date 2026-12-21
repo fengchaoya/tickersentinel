@@ -1,0 +1,41 @@
+/* 异动详情、简报详情共用的版式（和总览同一套“安静”样式，部件在 quiet.css）：标题行（返回、标题、一行说明、右边的胶囊按钮）、
+   小标题、细线分区。排法看 .dt 自己的宽度（container query），和侧栏收没收起无关。 */
+
+.is-detail { background: var(--panel); }
+.is-detail .container { max-width: 1400px; padding: 0; }
+.dt { container: dt / inline-size; --dt-x: 28px; padding-bottom: 32px; }
+.dt a:focus-visible, .dt button:focus-visible, .dt summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
+
+/* 标题行 */
+.dt-head { display: flex; align-items: flex-end; gap: 12px 20px; padding: 14px var(--dt-x) 16px; }
+.dt-ht { flex: 1; min-width: 0; }
+.dt-back { display: inline-block; margin-bottom: 3px; font-size: 12.5px; color: var(--muted); }
+.dt-back:hover { color: var(--text); text-decoration: none; }
+.dt-line { display: flex; align-items: baseline; flex-wrap: wrap; gap: 0 12px; min-width: 0; }
+.dt-line h1 { font-size: 22px; line-height: 1.3; font-weight: 700; letter-spacing: -0.2px; }
+.dt-sub { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 6px; font-size: 13px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.dt-sub > span:not(:last-child)::after { content: "·"; margin-left: 6px; color: var(--muted); font-weight: 400; } /* 分隔点跟在前一项后面：折行时不会落到行首 */
+.dt-sub .is-bad { color: var(--red); font-weight: 600; }
+.dt-acts { flex: none; display: flex; gap: 8px; }
+.dt .dt-pill { display: inline-flex; align-items: center; height: 34px; padding: 0 14px; border: 0; border-radius: 17px; background: var(--panel-2);
+  color: var(--text); font: 500 13px var(--font); white-space: nowrap; cursor: pointer; }
+.dt .dt-pill:hover { background: var(--panel-3); text-decoration: none; }
+.dt .dt-pill:focus-visible { border-radius: 17px; }
+.dt .dt-pill.is-main { background: var(--accent); color: var(--on-accent); }
+.dt .dt-pill.is-main:hover { background: color-mix(in srgb, var(--accent) 88%, #000); }
+.dt .dt-pill[aria-disabled="true"] { opacity: 0.45; pointer-events: none; }
+
+/* 小标题 */
+.dt-h { display: flex; align-items: baseline; gap: 8px; margin-bottom: 8px; }
+.dt-h h2 { min-width: 0; font-size: 13px; font-weight: 600; }
+.dt-h .r { margin-left: auto; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; text-align: right; white-space: nowrap; }
+.dt-none { font-size: 13px; line-height: 1.7; color: var(--muted); overflow-wrap: anywhere; }
+
+@container dt (max-width: 840px) {
+  .dt-head { padding-left: 20px; padding-right: 20px; }
+}
+@container dt (max-width: 640px) {
+  .dt-head { flex-direction: column; align-items: stretch; padding: 12px 16px; }
+  .dt-acts { flex-wrap: wrap; }
+}
+@media print { .dt-acts, .dt-back { display: none; } }

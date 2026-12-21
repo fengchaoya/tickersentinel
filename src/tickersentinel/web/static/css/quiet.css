@@ -1,0 +1,73 @@
+/* “安静”样式里几页共用的部件（总览、异动详情、简报详情）：自己画的 SVG 走势图 .oc-*、原因块 .ov-why。
+   不用卡片边框，靠留白、细线和浅底色分区。颜色只用 app.css 的变量（浅色 / 深色、红涨 / 绿涨自动切换）。 */
+
+/* 走势图（ov-chart.js） */
+.oc { touch-action: pan-y; user-select: none; -webkit-user-select: none; }
+.oc-svg { position: absolute; inset: 0; display: block; overflow: visible; font-family: var(--font); font-variant-numeric: tabular-nums; color: var(--text-2); }
+.oc-svg.tone-up { color: var(--up); }
+.oc-svg.tone-down { color: var(--down); }
+.oc-grid { stroke: var(--border); opacity: 0.75; }
+.oc-ax { font-size: 11.5px; fill: var(--muted); }
+.oc-seg { font-size: 12px; fill: var(--muted); }
+.oc-seg.is-reg { fill: var(--text-2); font-weight: 600; }
+.oc-sep { stroke: var(--border-strong); opacity: 0.8; }
+.oc-gap { fill: var(--panel); }
+.oc-break { stroke: var(--border-strong); fill: none; }
+.oc-ref { stroke: var(--muted); stroke-dasharray: 3 4; opacity: 0.85; fill: none; }
+.oc-reft { font-size: 11.5px; font-weight: 600; fill: var(--text-2); }
+.oc-line { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linejoin: round; stroke-linecap: round; opacity: 0.55; }
+.oc-line.is-reg { stroke-width: 2; opacity: 1; }
+.oc-pt { fill: currentColor; opacity: 0.55; }
+.oc-pt.is-reg { opacity: 1; }
+.oc-area { opacity: 0.5; }
+.oc-area.is-reg { opacity: 1; }
+.oc-st { stop-color: currentColor; stop-opacity: 0.2; }
+.oc-st0 { stop-color: currentColor; stop-opacity: 0.02; }
+.oc-live { fill: currentColor; opacity: 0.18; }
+.oc-livec { fill: currentColor; }
+.oc-lead { stroke: var(--muted); fill: none; opacity: 0.7; }
+.oc-lead.on { stroke: var(--text-2); opacity: 1; }
+/* 批注压到网格线、昨收虚线时靠底色描边保持清楚 */
+.oc-note { font-size: 12.5px; fill: var(--muted); paint-order: stroke; stroke: var(--panel); stroke-width: 4px; stroke-linejoin: round; }
+.oc-nt { font-weight: 600; fill: var(--text-2); }
+.oc-note.on { fill: var(--text-2); }
+.oc-note.oc-nt.on, .oc-note.on .oc-nt { fill: var(--text); }
+.oc-refin { font-size: 11.5px; }
+.oc-hit { fill: transparent; }
+.oc-mk { fill: currentColor; stroke: var(--panel); stroke-width: 2; }
+.oc-dot { outline: none; }
+.oc-dot.hover .oc-mk { stroke-width: 1; }
+.oc-dot:focus-visible .oc-hit { stroke: var(--accent); stroke-width: 2; }
+.oc-cross[hidden] { display: none; }
+.oc-cross { pointer-events: none; }
+.oc-cross path { stroke: var(--muted); opacity: 0.7; }
+.oc-cross circle { fill: currentColor; stroke: var(--panel); stroke-width: 1.5; }
+.oc-tip { position: absolute; z-index: 3; pointer-events: none; padding: 7px 11px; border-radius: 9px; background: var(--panel); color: var(--text);
+  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.16), 0 0 0 1px var(--border); font-size: 12px; line-height: 1.55; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.oc-tip[hidden] { display: none; }
+.oc-tip b { font-size: 13px; font-weight: 600; margin-right: 8px; }
+.oc-tip span { font-weight: 600; }
+.oc-tipw { font-weight: 500; }
+.oc-msg { position: absolute; inset: 24px 0 8px; display: grid; place-items: center; padding: 0 24px; border-radius: 14px; background: var(--panel-2);
+  color: var(--muted); font-size: 13px; text-align: center; overflow-wrap: anywhere; }
+
+/* 原因 */
+.ov-why { padding: 14px 18px 15px; border-radius: 14px; background: var(--panel-2); }
+.ov-why[hidden] { display: none; }
+.ov-why h3 { font-size: 16px; line-height: 1.5; font-weight: 600; text-wrap: pretty; overflow-wrap: anywhere; }
+.ov-causes { list-style: none; margin: 8px 0 0; padding: 0; display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 5px 12px; }
+.ov-causes li { display: contents; }
+.ov-conf { font-size: 12px; line-height: 22px; color: var(--muted); white-space: nowrap; }
+.ov-conf.is-high { color: var(--text); font-weight: 600; }
+.ov-causes .tx { font-size: 13.5px; line-height: 22px; color: var(--text-2); text-wrap: pretty; overflow-wrap: anywhere; }
+.ov-causes .tx:first-child { grid-column: 1 / -1; }
+.ov-split { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 14px; margin-top: 9px; font-size: 13px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.ov-split b { font-weight: 600; color: var(--text-2); }
+.ov-split b.up { color: var(--up); }
+.ov-split b.down { color: var(--down); }
+.ov-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; }
+.ov-chips button { max-width: 100%; min-height: 26px; padding: 3px 11px; border: 0; border-radius: 13px; background: var(--panel); color: var(--text-2); box-shadow: 0 0 0 1px var(--border);
+  font: 12px/1.6 var(--font); font-variant-numeric: tabular-nums; text-align: left; cursor: pointer; }
+.ov-chips button:hover { color: var(--text); box-shadow: 0 0 0 1px var(--border-strong); }
+.ov-chips button b { font-weight: 600; margin-right: 6px; }
+.ov-chips button.on { background: var(--text); color: var(--panel); box-shadow: none; }

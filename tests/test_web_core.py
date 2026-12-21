@@ -2,18 +2,22 @@
 
 import json
 import os
+import re
 import sys
 from datetime import timedelta
+from pathlib import Path
 
 import pytest
 
 pytest.importorskip("fastapi")
 
+import tickersentinel.web as web_pkg  # noqa: E402
 from tickersentinel.config import WebCfg  # noqa: E402
 from tickersentinel.models import Message  # noqa: E402
 from tickersentinel.notify.console import ConsoleNotifier  # noqa: E402
 from tickersentinel.notify.recording import RecordingNotifier  # noqa: E402
 from tickersentinel.storage import Storage  # noqa: E402
+from tickersentinel.web.common import NAV  # noqa: E402
 from tickersentinel.web.context import HEARTBEAT_KEY  # noqa: E402
 from tickersentinel.web.markdown import md_to_html, strip_md  # noqa: E402
 from tickersentinel.web.security import host_of  # noqa: E402
@@ -140,7 +144,7 @@ async def test_runtime_status_from_heartbeat(settings, tmp_path):
     assert ctx.runtime()["running"] is True
     async with client(ctx) as c:
         dot = (await c.get("/partials/status-dot")).text
-        assert "运行中" in dot and "dot-ok" in dot
+        assert "运行中" in dot and "dot-ok" in dot and "st-s" not in dot  # 正常时窄屏只有圆点
         data = (await c.get("/api/status")).json()
         assert data["running"] is True and {s["key"] for s in data["segments"]} >= {"us"}
         # macOS app 的外壳靠这几项认出端口上的网页是不是这个数据文件夹、这个进程的，后台服务是不是旧版本
@@ -155,7 +159,9 @@ async def test_runtime_status_from_heartbeat(settings, tmp_path):
     hb["at"] = (NOW - timedelta(minutes=10)).isoformat()  # 心跳停了
     st.kv_set(HEARTBEAT_KEY, json.dumps(hb))
     async with client(ctx) as c:
-        assert "tsen run 未运行" in (await c.get("/partials/status-dot")).text
+        dot = (await c.get("/partials/status-dot")).text
+        assert "tsen run 未运行" in dot and '<span class="st-s">没运行</span>' in dot  # 窄屏显示短的
+        assert 'role="img"' in dot and 'aria-label="tsen run 未运行：' in dot
     st.kv_set(HEARTBEAT_KEY, "{bad json")
     assert ctx.heartbeat() is None
 
@@ -199,6 +205,43 @@ async def test_pages_render_with_nav_token_and_static(settings):
         for path in ("/static/css/app.css", "/static/js/app.js", "/static/css/briefs.css", "/static/js/briefs.js", "/static/vendor/htmx.min.js",
                      "/static/vendor/lightweight-charts.standalone.production.js", "/static/manifest.webmanifest"):
             assert (await c.get(path)).status_code == 200, path
+
+
+def sidebar(html: str) -> str:
+    return html[html.index('<header class="side">'):html.index("</header>")]
+
+
+async def test_sidebar_lists_every_page(settings):
+    """左侧栏：八页都有图标和名称（收成图标条时靠 title / aria-label），当前页标出来，底部是运行状态和三个小按钮。"""
+    async with client(make_ctx(settings, now=NOW)) as c:
+        for path, name in (("/", "总览"), ("/alerts", "异动"), ("/calendar", "日历"), ("/tune", "灵敏度")):
+            side = sidebar((await c.get(path)).text)
+            links = re.findall(r'<a title="([^"]+)" aria-label="([^"]+)" href="([^"]+)" class="(tab[^"]*)"[^>]*>'
+                               r'<svg class="ic"[^>]*><path d="([^"]+)"/></svg>([^<]+)</a>', side)
+            assert [(x[0], x[2]) for x in links] == [(n, h) for _, n, h in NAV]
+            assert all(x[0] == x[1] == x[5] for x in links) and len({x[4] for x in links}) == len(NAV)  # 图标各不相同
+            assert [x[0] for x in links if x[3] == "tab active"] == [name] and side.count('aria-current="page"') == 1
+            assert side.count('class="tab-gap"') == 1
+            assert 'id="status-dot" hx-get="/partials/status-dot"' in side
+            assert re.findall(r'data-action="([\w-]+)"', side) == ["shell-menu", "toggle-up", "toggle-theme", "toggle-lang"]
+        en = sidebar((await c.get("/", headers={"Cookie": "tsen_lang=en"})).text)
+        assert ">Alerts</a>" in en and ">Holdings</a>" in en and 'aria-label="Holdings"' in en
+        assert re.search(r'data-action="shell-menu" aria-haspopup="menu" title="([^"]+)" aria-label="\1"', en)
+        missing = sidebar((await c.get("/no-such-page")).text)
+        assert "aria-current" not in missing and 'href="/alerts"' in missing  # 404 页也能导航
+
+
+def test_titlebar_only_in_the_app_window():
+    """app 的窗口没有标题栏（外壳写 html[data-chrome=inline]）：侧栏让出红黄绿按钮、“⋯”才显示、空白处才能拖窗口；普通浏览器里都没有。"""
+    static = Path(web_pkg.__file__).parent / "static"
+    css, js = (static / "css/app.css").read_text(), (static / "js/app.js").read_text()
+    assert re.search(r"^\.icon-btn\.shell-menu \{ display: none;", css, re.M)
+    assert 'html[data-chrome="inline"] .icon-btn.shell-menu { display: inline-flex; }' in css
+    assert "--titlebar-h: 0px; --titlebar-w: 0px;" in css and "calc(var(--titlebar-h) + 16px)" in css
+    assert 'if (html.dataset.chrome !== "inline" || !native.available' in js
+    core = Path(__file__).parents[1] / "packaging/macos/Sources/TickerSentinelCore/SetupMode.swift"
+    for action in re.findall(r'native\.call\("(\w+)"', js):  # 网页请外壳做的事，Swift 侧都要认得
+        assert f"case {action}\n" in core.read_text() or f"case {action}," in core.read_text(), action
 
 
 async def test_embedded_start_reports_why_not(settings, monkeypatch):
@@ -290,8 +333,6 @@ def _static(rel: str) -> str:
 
 def _css_blocks(css: str) -> dict[str, dict[str, str]]:
     """app.css 里三处主题变量：浅色（:root）、跟随系统的深色、手动深色。"""
-    import re
-
     def grab(start: str) -> dict[str, str]:
         body = css[css.index(start):]
         body = body[body.index("{") + 1:]
@@ -303,8 +344,6 @@ def _css_blocks(css: str) -> dict[str, dict[str, str]]:
 
 
 def _rgb(v: str) -> tuple[tuple[float, ...], float]:
-    import re
-
     v = v.strip()
     if v.startswith("#"):
         h = v[1:]
@@ -362,11 +401,46 @@ def test_overview_clock_recomputes_tz_abbr_each_tick():
     assert "abbrNow(now)" in tick and '(tzAbbr ? " " + tzAbbr' not in tick
 
 
+def test_selected_holding_row_keeps_contrast():
+    """总览选中那一行的底色用 --panel-2：涨跌数字对它 ≥ 4.5:1（上一条测试量过 --red / --green 对 --panel-2），更深的底色达不到。"""
+    css = _static("css/overview.css")
+    assert re.search(r"\.ov-row\.on \{ background: var\(--panel-2\);", css)
+    for theme, v in _css_blocks(_static("css/app.css")).items():
+        assert _contrast(v["--text-2"], v["--panel-2"], v["--panel"]) >= 4.5, theme  # 选中行的名称、盘后
+
+
+def test_overview_reason_block_is_not_rebuilt_every_minute():
+    """盘中窗口每分钟往前滚，异动的 x、price 跟着变：比“变了没有”的 key 里不能有它们，否则选中的文字、焦点每分钟都丢。"""
+    js = _static("js/overview.js")
+    key = js[js.index("JSON.stringify([d.symbol, a && a.id"):js.index("if (key === last")]
+    assert "lead.summary" in key and "lead.state" in key and "x.time" in key
+    assert not re.search(r"lead\.(x|price)\b|x\.(x|price)\b|stringify\(\[d,", key)
+
+
+def test_asking_from_the_title_bar_leaves_the_draft_alone():
+    """标题行的提问不动抽屉里没发出去的草稿，也不带“问一下”引用的那条；答完只在焦点还在对话框时才拿焦点。"""
+    js = _static("js/overview.js")
+    body = js[js.index("send = function (text, ref) {"):js.index("var wait = bubble(")]
+    assert 'chatInput.value = ""' not in body and "askRef = null" not in body and "setAskRef(null)" not in body
+    done = js[js.index("clearInterval(timer);"):]
+    done = done[:done.index("});")]
+    assert re.search(r"if \(.*chatForm\.contains\(at\)\) chatInput\.focus\(", done)
+
+
+def test_status_dot_has_words_on_narrow_screens():
+    """窄屏（图标条、顶部横条）放不下整句：隐藏整句时要显示短的那一份，不能只剩一个颜色不同的圆点。"""
+    css = _static("css/app.css")
+    narrow = css[css.index("@media (max-width: 1080px)"):css.index("@media (max-width: 640px)")]
+    assert ".status-pill .st { display: none; }" in narrow and ".status-pill .st-s { display: block; }" in narrow
+    assert "@media (max-height: 560px)" in css  # 矮窗口侧栏收紧
+
+
 def test_status_dot_shows_server_down():
-    """frontother-7：顶栏运行状态的轮询连不上 / 5xx 时换成红点“网页服务连不上”（用 DOM 接口写），提示不每 30 秒弹一次。"""
+    """frontother-7：运行状态小标的轮询连不上 / 5xx 时换成红点“网页服务连不上”（用 DOM 接口写），提示不每 30 秒弹一次。"""
     js = _static("js/app.js")
     assert 'closest("#status-dot")' in js
     mark = js[js.index("function markStatusDown"):js.index('document.addEventListener("htmx:afterRequest"')]
+    assert '"st-s"' in mark and '"aria-label"' in mark  # 窄屏也有字
     assert "dot dot-bad" in mark and "网页服务连不上" in mark and "innerHTML" not in mark
     send = js[js.index('document.addEventListener("htmx:sendError"'):]
     send = send[:send.index("});")]

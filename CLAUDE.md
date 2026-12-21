@@ -27,7 +27,7 @@
   2. **全天候异动监控**（默认每 60 秒；美股最多盯到 24x5——示例配置打开了夜盘，代码默认 `extended`，决策 16）：**只在急涨急跌时推送**，
      随后检索新闻与讨论，给出最可能的原因，附宏观快照（含市场隐含的议息概率，决策 23）；每个资产的灵敏度不同（以后可能纳入黄金、白银），在 `assets.yaml` 里增删资产、调灵敏度。
   3. **事件日历**（用户要求“提前收集，总结起来推送”）：持仓及相关公司（云厂商、英伟达 / AMD / 台积电……）的财报、大股东 / 内部人
-     减持与解禁，加上宏观日程（议息、关键通胀数据……），提前收集入库，每晚汇总推送，并写进简报。
+     减持、新股解禁与指数纳入，加上宏观日程（议息、关键通胀数据……），提前收集入库，每晚汇总推送，并写进简报。
   4. **推送到飞书，能回复提问**（双向对话）；Telegram 暂缓（TODO.md）。
   5. **大模型本机优先**（LM Studio + Qwen 27B），云端（Anthropic / OpenAI）留好接口，按任务切换。
   6. **本机网页**：总览（对话 / 消息流）、异动、简报、日历、宏观、持仓、灵敏度、设置；首次向导和配置修复页（决策 26）。
@@ -74,8 +74,9 @@ src/tickersentinel/
 │   ├── peer_candidates.py     联动候选：Yahoo 相似股票 / 行业龙头 / 批量报价、Finnhub 同业
 │   ├── news_finnhub.py / news_google_rss.py / filings_sec_edgar.py   公司新闻与财报日历、Google News（英韩中）、SEC 公告
 │   ├── dart.py / filings_dart.py   韩国 DART：共享客户端（状态码、额度、corp_code 代码表缓存）与原文解析、首尔代码的公告（决策 24）
-│   └── events_earnings.py / events_sec.py / events_dart.py / events_macro.py   财报日（yfinance + JPX）、Form 144 与 6-K、
-│                              DART 业绩说明会与内部人交易计划、宏观日程
+│   ├── events_earnings.py / events_sec.py / events_dart.py / events_macro.py   财报日（yfinance + JPX）、Form 144 与 6-K、
+│   │                          DART 业绩说明会与内部人交易计划、宏观日程（含指数定期调仓日）
+│   └── events_lockup.py / events_index.py   招股书里的解禁安排、持仓被纳入 / 移出指数（决策 13）
 ├── events/                hub.py 收集 → 归并到监控标的 → 取最可靠来源 → 入库；digest.py 每晚汇总
 ├── news/                  hub.py 并发聚合；dedupe.py 去重（URL + 标题相似度；公告只按 URL）
 ├── scope/                 监控范围：view 文字视图、discover 找候选打分、edit 写入 / 备份 / 撤销、health 联动体检、
@@ -90,7 +91,7 @@ src/tickersentinel/
 │                          briefs、calendar、macro、fed 议息卡片、tune、chat、settings、holdings、setup 向导与修复、feishu_bind）；
 │                          *_data.py（含 settings / holdings / setup / repair_data）、alerts_chart.py、calendar_view.py、overview_*.py 页面数据；
 │                          setup_gate.py 设置模式的路由闸门；tune_jobs.py 灵敏度页的后台回放；i18n.py / i18n_en.py 中英文界面，
-│                          alert_text.py / event_text.py 触发说明、事件标题的英文版；templates/、static/
+│                          alert_text.py / event_text.py / check_text.py 触发说明、事件标题、体检说明的英文版；templates/、static/
 └── jobs/                  monitor 全天候检测、scheduler 日程、collect 分钟线采集、replay 回放、calibrate（tsen assets）、merge 合并推送、
                            export 给外部研究项目导出数据（tsen export：分钟线库当行情源重跑检测、导出分钟线 / 日收盘 / 推送历史）
 packaging/                 发布目标（README.md 写怎么打、怎么发布）；macos/：Swift 外壳（Sources/TickerSentinelCore 纯逻辑（含 SetupMode：窗口路由、JS 桥）
@@ -120,7 +121,7 @@ setup.py / MANIFEST.in     打 wheel 时把 config/ 和 .env.example 拷成包�
 - **分钟线库**：`bars:collect` 每 2 分钟增量采集（`korea: naver` 时首尔股票用 Naver 采；顺带采本月起 9 个月的 ZQ 合约）；
   网页的宏观页、总览小走势线、异动走势图、议息概率读库。
 - **议息概率**：`MacroSource.snapshot` → `FedOddsSource.snapshot`（60 秒缓存）→ 异动推送一行、`/macro`、`tsen macro`、对话工具 `get_macro`、
-  归因提示词（`macro_prompt_lines`）、总览看板；宏观页卡片直接用 `WebContext.fed`。
+  归因提示词（`macro_prompt_lines`）、总览底部一行；宏观页卡片直接用 `WebContext.fed`。
 - **macOS app**（决策 25）：外壳调 `appinfo` 看状态 → 首次设置（`tsen init` / `tsen migrate`）→ “启动盯盘”写 LaunchAgent plist、`launchctl bootstrap`
   → launchd 起 `[caffeinate -is] python3 -m tickersentinel run --log-file …` → 外壳轮询 `launchctl print` 和 `/api/status`，窗口里的 WKWebView 装本机网页。
   没有盯盘网页（向导没走完、配置有错、端口冲突、停着时点“盯盘设置…”）时外壳按 `WindowRoute` 起设置模式网页（`python -m tickersentinel.setup_server --parent-pid`）
@@ -166,6 +167,9 @@ setup.py / MANIFEST.in     打 wheel 时把 config/ 和 .env.example 拷成包�
     `run_tool_calls`；本地模型知识会过时，提示词写明持仓与推送信息以程序给的为准。
 13. **事件日历**（`events/`）：`Event.key` 跨改期不变（财报 key 入库前按日期远近再分配：45 天内算同一次、两家来源对同一次未来财报差 45–60 天的也并成一次，同一季度两次财报不撞）；多来源按可靠程度合并（手工 > 已确认 > 精确时间 > 来源等级）；`Storage.upsert_event`
     有一套防误报规则；权威的宏观来源本轮完整成功时对账删掉消失的未来事件（key 带日期的改了日子配成“改期”）；收集 100 天；看门狗每 15 分钟防漏发；“明天”按用户本地时区判断。
+    **解禁与指数调整（2026-12-19，只看持仓，纯代码、不调用模型）**：解禁从上市招股书（424B4，旁边有 8-A12B 的）的解禁表逐行解析，“财报后第 N 天”跟着财报重算
+    （`EventSource.after_earnings`：第二批收集）；没有表的只记到期日标“预计”，认不出的不猜、提醒一次附链接；缓存 `data/sec_lockups.json`。指数：标普用官方新闻稿（已确认），
+    纳斯达克 100 / 罗素 1000 用新闻标题（至少两家媒体，标“预计”）；**事件日期是被动资金换仓那天 = 生效日前一个交易日的收盘**。
 14. **飞书日历与多维表格同步**（`feishu/`，默认关，只离线测过）：events → 应用自建的日历，alerts → 多维表格（也是手机上的标注界面）；
     映射表 + 内容哈希对账（插入结果不确定时先读表收养、日历沿用未确认的幂等键）；标注只往回拉、空值不覆盖；失败只提醒一次、30 分钟退避；
     SDK 用同步方法放进线程；预览从不同步；找 open_id 读不到成员列表时不猜。
@@ -174,7 +178,7 @@ setup.py / MANIFEST.in     打 wheel 时把 config/ 和 .env.example 拷成包�
 16. **全天候切段**（`detect/clock.py`）：每个资产按自己的钟切段（美股夜盘 / 盘前 / 盘中 / 盘后、CME、海外交易所、UTC）；夜盘数据来自
     Hyperliquid；参照价相同的段共用一个 key（冷却和档位连续）；盘前盘后用最近 3 根真实 K 线的中位数去错价；美股同业篮子按美东 20:00 切交易日；美股周末（周五 20:00–周日 20:00）不盯
     （加密货币按 UTC 自然日照常盯）；不设免打扰。首尔写 `hours: extended` 再加 NXT 盘前盘后（决策 22）。
-17. **宏观日程与相关公司**（`sources/events_macro.py`）：美联储 / BLS / BEA / Census / 财政部 / 日本央行的官方日程 + 按规则推算；
+17. **宏观日程与相关公司**（`sources/events_macro.py`）：美联储 / BLS / BEA / Census / 财政部 / 日本央行的官方日程 + 按规则推算（期权到期、休市、指数定期调仓）+ MSCI 官网的调整日期；
     `kind = "macro"`，key 按数据所属期间（每条只按自己的发布日推算，JOLTS 20 日及以后发布的算前一个月），同一来源一轮里 key 唯一；
     BLS 要单独的联系邮箱 `BLS_USER_AGENT`。
 18. **行情源**（`sources/prices_routing.py`、`prices_alpaca.py`）：yfinance 为主，Alpaca 兜底（主源报错或缺代码时），日线收盘价换成
@@ -193,19 +197,28 @@ setup.py / MANIFEST.in     打 wheel 时把 config/ 和 .env.example 拷成包�
     （持仓、设置和不进导航的 /setup、/setup/repair 见决策 26）；每个响应带 `X-Frame-Options: DENY`。
     简报存档（`/briefs`）合并 briefs 表和 messages 表（同一份按标题 + 2 小时内对上）；灵敏度页（`/tune`）在网页上做 `tsen scope tune`
     的事：总表、按日波动建议、后台回放对比（`tune_jobs.TuneJobs`，单独的线程和事件循环、一次一个）、确认写入、撤销（核对卡片上那一次）；预览模式不写。
-    **中英文界面**（2026-12-11）：顶栏“中 / EN”切换（cookie `tsen_lang`；`?lang=en` 也行；没选过按浏览器语言），只换网页上的文字，推送正文、简报、
+    **总览与导航**（2026-12-19 改版，作者定“安静原生”样稿为主 + 图上批注）：全站左侧栏；总览左边持仓列表 + 一周日程，右边选中那只的 24 小时走势（`overview_holdings.py`：
+    往回数一个完整交易日的可交易时间、休市压掉；昨收用日线、退回分钟价时标近似；大字是最新成交价：收盘后有盘外成交时是它、涨跌较最近收盘，那次收盘放小字）、图上批注、原因，底部宏观一条；对话 / 消息流在右侧抽屉。
+    取交易日历一律走 `market_calendar.exchange_calendar`（exchange_calendars 不是线程安全的）。
+    **异动详情、简报详情**（2026-12-20）同一个样子：共用部件在 `static/css/quiet.css`、`detail.css`；异动走势图是自画的 `static/js/alert-chart.js`（复用 ov-chart.js 的纯函数），从这一波的起点前画起；
+    跟帖列出源头那条的原因（`alerts_data.attribution_source`，和总览共用）；简报正文由 `briefs_data.split_sections` 分成总览 + 各节，认不出就整篇显示。
+    **异动列表、简报列表**（2026-12-20）按天分组，右栏是带条数的筛选项（`list.css`、`partials/facets.html`、`common.facet`；条数按其他几组筛选之后算，不管自己这一组）；
+    整行可点但文字仍选得中；跟帖的源头是另一只时写出代码。**日历、宏观**（2026-12-20）同样去掉卡片：月历细线 + 色点（空心 = 预计），宏观页右栏吸顶的“谁动了”、
+    小图按主栏宽度排列；弹出框用 `<details data-pop>`（点外面、Esc 收起在 app.js）。
+    **中英文界面**（2026-12-11）：侧栏“中 / EN”切换（cookie `tsen_lang`；`?lang=en` 也行；没选过按浏览器语言），只换网页上的文字，推送正文、简报、
     归因、对话回答是内容，照生成时的中文显示；异动触发说明、事件标题、篮子名在网页层另有英文版（不改底层文案）。
 21. **本地分钟线库与宏观页**（`barstore.py`、`jobs/collect.py`、`web/macro_data.py`）：单独的 `data/bars.sqlite3`，每 2 分钟增量采集，
     新代码补 29 天，1 分钟线默认一直保留（`bars.keep_minute_days` 设了才压成 5 分钟线；2026-12-11 作者定：过后补不回来、研究要用）；**取数失败和休市分开**（yfinance 默认吞掉请求异常；夜盘有自己的游标，失败不推进，重启后从库里最后一根 hyperliquid 接上）；**拆股后换算库里的旧价格**
-    （每 6 小时查 Yahoo 的拆股，`BarStore.apply_split` 按 Yahoo 换算过的日收盘逐根判断新旧，40 天内的拆股每次重扫）；回放、段开始估基线、走势图现取的分钟线也按日线的拆股换算（`detect/splits.py`，同一套判断；Yahoo 除权日那一行收盘为空时拆股记在 `attrs["splits"]`，官方日线补上主源缺的交易日，都没有时 `repair_daily` 用分钟价补）；宏观页按较窗口起点的变化和 z 值排
-    “谁动了”，收益率夜里用国债期货折算。图上不画异动箭头（趋势小图和对比图都不画，异动看右侧列表）。对比视图默认双轴（左右各一个变量画实际值、可反转，图下是 5 分钟变化的相关与领先滞后，`/api/macro/pair`），原来的多变量较起点 % 是第二种方式；
+    （每 6 小时查 Yahoo 的拆股，`BarStore.apply_split` 按 Yahoo 换算过的日收盘逐根判断新旧，40 天内的拆股每次重扫）；回放、段开始估基线、走势图现取的分钟线也按日线的拆股换算（`detect/splits.py`，同一套判断；Yahoo 除权日那一行收盘为空时拆股记在 `attrs["splits"]`，官方日线补上主源缺的交易日，都没有时 `repair_daily` 用分钟价补）；宏观页的分组持仓在最上面、大宗商品第二
+    （`TOP_GROUPS`），按较窗口起点的变化和 z 值排“谁动了”，收益率夜里用国债期货折算。“24 小时 / 5 天”按交易时间往回数（2026-12-20：除加密货币外都没有数据、超过 2 小时的空档算休市，跳过；`closed_spans` / `count_back`）。图上不画异动箭头（趋势小图和对比图都不画，异动看右侧列表）。对比视图默认双轴（左右各一个变量画实际值、可反转，图下是 5 分钟变化的相关与领先滞后，`/api/macro/pair`），原来的多变量较起点 % 是第二种方式；
     对比图的横轴只取图上变量的点（都不交易的周末、夜里省掉）。**美股的成交量用 Alpaca SIP 修补**（`jobs/sip_repair.py`）：Yahoo 盘前盘后没有成交量、
     盘中会缺了再攒到后面一分钟报；每个交易日盘后结束 20 分钟后用 SIP 整天替换 04:00–20:00 的 K 线（来源 alpaca_sip，upsert 不让别的来源覆盖），
     历史用 `tsen bars --repair-volume`；`bars.extra_symbols` 额外存研究用的代码（如 QQQ）。
 22. **首尔股票当持仓 + Naver 实时行情**（`sources/prices_naver_kr.py`、`detect/clock.py` 的 `EXTENDED_HOURS`、`Universe.underlying_map`）：
     Yahoo 的首尔分钟线延迟 20 分钟、每天止于 14:59（缺连续竞价尾段和收盘竞价）、没有 NXT，所以 `sources.prices.korea: naver`（默认 yfinance；
     非官方接口）时首尔分钟线 / 报价走 Naver：正规时段只用 KRX（收盘竞价那根记到 15:29），以外只用 NXT；取不到时整段退回 yfinance，
-    更早的几天按首尔日期整天切开补；**日线、参照价一律 yfinance**（Naver 日线 close 是 20:00 盘后最后一笔）。`hours: extended` 的首尔资产
+    更早的几天按首尔日期整天切开补；**日线、参照价一律 yfinance**（Naver 日线 close 是 20:00 盘后最后一笔）。报价的时段按交易日历判断，
+    不能只看 `marketStatus`（KRX 盘后市场开着时它也是 OPEN）。`hours: extended` 的首尔资产
     多切盘前 [08:00, 08:50)、盘后 [收盘, 20:00 KST)，和美股一样参照价相同的段共用 key；收盘后 10 分钟内的 KRX K 线都算收盘竞价（VI 延长时标在 15:32）；
     高考日 KRX 10:00–16:30、没有盘前段（`market_calendar.SPECIAL_HOURS`，每年补一行）。持仓可以是主上市、ADR 只盯盘
     （SKHY → 000660.KS：事件、公告、新闻归到持仓）；持仓不进夜间篮子，海外夜间信号只对美股持仓。
@@ -231,19 +244,23 @@ setup.py / MANIFEST.in     打 wheel 时把 config/ 和 .env.example 拷成包�
     （plist、子进程、`~/.local/bin/tsen` 共用：`PYTHONNOUSERSITE`、`PYTHONSAFEPATH`，去掉终端带来的 PYTHONPATH 之类）。状态先看运行再看配置（服务在跑时配置读不通只提示）；
     `/api/status` 报网页进程的 pid / home / version / executable，外壳据此认出端口上是不是这个数据文件夹的网页、服务是不是还在跑旧版本；`--home` + 正式 label 不许控制服务。
     外壳还按 `WindowRoute`（Core，有测试）决定窗口里装哪个网页：没有盯盘网页时起设置模式网页（子进程，不进 launchd）；JS 桥只开 start / restart / openDataFolder /
-    chooseFolder，只收窗口里现在那个本机端口的主框架消息；菜单“盯盘设置…”（⌘⇧,）。设置、向导、修复的逻辑都在内核网页里（决策 26），外壳仍不写业务逻辑。
+    chooseFolder 和窗口用的 showMenu / dragWindow / syncWindow，只收窗口里现在那个本机端口的主框架消息；菜单“盯盘设置…”（⌘⇧,）。设置、向导、修复的逻辑都在内核网页里（决策 26），外壳仍不写业务逻辑。
+    窗口没有标题栏（2026-12-20）：外壳用 `WindowChrome` 把红黄绿按钮占的高、宽写给网页（`html[data-chrome=inline]` 的 `--titlebar-h / -w`），新页面的吸顶元素、最上面 38px 里的
+    交互元素要考虑它；页头空白处能拖窗口（`.page-head`、`[data-drag]`）。
     app 约 248 MB、DMG 89 MB。CI：`macos.yml`（推分支 / PR：swift build / test、打包冒烟）、`release.yml`（`v*` 标签出 DMG）。
 26. **app 内设置与首次向导**（`settings_schema.py`、`settings_store.py`、`secrets_store.py`、`checks.py`、`setup_server.py`、`web/pages/{settings,holdings,setup,feishu_bind}.py`；
     2026-12-12 作者定）：设置、持仓、首次向导、配置修复都做在内核网页里（**API 优先**：页面只渲染 JSON 接口），外壳只留欢迎页的新建 / 导入；盯盘没跑时用
     **设置模式网页**（`tsen web --setup`：不建 App、内存库、随机端口、配置读不通也能起来、只开设置 / 持仓 / 向导和修复页）。能热应用的立即生效，其余横幅 + 一键重启。
     向导：基本 → 我的股票（可选找联动）→ 大模型 → 推送（网页上绑定飞书，自动记 chat_id）→ 数据源 → 检查并启动（最后一步才启动盯盘）；进度在 `data/setup.json`，
-    appinfo 的 `setup` 字段只有 `tsen init` 拷出示例时是 pending。持仓页复用 ScopeEditor（决策 19）。**密钥留在 `.env`、不进钥匙串**（临时签名每次更新 cdhash 都变，
+    appinfo 的 `setup` 字段只有 `tsen init` 拷出示例时是 pending。持仓页复用 ScopeEditor（决策 19）。
+    刚上市、日线不到 60 天的美股打不了分：查代码时就说明并改选“直接添加”，`propose`（命令行、飞书也用它）退成归入默认主题的方案，不报错。
+    **密钥留在 `.env`、不进钥匙串**（临时签名每次更新 cdhash 都变，
     launchd 的服务读钥匙串会反复弹框、无人值守时失败；命令行、export 也读 .env），页面只显示填没填 + 末 4 位。修复页直接编辑原文（整套验证、指纹、备份进 settings_history）。
 
 ## 数据源
 
 yfinance（行情主源、财报日、宏观快照、ZQ 期货）、Alpaca 免费账户（兜底、官方收盘）、Hyperliquid（美股夜盘）、Google News RSS、SEC EDGAR、
-JPX、美联储 / BEA / Census / 财政部 / 日本央行官方日程、纽约联储 Markets API、Kalshi 公开行情、Finnhub、OpenDART、本机 LM Studio：都已联网验证
+JPX、标普新闻稿、MSCI 调整日期、美联储 / BEA / Census / 财政部 / 日本央行官方日程、纽约联储 Markets API、Kalshi 公开行情、Finnhub、OpenDART、本机 LM Studio：都已联网验证
 （Finnhub、OpenDART 2026-11-21 拿到 key 后，周六测的；DART 的上线延迟待开盘日测）。
 Naver 证券（首尔分钟线，非官方、robots.txt 不允许抓取，默认关）只在周末核实过，开盘时的延迟待测。BLS 日程只用占位邮箱测过解析
 （要在 `.env` 填 `BLS_USER_AGENT`，没填就没有 CPI / PPI / 非农 / JOLTS）；Claude / OpenAI 缺 key 没验证；期权、Reddit / X 还没做；
@@ -272,13 +289,34 @@ CME FedWatch 本身不能用（对脚本 403、条款禁止抓取）。每个来
   合盖睡眠比上周更重（美股盘中 12-08～12-11 只醒 4–6%），能当连续实盘证据的美股盘中只有 12-07 一天；`tsen probe` 还没在开盘时跑过。
 - 2026-12-12：macOS app（决策 25）：内核适配、Swift 外壳、build.py 打包、端到端集成（打好的 app 在临时数据目录 + 测试 label 下走完初始化 → 启动 → 重启 → 崩溃拉起
   → 停止、导入旧目录）、真实安装场景的加固（隔离属性、路径随机化 / DMG）、CI 与发布 workflow；1265 个离线测试、82 个 Swift 测试。界面只做了冒烟，没有人工逐项点过；
-  真实的“下载 → 仍要打开”流程没走过；GitHub 上的 macOS 任务、发布流程还没真正跑过
+  真实的“下载 → 仍要打开”流程没走过；GitHub 上的 macOS 任务、发布流程随 v1.0.0（12-14）第一次跑通
   （TODO.md「macOS app」）。
 - 2026-12-12：正式数据迁进 app（`tsen migrate`，逐表核对一致），之后正式运行只在 app 的数据目录、由 launchd 托管；项目文件夹的 `data/` 停在这一天、只当备份。
   开发流程跟着改：`tsen sandbox` 默认从正式运行的数据目录拷快照（决策 25「正式运行迁进 app」；开发约定「正式运行与上线」）。
 - 2026-12-13：app 内设置与首次向导（决策 26）：/settings、/holdings、设置模式网页 + 首次向导 + 飞书绑定 + 配置修复页、外壳的窗口路由与 JS 桥；
   四路审查和测试 app 上的人工端到端（init → 端口冲突 → 改端口 → 向导 → 加 MU → 启动 → 总览、重启、停止、写坏配置 → 修复页）发现的 20 条都已修；
   1602 个离线测试、116 个 Swift 测试。真实飞书绑定、飞书后台直达链接、Xcode 16.0 编译和几处界面没人工点过（TODO.md「设置界面与首次向导」）。
+- 2026-12-17：本机 DNS 对 `api.hyperliquid.xyz` 卡住，夜盘取数每个请求等满超时，盘中检测整轮超时、首尔 / 东京 / 沪深跟着停检。修了：连接超时上限、
+  Hyperliquid 熔断、盘中检测每组单独限时（docs/decisions.md「常驻运行的资源」「开发进度记录」）；1613 个离线测试，没在实盘里跑过。
+- 2026-12-18：第三周实盘测试（TODO.md「第三周实盘核查」）：插电时不再睡眠、简报准点；冷却跨重启和换段连续；`tsen probe` 第一次在开盘时跑（Yahoo 1 分钟线只晚几秒、
+  Alpaca IEX 推流 0.03 秒）；DART list.json 延迟 < 1 分钟；Naver NXT 盘后 K 线约 40 秒定稿。发现 Naver 报价把首尔盘后当成正规时段、probe 漏记 yahoo_rest，
+  12-19 已修（决策 22；1626 个离线测试），没在首尔盘后实测过。
+- 2026-12-19：刚上市的股票（作者加 ANT，只有 21 个交易日）能从持仓页、`tsen scope add`、`/scope add` 加进来（决策 26）；1635 个离线测试，沙盒网页里用 ANT 真实数据从查代码走到写入、撤销。
+- 2026-12-19：新股解禁（招股书解析）、指数纳入与定期调仓进事件日历（决策 13、17）；两轮复查找到的问题都已修；1725 个离线测试，沙盒里联网实测过刷新流程，没在正式运行里跑过。
+- 2026-12-19：作者用“直接添加”把 ANT 加进正式持仓，只读检查运行正常；宏观页分组改成持仓在最上面、大宗商品第二；指数新闻检索去掉公司名后缀。
+- 2026-12-19：首次设置补上两处英文（作者问“不会中文的人能不能切英文”）：app 欢迎页和“请先拖到应用程序”那一屏右上角有“中文 / English”切换，
+  体检与“测试连接”的说明有英文版（决策 20、25）。推送、简报、归因、对话回答仍只有中文。
+- 2026-12-19：以上改动（到提交 `94201cd`，含异动拆分色条换色）已打包装进 app，正式运行正常；解禁与指数事件从 12-20 06:40 的刷新起进正式日历。
+- 2026-12-19：总览页改版 + 全站左侧栏（决策 20）：24 小时走势、图上批注、原因、对话抽屉；三路审查的 29 条修了 26 条；1819 个离线测试，沙盒网页里用真实数据看过，
+  没在开盘时跑过。
+- 2026-12-20：app 窗口去掉标题栏和工具栏（决策 25、docs/macos-app.md 4.2）：网页铺到窗口顶，启动 / 停止 / 重启、刷新、在浏览器中打开收进侧栏左下角的“⋯”（原生菜单）；
+  测试 app 里实测过拖动、全屏、深浅色、各宽度和提示条；1820 个离线测试、118 个 Swift 测试。
+- 2026-12-20：异动详情、简报详情按总览的样子重排（决策 20）；两路审查 16 条都已修；1830 个离线测试，沙盒网页里用真实数据看过，没在 app 窗口里看过。
+- 2026-12-20：异动列表、简报列表重排（决策 20）；两路审查 11 处都已修；1840 个离线测试，沙盒网页里用真实数据看过，没在 app 窗口里看过。
+- 2026-12-20：日历页、宏观页重排（决策 20）；两路审查 12 处都已修；1842 个离线测试，沙盒网页里用真实数据看过，没在 app 窗口里看过。持仓、灵敏度、设置还没重排（TODO.md「界面打磨」）。
+- 2026-12-20 晚：总览大字改成最新成交价（决策 20）、宏观页“24 小时 / 5 天”按交易时间往回数（决策 21），作者在周日晚开盘后发现；两路审查 9 处都已修；
+  沙盒网页里用当晚的实盘快照看过。
+- 2026-12-20：版本号改为 1.1.0，准备发布（v1.0.0 以来：总览等五个页面重排、app 去标题栏、解禁与指数事件、夜盘熔断、新股加持仓）。
 - 各模块验证到什么程度见 docs/decisions.md「开发进度记录」；下一步做什么从 TODO.md 里挑。
 
 ## 开发约定
@@ -350,7 +388,8 @@ CME FedWatch 本身不能用（对脚本 403、条款禁止抓取）。每个来
     和“没数据 / 休市”分开。`tsen` 启动时把句柄软上限调到 10240。
   - 常驻任务（盘中检测、分钟线采集、看门狗）用 `max_instances=1` + coalesce + `misfire_grace_time=None`（macOS 休眠时调度器的时钟不走，
     默认 1 秒宽限会丢掉醒来后的第一次触发），外面再包超时（`App.job_timeout`、`scheduler.WATCHDOG_TIMEOUT`）：请求挂住不返回时，
-    任务会永远停摆且没有提示。各数据源自己也要有超时。
+    任务会永远停摆且没有提示。各数据源自己也要有超时（`make_client` 的连接超时最多 5 秒）。盘中检测每组另有限时（`monitor.GROUP_TIMEOUT`）：
+    一个市场的数据源慢不能拖住别的市场；连不上的数据源抛 `SourceUnavailable`，共用的源可以照 Hyperliquid 那样熔断（2026-12-17）。
   - pandas 3 的时间戳默认是微秒、单位随来源而变：换算 UTC 秒用 `(idx.tz_convert(UTC) - pd.Timestamp(0, tz=UTC)) // pd.Timedelta(seconds=1)`
     （barstore.py），或先 `.as_unit("ns")` 再取 `asi8`；不要直接 `asi8 // 1e9`。
 - 新增数据源：实现 `sources/base.py` 的接口 → 在 `sources/__init__.py` 注册 → 用 `httpx.MockTransport` 写解析测试。
@@ -377,7 +416,8 @@ CME FedWatch 本身不能用（对脚本 403、条款禁止抓取）。每个来
 - 网页上的文字（决策 20「中英文界面切换」）：模板里写 `{{ _("中文") }}`（带变量 `_("{n} 条", n=x)`；带 `<code>` 这类标签的固定文案用 `_h`），
   Python 里 `i18n.t("中文")`（别 `from … import t` 到有局部变量 `t` 的函数里，会被遮住），脚本里 `tsen.t("中文", {变量})` / 页面脚本的 `L()`；
   再把英文加进 `web/i18n_en.py` 或 `static/js/i18n.en.js`（同一句中文只收一次，ruff F601 报重复）。`tests/test_web_i18n.py` 会抓出没包、没收、
-  英文页面上还剩中文的地方。数据里的中文（配置名、段名、分组名）显示时也过一下 `_()`；要缓存的页面数据，缓存 key 带上语言。
+  英文页面上还剩中文的地方。体检、“测试连接”的文案（`checks.py`，和会冒到体检里的异常说明：`sources/ llm/ notify/`）
+  底层只写中文，英文加进 `web/check_text.py` 的短语表，漏了时 `tests/test_web_check_text.py` 失败。数据里的中文（配置名、段名、分组名）显示时也过一下 `_()`；要缓存的页面数据，缓存 key 带上语言。
 - 以 `_pct` 结尾的字段都是百分数（-2.8 表示 -2.8%）。
 - 密钥只放项目根目录的 `.env`（不进 git；提交的是空白模板 `.env.example`，仓库是公开的，模板里绝不能出现真实值）；不要把用户邮箱等
   个人信息写进代码或提交到 git（SEC 的联系邮箱也放 `.env`：`SEC_EDGAR_USER_AGENT`）。新增密钥：在 `Secrets` 加字段，并在 `.env`、
@@ -429,7 +469,7 @@ tsen bars --repair-volume  # 用 Alpaca SIP 整天替换美股分钟线，补上
 tsen sandbox               # 开发用：在 git worktree 里拷一份正式数据目录（app 的；没有主库时项目文件夹）的 .env、配置、data/（--refresh 重拷；--from DIR 从别处拷）
 tsen init                  # 建数据目录：config/（示例）、.env（权限 600）、data/、logs/，从不覆盖（--home DIR 指定）
 tsen migrate --from DIR    # 把旧的源码目录（或别的数据目录）的 .env、config.local/、data/ 搬到数据目录（只读源目录；目标已有主库时拒绝）
-python3 packaging/macos/build.py --smoke   # 打 dist/TickerSentinel.app 并冒烟（--dmg 另出 DMG；--clean 先清；--update-lock 重新生成依赖锁）
+python3 packaging/macos/build.py --smoke   # 打 dist/app.noindex/TickerSentinel.app 并冒烟（--dmg 另出 DMG；--clean 先清；--update-lock 重新生成依赖锁）
 python3 packaging/macos/build.py --install # 上线：打包、冒烟，再停正式盯盘 → 替换 /Applications 里的 app → 启动（失败换回旧版；只在项目文件夹里用）
 tsen probe --minutes 30    # 开发用：量各路行情的延迟（开盘时跑；明细和汇总写到 data/latency_probe/）
 tsen export events --out DIR  # 给研究项目导出：重跑检测的事件表 + 用到的分钟线和日收盘（bars / daily / alerts / messages 也可单独导；格式见 docs/data-interface.md；对着 app 数据目录跑，见开发约定「正式运行与上线」）

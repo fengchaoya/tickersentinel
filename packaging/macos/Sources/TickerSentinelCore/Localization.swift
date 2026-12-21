@@ -33,6 +33,12 @@ public enum LanguagePreference: String, CaseIterable, Sendable {
         }
     }
 
+    /// 在网页的“中 / EN”或欢迎页的切换里选了 language 之后该记成什么：一直跟随系统、选的又正好是系统那一种时仍是跟随系统，否则记住选的。
+    public func choosing(_ language: AppLanguage, preferredLanguages: [String]) -> LanguagePreference {
+        if self == .system && language == AppLanguage.system(preferredLanguages: preferredLanguages) { return .system }
+        return language == .zh ? .zh : .en
+    }
+
     /// 写进 app 自己的 UserDefaults 的 AppleLanguages：系统提供的菜单（应用菜单、编辑、窗口）、NSOpenPanel 的按钮、
     /// 网页的右键菜单跟着它走（Info.plist 声明了 zh_CN / en），重新打开 app 后生效。跟随系统时 nil（删掉这个键）。
     public var appleLanguages: [String]? {

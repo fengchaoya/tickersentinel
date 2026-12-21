@@ -690,6 +690,40 @@ class BOJEvents(_CachedSource):
         return boj_events(rows)
 
 
+# ───────────────────────────── MSCI 指数季度调整 ─────────────────────────────
+
+MSCI_DATES_URL = "https://app2.msci.com/eqb/pressreleases/archive/ir_dates.csv"  # 官网公布的未来 8 次调整日期
+MONTH3 = {m: i for i, m in enumerate("jan feb mar apr may jun jul aug sep oct nov dec".split(), 1)}
+
+
+def parse_msci_dates(text: str, cal: MarketCalendar) -> list[Event]:
+    """ir_dates.csv 的行：Feb, 2027|""Index Review""|02-09-2027|03-01-2027（公布日 | 生效日）。生效日开盘起用新成分，换仓在前一个交易日收盘。"""
+    out = []
+    for mon, year, mm, dd, yy in re.findall(r"([A-Z][a-z]{2}), (20\d\d)\|[^|\n]*Index Review[^|\n]*\|\d\d-\d\d-20\d\d\|(\d\d)-(\d\d)-(20\d\d)", text):
+        effective = date(int(yy), int(mm), int(dd))
+        try:
+            day = cal.previous_session(effective).day
+        except Exception:
+            continue  # 交易日历还排不到
+        out.append(macro_event("MKT", f"index:msci:{year}-{MONTH3[mon.lower()]:02d}", "MSCI 指数季度调整", day=day, time_hint="收盘",
+                               source="msci", rebalance=True, effective=effective.isoformat()))
+    return out
+
+
+class MSCIReviewEvents(_CachedSource):
+    name = "msci"
+
+    def __init__(self, timeout: float = 20.0, client: httpx.AsyncClient | None = None, calendar: MarketCalendar | None = None):
+        super().__init__(timeout, client)
+        self._calendar = calendar or MarketCalendar()
+
+    async def fetch(self) -> list[Event]:
+        out = parse_msci_dates((await self._get(MSCI_DATES_URL)).text, self._calendar)
+        if not out:
+            raise SourceError(f"[msci] 没有解析出指数调整日期（格式变了？）：{MSCI_DATES_URL}")
+        return out
+
+
 # ───────────────────────────── 按规则推算 ─────────────────────────────
 
 NYSE_HOLIDAYS = {
@@ -761,6 +795,42 @@ def opex_events(cal: MarketCalendar, start: date, end: date) -> list[Event]:
     return out
 
 
+def nth_friday(year: int, month: int, n: int) -> date:
+    return third_friday(year, month) + timedelta(days=7 * (n - 3))
+
+
+def _on_session(cal: MarketCalendar, d: date) -> date | None:
+    """休市时提前到前一个交易日；交易日历排不到那么远返回 None。"""
+    is_s = _safe_session(cal, d)
+    if is_s is None:
+        return None
+    return d if is_s else cal.previous_session(d).day
+
+
+def quarterly_rebalance(cal: MarketCalendar, year: int, month: int) -> date | None:
+    """标普、纳斯达克 100 的季度调仓：3 / 6 / 9 / 12 月第三个周五收盘后生效。"""
+    return _on_session(cal, third_friday(year, month)) if month in (3, 6, 9, 12) else None
+
+
+def russell_rebalance(cal: MarketCalendar, year: int, month: int) -> date | None:
+    """罗素美国指数：6 月第四个周五、12 月第二个周五收盘后生效（2026 年起一年两次，富时罗素 2025-11-05 通知）。"""
+    return _on_session(cal, nth_friday(year, month, {6: 4, 12: 2}[month])) if month in (6, 12) else None
+
+
+def rebalance_events(cal: MarketCalendar, start: date, end: date) -> list[Event]:
+    """主要指数的定期调仓。跟踪指数的基金在生效日前一个交易日的收盘前后集中换仓，事件记在换仓那天。"""
+    out = []
+    for y, m in _months(start, end):
+        if d := quarterly_rebalance(cal, y, m):
+            title = "标普指数季度调仓、纳斯达克 100 " + ("年度调整" if m == 12 else "季度调仓")
+            out.append(macro_event("MKT", f"index:quarterly:{y}-{m:02d}", title, day=d, time_hint="收盘", source="calendar_rules",
+                                   rebalance=True))
+        if d := russell_rebalance(cal, y, m):
+            out.append(macro_event("MKT", f"index:russell:{y}-{m:02d}", "罗素指数半年度重组", day=d, time_hint="收盘",
+                                   source="calendar_rules", rebalance=True))
+    return [e for e in out if start <= e.day <= end]
+
+
 def korea_export_events(krx: MarketCalendar, start: date, end: date) -> list[Event]:
     """韩国月度进出口（每月 1 日 09:00 KST，上月数据）与前 20 天出口（21 日，遇休息日顺延），按惯例推算。"""
     out = []
@@ -789,9 +859,9 @@ class CalendarRuleEvents(EventSource):
     name = "calendar_rules"
     authoritative = True  # 按规则推算，每次都是完整清单（配置关掉某一类后，库里未来的那些也跟着删掉）
 
-    def __init__(self, *, us_market: bool = True, opex: bool = True, korea_exports: bool = True,
+    def __init__(self, *, us_market: bool = True, opex: bool = True, korea_exports: bool = True, index_rebalance: bool = True,
                  calendar: MarketCalendar | None = None, krx: MarketCalendar | None = None):
-        self.us_market, self.opex, self.korea_exports = us_market, opex, korea_exports
+        self.us_market, self.opex, self.korea_exports, self.index_rebalance = us_market, opex, korea_exports, index_rebalance
         self.calendar = calendar or MarketCalendar()
         self._krx = krx
 
@@ -801,6 +871,8 @@ class CalendarRuleEvents(EventSource):
             out += us_market_events(self.calendar, start, end)
         if self.opex:
             out += opex_events(self.calendar, start, end)
+        if self.index_rebalance:
+            out += rebalance_events(self.calendar, start, end)
         if self.korea_exports:
             if self._krx is None:
                 self._krx = MarketCalendar("XKRX")
@@ -835,6 +907,9 @@ def build_macro_event_sources(settings) -> list[EventSource]:
         out.append(TreasuryAuctionEvents(cfg.treasury_auctions, timeout))
     if cfg.boj:
         out.append(BOJEvents(timeout))
-    if cfg.us_market or cfg.opex or cfg.korea_exports:
-        out.append(CalendarRuleEvents(us_market=cfg.us_market, opex=cfg.opex, korea_exports=cfg.korea_exports))
+    if cfg.index_rebalance:
+        out.append(MSCIReviewEvents(timeout))
+    if cfg.us_market or cfg.opex or cfg.korea_exports or cfg.index_rebalance:
+        out.append(CalendarRuleEvents(us_market=cfg.us_market, opex=cfg.opex, korea_exports=cfg.korea_exports,
+                                      index_rebalance=cfg.index_rebalance))
     return out

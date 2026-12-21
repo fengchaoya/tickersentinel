@@ -344,12 +344,13 @@ async def check_events(app: App) -> list[Check]:
     async def refresh() -> list[Check]:
         res = await app.events.refresh()
         out = []
+        sparse = {x.name for x in app.events.sources if getattr(x, "sparse", False)}
         for name in [x.name for x in app.events.sources]:
             if name in res.errors:
                 out.append(Check(f"events.{name}", "events", "bad", f"事件来源 {name}", str(res.errors[name])))
             else:
                 n = res.per_source.get(name, 0)
-                out.append(Check(f"events.{name}", "events", "ok" if n else "warn", f"事件来源 {name}", f"{n} 条"))
+                out.append(Check(f"events.{name}", "events", "ok" if n or name in sparse else "warn", f"事件来源 {name}", f"{n} 条"))
         mcfg = s.events.macro
         if (mcfg.enabled and set(mcfg.us_data) & {"cpi", "ppi", "jobs", "jolts", "eci"}
                 and not s.secrets.get("bls_user_agent")):

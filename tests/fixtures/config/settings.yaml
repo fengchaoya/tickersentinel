@@ -77,6 +77,7 @@ events:
     korea_exports: true          # 韩国月度进出口（每月 1 日）与前 20 天出口（21 日），按惯例推算
     opex: true                   # 美股月度期权到期（季月为“四巫日”）
     us_market: true              # 美股休市与提前收盘
+    index_rebalance: true        # 指数定期调仓日：标普 / 纳斯达克 100 季度调仓、罗素半年度重组、MSCI 季度调整（被动资金当天收盘前后换仓）
   collect_times: ["06:40", "18:30"]   # 本地时间，每天刷新两次（盘前简报之前、晚间汇总之前）
   lookahead_days: 100            # 收集未来多少天的事件：季度财报间隔约 91 天，100 天保证每家的下一次财报都在库里（对话能答“下次财报哪天”）；
                                  # 每晚汇总只报 45 天以内估计日期的变化，远期估计改来改去不打扰
@@ -87,6 +88,8 @@ events:
     sec_144: true                # 持仓的内部人拟减持通知 Form 144（MU / SNDK；SKHY 是外国发行人，不提交 144）
     dart_ir: true                # 首尔代码在 DART 申报的业绩说明会时间（已确认）；需要 OPENDART_API_KEY 和 sources.filings.dart.enabled
     dart_insider: true           # 首尔持仓的内部人交易计划（D005）里的卖出，相关公司不看；同上
+    sec_lockup: true             # 刚上市的持仓：招股书（SEC 424B4）里的解禁时间和股数；“财报后第 N 天”的批次跟着财报日自动重算
+    index_changes: true          # 持仓被纳入 / 移出指数：标普（官方新闻稿，已确认）、纳斯达克 100 和罗素 1000（新闻标题，标“预计”）
   insider_sale_min_usd: 1000000  # 拟减持金额低于 100 万美元的不收录
   digest:
     enabled: true

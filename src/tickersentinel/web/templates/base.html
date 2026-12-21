@@ -21,26 +21,54 @@
         var u = localStorage.getItem("tsen.up"); if (u) h.dataset.up = u;
       } catch (e) {}
     })();
+    // 窄屏导航是横向滑动的一条：把当前页滑进来
+    document.addEventListener("DOMContentLoaded", function () {
+      var nav = document.querySelector(".side .tabs"), on = nav && nav.querySelector(".active");
+      if (on && nav.scrollWidth > nav.clientWidth) nav.scrollLeft = on.offsetLeft - nav.offsetLeft - (nav.clientWidth - on.offsetWidth) / 2;
+    });
   </script>
 </head>
-<body class="page-{{ nav or 'other' }}">
-  <header class="topbar">
-    <div class="topbar-inner">
-      <a class="brand" href="/" title="tickersentinel">
-        <img src="/static/icon.svg" alt="" width="22" height="22">
-        <span>tickersentinel</span>
-      </a>
-      <nav class="tabs" aria-label="{{ _('主导航') }}">
-        {% for key, name, href in nav_items %}
-        <a href="{{ href }}" class="tab{% if nav == key %} active{% endif %}"{% if nav == key %} aria-current="page"{% endif %}>{{ _(name) }}</a>
-        {% endfor %}
-      </nav>
-      <div class="topbar-right">
+<body class="page-{{ nav or 'other' }}{% block body_class %}{% endblock %}">
+  {#- 导航图标（线性，24×24）：key 和 common.py 的 NAV / SETUP_NAV 一致 #}
+  {%- set icons = {
+    "overview": "M3 12l5-5 4 4 8-8M3 20h18",
+    "alerts": "M4 14l4-8 4 14 4-10 2 4h3",
+    "briefs": "M6 3h9l4 4v14H6zM9 11h7M9 15h7",
+    "calendar": "M4 6h16v14H4zM4 10h16M8 3v4M16 3v4",
+    "macro": "M12 3a9 9 0 100 18 9 9 0 000-18M3 12h18M12 3c5 5 5 13 0 18M12 3c-5 5-5 13 0 18",
+    "holdings": "M4 8h16v12H4zM9 8V5h6v3",
+    "tune": "M5 4v16M12 4v16M19 4v16M2.5 9h5M9.5 15h5M16.5 8h5",
+    "settings": "M12 8.5a3.5 3.5 0 100 7 3.5 3.5 0 000-7M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M18.4 5.6l-2.1 2.1M7.7 16.3l-2.1 2.1",
+    "setup": "M4 6l1.5 1.5L8 5M4 12l1.5 1.5L8 11M4 18l1.5 1.5L8 17M12 6h8M12 12h8M12 18h8",
+  } %}
+  <header class="side">
+    <a class="brand" href="/" title="tickersentinel" aria-label="tickersentinel">
+      <img src="/static/icon.svg" alt="" width="22" height="22">
+      <span>tickersentinel</span>
+    </a>
+    <nav class="tabs" aria-label="{{ _('主导航') }}">
+      {%- for key, name, href in nav_items %}
+      {%- if not setup_mode and loop.index0 == 5 %}
+      <span class="tab-gap" aria-hidden="true"></span>
+      {%- endif %}
+      {#- 文字直接放在链接里、图标在前：窄屏收成图标条时用 font-size: 0 藏文字，名称靠 title / aria-label #}
+      <a title="{{ _many(name) }}" aria-label="{{ _many(name) }}" href="{{ href }}" class="tab{% if nav == key %} active{% endif %}"{% if nav == key %} aria-current="page"{% endif %}><svg class="ic" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="{{ icons.get(key, 'M4 12h16') }}"/></svg>{{ _many(name) }}</a>
+      {%- endfor %}
+    </nav>
+    <div class="side-foot">
+      <div class="side-status">
         <span id="status-dot" hx-get="/partials/status-dot" hx-trigger="load, every 30s" hx-swap="innerHTML">
           <span class="dot dot-unknown"></span>
         </span>
-        <button type="button" class="icon-btn" data-action="toggle-up" title="{{ _('切换涨跌配色（红涨绿跌 / 绿涨红跌）') }}">
-          <span class="up-sample">{{ _('涨') }}</span><span class="down-sample">{{ _('跌') }}</span>
+        {#- 只在没有标题栏的 app 窗口里显示（app.css）：外壳在按钮上方弹出原生菜单——启动 / 停止 / 重启盯盘、刷新、在浏览器中打开 #}
+        <button type="button" class="icon-btn shell-menu" data-action="shell-menu" aria-haspopup="menu" title="{{ _('启动 / 停止盯盘、刷新、在浏览器中打开') }}" aria-label="{{ _('启动 / 停止盯盘、刷新、在浏览器中打开') }}">
+          <svg class="ic" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M5.5 12h.01M12 12h.01M18.5 12h.01"/></svg>
+        </button>
+      </div>
+      <div class="side-btns">
+        <button type="button" class="icon-btn" data-action="toggle-up" title="{{ _('切换涨跌配色（红涨绿跌 / 绿涨红跌）') }}" aria-label="{{ _('切换涨跌配色（红涨绿跌 / 绿涨红跌）') }}">
+          {#- 窄屏（图标条、顶部横条）只有一个图标的宽度：文字换成 ▲▼，不随语言变长（app.css 的 .w / .g） #}
+          <span class="up-sample"><span class="w">{{ _('涨') }}</span><span class="g">▲</span></span><span class="down-sample"><span class="w">{{ _('跌') }}</span><span class="g">▼</span></span>
         </button>
         <button type="button" class="icon-btn" data-action="toggle-theme" title="{{ _('切换浅色 / 深色（跟随系统 → 浅色 → 深色）') }}">
           <span class="theme-label">◐</span>
@@ -53,6 +81,7 @@
       </div>
     </div>
   </header>
+  <div class="shell-main">
   {% if readonly %}
   <div class="banner banner-warn">{{ _('预览模式：用的是正式数据库的内存副本，网页里的改动（标注等）不会保存。') }}</div>
   {% endif %}
@@ -76,6 +105,7 @@
   <main class="container">
     {% block content %}{% endblock %}
   </main>
+  </div>
   <script src="{{ static('vendor/htmx.min.js') }}"></script>
   {%- if lang == 'en' %}
   <script src="{{ static('js/i18n.en.js') }}"></script>

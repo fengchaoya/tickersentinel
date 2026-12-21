@@ -1,6 +1,7 @@
 """美股夜盘（hours: 24x5）：切段、Hyperliquid 数据源、夜盘检测与跨段连续（盘后 → 夜盘 → 盘前 → 盘中不重推）。"""
 
 import json
+import time
 from datetime import date, datetime, timedelta
 
 import httpx
@@ -10,6 +11,7 @@ import pytest
 from tickersentinel.config import AlertRules
 from tickersentinel.detect.clock import UsEquityClock
 from tickersentinel.market_calendar import night_window, night_windows
+from tickersentinel.sources.base import SourceError
 from tickersentinel.sources.prices_overnight import HyperliquidPriceSource, OvernightPriceSource, to_frame
 from tickersentinel.timeutil import ET, UTC
 
@@ -149,6 +151,106 @@ async def test_hyperliquid_one_failing_contract_does_not_drop_the_others(calenda
     bars = await src.intraday_bars(["MU"], start=now - timedelta(minutes=5), end=now)
     assert list(bars) == ["MU"] and not bars.failed
     await src.aclose()
+
+
+async def test_hyperliquid_pauses_after_it_cannot_connect(calendar, monkeypatch):
+    """连不上（2026-12-17 本机 DNS 对 api.hyperliquid.xyz 卡了几个小时）：原来每个合约的每个请求都重试 3 次、每次等满超时，
+    盘中检测和分钟线采集排在同一把锁后面，盘中检测整轮超时。现在第一次连不上就熔断：暂停期间直接失败、不发请求；
+    暂停过后只试一次（不重试），还连不上就把暂停翻倍；连上了清零。"""
+    from functools import partial
+
+    from tickersentinel.sources import http
+    from tickersentinel.sources import prices_overnight as po
+    from tickersentinel.sources.base import SourceUnavailable
+
+    now = datetime(2026, 10, 28, 6, 0, tzinfo=UTC)
+    inner = hl_transport(int(now.timestamp() * 1000), [])
+    state = {"down": False, "requests": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        state["requests"] += 1
+        if state["down"]:
+            raise httpx.ConnectTimeout("", request=request)
+        return inner.handle_request(request)
+
+    monkeypatch.setattr(po, "MIN_GAP", 0)
+    monkeypatch.setattr(po, "post_json", partial(http.post_json, backoff=0))  # 重试之间不真的等
+    src = HyperliquidPriceSource(aliases={"SOXX": "SMH"}, client=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    start = now - timedelta(minutes=5)
+    assert list(await src.intraday_bars(["MU"], start=start, end=now)) == ["MU"]  # 合约列表已缓存
+    state.update(down=True, requests=0)
+    with pytest.raises(SourceUnavailable, match="夜盘 K 线全部取数失败"):
+        await src.intraday_bars(["MU", "SOXX"], start=start, end=now)
+    assert state["requests"] == 3  # MU 重试 3 次后熔断；SOXX 不再发请求（原来再等 3 次）
+    assert src._paused_until - time.monotonic() == pytest.approx(po.PAUSE_BASE, abs=1)
+    night = OvernightPriceSource(SegPrices({}), src, calendar)
+    with pytest.raises(SourceUnavailable, match="暂停取数"):  # 暂停期间：监控、采集、网页补抓都直接失败
+        await night.overnight_bars(["MU"], start=start, end=now)
+    assert state["requests"] == 3
+    src._paused_until = 0.0  # 暂停到期：只试一次，还连不上就翻倍
+    with pytest.raises(SourceError):
+        await src.intraday_bars(["MU"], start=start, end=now)
+    assert state["requests"] == 4 and src._paused_until - time.monotonic() == pytest.approx(2 * po.PAUSE_BASE, abs=1)
+    src._strikes = 10
+    src._paused_until = 0.0
+    with pytest.raises(SourceError):
+        await src.intraday_bars(["MU"], start=start, end=now)
+    assert src._paused_until - time.monotonic() == pytest.approx(po.PAUSE_MAX, abs=1)  # 最多暂停 PAUSE_MAX
+    state["down"] = False
+    src._paused_until = 0.0
+    assert list(await src.intraday_bars(["MU"], start=start, end=now)) == ["MU"]
+    assert src._strikes == 0 and src._paused_until == 0.0
+    await src.aclose()
+
+
+async def test_hyperliquid_contract_errors_do_not_pause_the_source(monkeypatch):
+    """单个合约的 4xx（下架、参数不对）不是连不上：不熔断，别的合约照常取。"""
+    from tickersentinel.sources import prices_overnight as po
+
+    now = datetime(2026, 10, 28, 6, 0, tzinfo=UTC)
+    inner = hl_transport(int(now.timestamp() * 1000), [])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if body["type"] == "candleSnapshot" and body["req"]["coin"] == "xyz:SMH":
+            return httpx.Response(422, text="boom")
+        return inner.handle_request(request)
+
+    monkeypatch.setattr(po, "MIN_GAP", 0)
+    src = HyperliquidPriceSource(aliases={"SOXX": "SMH"}, client=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    bars = await src.intraday_bars(["SOXX", "MU"], start=now - timedelta(minutes=5), end=now)
+    assert list(bars) == ["MU"] and set(bars.failed) == {"SOXX"} and src._strikes == 0 and src._paused_until == 0.0
+    await src.aclose()
+
+
+def test_http_client_caps_the_connect_timeout():
+    """连接（含 DNS 解析）最多等 CONNECT_TIMEOUT 秒；读取照原来的总超时（下载大文件不受影响）。"""
+    from tickersentinel.sources.http import CONNECT_TIMEOUT, client_timeout
+
+    t = client_timeout(15.0)
+    assert t.connect == CONNECT_TIMEOUT and t.read == 15.0
+    assert client_timeout(2.0).connect == 2.0
+    custom = httpx.Timeout(30.0, connect=20.0)
+    assert client_timeout(custom) is custom
+
+
+async def test_http_network_errors_are_source_unavailable():
+    from tickersentinel.sources.base import SourceUnavailable
+    from tickersentinel.sources.http import post_json, request
+
+    def down(req):
+        raise httpx.ConnectError("dns", request=req)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(down)) as c:
+        with pytest.raises(SourceUnavailable, match="网络错误"):
+            await post_json(c, "https://example.test/info", {}, retries=0, source="t")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(503))) as c:
+        with pytest.raises(SourceUnavailable, match="HTTP 503"):
+            await request(c, "https://example.test/x", retries=0, source="t")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(404))) as c:
+        with pytest.raises(SourceError) as info:
+            await request(c, "https://example.test/x", retries=0, source="t")
+        assert not isinstance(info.value, SourceUnavailable)
 
 
 def test_to_frame_empty():

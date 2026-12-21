@@ -1,94 +1,87 @@
 {% extends "base.html" %}
+{# 简报列表（2026-12-20 重排，和总览、详情页同一套样式）：左边按天分组，每份一行：时刻、种类、总览那一句（briefs_data.lead_line）；
+   右边窄栏按种类、月份、日期筛选，搜索在标题行 #}
 {% block title %}{{ _('简报') }} · tickersentinel{% endblock %}
-{% block head %}<link rel="stylesheet" href="{{ static('css/briefs.css') }}">{% endblock %}
-{% macro kind_badge(e) -%}
-<span class="badge bk bk-{{ e.kind or 'other' }}">{{ e.kind_name }}</span>
-{%- endmacro %}
+{% block head %}<link rel="stylesheet" href="{{ static('css/detail.css') }}"><link rel="stylesheet" href="{{ static('css/list.css') }}"><link rel="stylesheet" href="{{ static('css/briefs.css') }}">{% endblock %}
+{% block body_class %} is-detail{% endblock %}
+{% macro keep_fields(skip) %}{% for k, x in [('kind', f.kind), ('month', f.month), ('from', f.start.isoformat() if f.start else ''), ('to', f.end.isoformat() if f.end else ''), ('q', f.q)] %}{% if x and k not in skip %}<input type="hidden" name="{{ k }}" value="{{ x }}">{% endif %}{% endfor %}{% endmacro %}
 {% block content %}
-<div class="page-head">
-  <div>
-    <h1>{{ _('简报') }}</h1>
-    <div class="sub">{{ _('推送过的盘前 / 收盘简报和周报，按日期从新到旧。时间为 {tz}（{zone}）。', tz=now|tzabbr, zone=settings.timezone) }}</div>
-  </div>
-</div>
+<div class="dt ls">
+  <header class="dt-head" data-drag>
+    <div class="dt-ht dt-line">
+      <h1>{{ _('简报') }}</h1>
+      <div class="dt-sub">
+        <span>{{ _('{n} 份', n=pg.total) }}</span>
+        {% if failed %}<span class="is-bad">{{ _('{n} 份未送达', n=failed) }}</span>{% endif %}
+        <span title="{{ settings.timezone }}">{{ _('时间为 {tz}', tz=now|tzabbr) }}</span>
+      </div>
+    </div>
+    <form class="ls-q" method="get" action="/briefs" role="search">
+      {{ keep_fields(['q']) }}
+      <label>
+      <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><circle cx="7" cy="7" r="4.6"/><path d="M10.5 10.5 14 14"/></svg>
+      <input type="search" name="q" value="{{ f.q }}" placeholder="{{ _('标题或正文里的字') }}" aria-label="{{ _('搜索') }}" maxlength="100" enterkeyhint="search">
+      </label>
+    </form>
+  </header>
 
-<form class="card filter-bar br-filter" method="get" action="/briefs" data-autosubmit role="search">
-  <div class="seg-ctl" role="group" aria-label="{{ _('简报种类') }}">
-    <a href="/briefs{{ f.query(kind='') }}" class="{% if not f.kind %}on{% endif %}"{% if not f.kind %} aria-current="true"{% endif %}>{{ _('全部') }}</a>
-    {% for key, name in kinds %}
-    <a href="/briefs{{ f.query(kind=key) }}" class="{% if f.kind == key %}on{% endif %}"{% if f.kind == key %} aria-current="true"{% endif %}>{{ _(name) }}</a>
-    {% endfor %}
-  </div>
-  <input type="hidden" name="kind" value="{{ f.kind }}">
-  <label class="fb-item"><span>{{ _('月份') }}</span>
-    <select name="month">
-      <option value="">{{ _('全部') }}</option>
-      {% for m in months %}<option value="{{ m.value }}"{% if f.month == m.value %} selected{% endif %}>{{ m.text }}{{ _('（{x}）', x=m.count) }}</option>{% endfor %}
-    </select>
-  </label>
-  <label class="fb-item"><span>{{ _('从') }}</span><input type="date" name="from" value="{{ f.start.isoformat() if f.start else '' }}"></label>
-  <label class="fb-item"><span>{{ _('到') }}</span><input type="date" name="to" value="{{ f.end.isoformat() if f.end else '' }}"></label>
-  <label class="fb-item br-q"><span>{{ _('搜索') }}</span>
-    <input type="search" name="q" value="{{ f.q }}" placeholder="{{ _('标题或正文里的字') }}" maxlength="100" enterkeyhint="search">
-  </label>
-  <button class="btn btn-sm" type="submit">{{ _('筛选') }}</button>
-  {% if f.active %}<a class="btn btn-sm fb-clear" href="/briefs">{{ _('清除筛选') }}</a>{% endif %}
-</form>
-
-{% if pg.total %}
-<div class="summary-line">
-  <span class="sum-total"><strong class="num">{{ pg.total }}</strong> {{ _('份') }}</span>
-  <span class="muted small">
-    {%- for key, name in kinds %}{{ _(name) }} <span class="num">{{ counts[key] }}</span>{% if not loop.last %} · {% endif %}{% endfor -%}
-  </span>
-  {% if failed %}<span class="badge badge-red">{{ _('{n} 份未送达', n=failed) }}</span>{% endif %}
-  {% if f.q %}<span class="muted small">{{ _('含“{q}”', q=f.q) }}</span>{% endif %}
-</div>
-{% endif %}
-
-<div class="card">
-  {% if not groups %}
-    <div class="empty">
-      {% if total_all == 0 %}
+  <div class="ls-mid{{ ' is-bare' if total_all == 0 }}">
+    {% if total_all %}
+    <aside class="ls-rail" aria-label="{{ _('筛选') }}">
+      {% if clear_href %}<a class="dt-pill ls-clear" href="{{ clear_href }}">{{ _('清除筛选') }}</a>{% endif %}
+      {% include "partials/facets.html" %}
+      <details class="ls-fg ls-dates"{% if f.start or f.end %} open{% endif %}>
+        <summary>{{ _('按日期') }}</summary>
+        <form method="get" action="/briefs">
+          {{ keep_fields(['from', 'to']) }}
+          <label><span>{{ _('从') }}</span><input type="date" name="from" value="{{ f.start.isoformat() if f.start else '' }}"></label>
+          <label><span>{{ _('到') }}</span><input type="date" name="to" value="{{ f.end.isoformat() if f.end else '' }}"></label>
+          <button class="dt-pill" type="submit">{{ _('筛选') }}</button>
+        </form>
+      </details>
+    </aside>
+    {% endif %}
+    <div class="ls-main">
+      {% if not groups %}
+      <div class="ls-empty">
+        {% if total_all == 0 %}
         <p><strong>{{ _('还没有简报') }}</strong></p>
         <p>{{ _('tsen run 按 settings.yaml 的 briefs 定时推送盘前、收盘简报和周报，推送过的都会存在这里。') }}</p>
-      {% else %}
+        {% else %}
         <p><strong>{{ _('这个筛选条件下没有简报') }}</strong></p>
         <p><a href="/briefs">{{ _('看全部简报') }}</a></p>
+        {% endif %}
+      </div>
+      {% endif %}
+      {% for g in groups %}
+      <section class="br-day" aria-label="{{ g.title }}">
+        <h2 title="{{ g.title }}">{{ g.rel or g.date }} <span>{% if g.rel %}{{ g.date }} {% endif %}{{ g.weekday }}</span></h2>
+        <ol>
+          {% for e in g.rows %}
+          <li>
+            <a class="br-row" href="/briefs/{{ e.key }}{{ keep }}" title="{{ e.clean_title }}{% if e.ok %} · {{ e.status_name }}{% endif %}{% if e.length %} · {{ _('{n} 字', n=e.length) }}{% endif %}">
+              <span class="br-k"><b>{{ e.kind_name }}</b><small>{{ e.at|local('%H:%M') }}</small></span>
+              <span class="br-x">
+                {% if not e.ok %}<span class="br-bad" title="{{ e.error or _('发送失败') }}">{{ _('未送达') }}</span>{% endif %}
+                {%- if e.lead %}<span class="br-l">{{ e.lead }}</span>{% else %}<span class="br-l is-raw">{{ e.preview or _('（没有正文）') }}</span>{% endif %}
+                {%- if e.hit %}<span class="br-hit">{{ e.hit[0] }}<mark>{{ e.hit[1] }}</mark>{{ e.hit[2] }}</span>{% endif %}
+              </span>
+            </a>
+          </li>
+          {% endfor %}
+        </ol>
+      </section>
+      {% endfor %}
+      {% if pg.pages > 1 %}
+      <nav class="ls-pager" aria-label="{{ _('翻页') }}">
+        {% if pg.has_prev %}<a class="dt-pill" href="/briefs{{ f.query(page=pg.page - 1) }}" rel="prev">{{ _('‹ 更新的') }}</a>
+        {% else %}<span class="dt-pill" aria-disabled="true">{{ _('‹ 更新的') }}</span>{% endif %}
+        <span class="num">{{ _('第 {p} / {n} 页', p=pg.page, n=pg.pages) }}</span>
+        {% if pg.has_next %}<a class="dt-pill" href="/briefs{{ f.query(page=pg.page + 1) }}" rel="next">{{ _('更早的 ›') }}</a>
+        {% else %}<span class="dt-pill" aria-disabled="true">{{ _('更早的 ›') }}</span>{% endif %}
+      </nav>
       {% endif %}
     </div>
-  {% else %}
-  <div class="br-list">
-    {% for g in groups %}
-    <section class="br-day" aria-label="{{ g.title }}">
-      <h2 class="br-day-h">{{ g.title }} <span class="muted">· {{ _('{n} 份', n=g.rows|length) }}</span></h2>
-      {% for e in g.rows %}
-      <a class="br-row{% if not e.ok %} br-failed{% endif %}" href="/briefs/{{ e.key }}{{ keep }}">
-        <span class="br-time num">{{ e.at|local('%H:%M') }}</span>
-        <span class="br-main">
-          <span class="br-title">{{ kind_badge(e) }} <strong>{{ e.clean_title }}</strong>
-            {%- if not e.ok %} <span class="badge badge-red" title="{{ e.error or _('发送失败') }}">{{ _('未送达') }}</span>{% endif %}</span>
-          <span class="br-preview">{{ e.preview or _('（没有正文）') }}</span>
-        </span>
-        <span class="br-meta small muted">
-          {%- if e.ok %}{{ e.status_name }}{% endif -%}
-          {%- if e.length %}<span class="num"> · {{ _('{n} 字', n=e.length) }}</span>{% endif -%}
-        </span>
-      </a>
-      {% endfor %}
-    </section>
-    {% endfor %}
   </div>
-  {% if pg.pages > 1 %}
-  <nav class="card-f br-pager" aria-label="{{ _('翻页') }}">
-    {% if pg.has_prev %}<a class="btn btn-sm" href="/briefs{{ f.query(page=pg.page - 1) }}" rel="prev">{{ _('‹ 更新的') }}</a>
-    {% else %}<span class="btn btn-sm" aria-disabled="true" disabled>{{ _('‹ 更新的') }}</span>{% endif %}
-    <span class="muted small num">{{ _('第 {p} / {n} 页', p=pg.page, n=pg.pages) }}</span>
-    {% if pg.has_next %}<a class="btn btn-sm" href="/briefs{{ f.query(page=pg.page + 1) }}" rel="next">{{ _('更早的 ›') }}</a>
-    {% else %}<span class="btn btn-sm" aria-disabled="true" disabled>{{ _('更早的 ›') }}</span>{% endif %}
-  </nav>
-  {% endif %}
-  {% endif %}
 </div>
 {% endblock %}
-{% block scripts %}<script src="{{ static('js/briefs.js') }}"></script>{% endblock %}

@@ -11,8 +11,9 @@
 - yahoo_ws：Yahoo 的推流（wss://streamer.finance.yahoo.com，协议和解码用 yfinance.live），按消息里的 time。
 - alpaca_rest：Alpaca 免费账户的 IEX 最新成交（/v2/stocks/trades/latest），成交时间戳到纳秒。
 - alpaca_ws：Alpaca IEX 推流的逐笔成交。免费账户同时只能开一条推流连接（tsen run 不用推流，不冲突）。
-- naver_quote（首尔代码）：报价接口的 localTradedAt；顺带记 marketStatus / overMarketStatus 的原始取值（TODO.md 待核实）。
+- naver_quote（首尔代码）：报价接口的 localTradedAt；顺带记 marketStatus / overMarketStatus 的原始取值（NXT 盘前、KRX 正规时段的待核实，TODO.md）。
 - naver_bar（首尔代码）：Naver 分钟线每根 K 线最后一次变化在这一分钟结束后多久（“定稿”要多久），以及第一次出现的时刻。
+  取哪个市场跟着报价的时段走（parse_quotes）：正规时段 KRX、盘前盘后 NXT，和 tsen run 一致。
 
 时钟：延迟按本机时钟算，开始时用 sntp 查一次和 time.apple.com 的偏差（macOS 自带；查不到就只提示）。偏差有几百毫秒时，
 秒级以下的结论不可信。
@@ -91,12 +92,13 @@ def parse_rfc3339(s: str) -> datetime:
 
 
 def epoch_to_utc(x: Any) -> datetime | None:
-    """秒 / 毫秒 / 微秒的 Unix 时间（数字或字符串，按量级判断）→ UTC datetime。"""
+    """秒 / 毫秒 / 微秒的 Unix 时间（数字或字符串，按量级判断）→ UTC datetime。
+    yfinance 1.7 的 history_metadata 已经把 regularMarketTime 换成带时区的 pandas Timestamp（datetime 的子类），也认。"""
     try:
-        v = float(x)
-    except (TypeError, ValueError):
+        v = x.timestamp() if isinstance(x, datetime) else float(x)
+    except (TypeError, ValueError):  # ValueError 也包括 pandas 的 NaT
         return None
-    if v <= 0:
+    if not v > 0:  # NaN 也不算
         return None
     if v > 1e14:
         v /= 1e6
@@ -153,7 +155,7 @@ def us_segment(t: datetime, cal: MarketCalendar) -> str:
 
 
 def naver_status(raw: dict) -> tuple[str, str]:
-    """Naver 报价里一只股票的 (marketStatus, overMarketStatus/tradingSessionType) 原始取值，开盘时实际是什么待核实。"""
+    """Naver 报价里一只股票的 (marketStatus, overMarketStatus/tradingSessionType) 原始取值。"""
     over = raw.get("overMarketPriceInfo") if isinstance(raw.get("overMarketPriceInfo"), dict) else {}
     return str(raw.get("marketStatus", "")), f"{over.get('overMarketStatus', '')}/{over.get('tradingSessionType', '')}"
 
@@ -357,7 +359,7 @@ class LatencyProbe:
             recv = self.now()
             raws = {str(d.get("itemCode") or d.get("symbolCode") or ""): d for d in payload.get("datas") or []
                     if isinstance(d, dict)}
-            quotes = parse_quotes(payload, self.kr)
+            quotes = parse_quotes(payload, self.kr, regular=naver.in_regular(recv))
         except Exception as exc:
             self.error("naver_quote", exc)
             return
@@ -368,7 +370,7 @@ class LatencyProbe:
             q = quotes.get(sym)
             if q is not None:
                 self.add(Sample(recv, "naver_quote", sym, q.ts, q.price, q.session or "", note=" | ".join(status)))
-            venue = "KRX" if status[0].upper() == "OPEN" else ("NXT" if status[1].upper().startswith("OPEN") else None)
+            venue = {"regular": "KRX", "pre": "NXT", "post": "NXT"}.get((q.session or "") if q is not None else "")
             if venue is None:
                 continue
             try:

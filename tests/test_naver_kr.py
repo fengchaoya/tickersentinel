@@ -137,7 +137,7 @@ async def test_intraday_failure_and_empty():
 
 
 def test_parse_quotes_closed_after_market():
-    q = parse_quotes(load("quote_000660_005930_20261107.json"), {"000660": "000660.KS", "005930": "005930.KS"})
+    q = parse_quotes(load("quote_000660_005930_20261107.json"), {"000660": "000660.KS", "005930": "005930.KS"}, regular=False)
     hy = q["000660.KS"]
     assert hy.session == "closed"  # 20:00 以后都收了
     assert hy.prev_close == 1264000  # 1,176,000 − (−88,000)
@@ -149,17 +149,60 @@ def test_parse_quotes_open_sessions():
     raw = load("quote_000660_005930_20261107.json")
     d = raw["datas"][0]
     d["marketStatus"] = "OPEN"
-    q = parse_quotes(raw, {"000660": "000660.KS"})["000660.KS"]
+    q = parse_quotes(raw, {"000660": "000660.KS"}, regular=True)["000660.KS"]
     assert q.session == "regular" and q.price == 1176000
     d["marketStatus"] = "CLOSE"
     d["overMarketPriceInfo"]["overMarketStatus"] = "OPEN"
     d["overMarketPriceInfo"]["overPrice"] = "1,180,000"
-    q = parse_quotes(raw, {"000660": "000660.KS"})["000660.KS"]
+    q = parse_quotes(raw, {"000660": "000660.KS"}, regular=False)["000660.KS"]
     assert q.session == "post" and q.price == 1180000
     d["overMarketPriceInfo"]["tradingSessionType"] = "PRE_MARKET"
-    assert parse_quotes(raw, {"000660": "000660.KS"})["000660.KS"].session == "pre"
+    assert parse_quotes(raw, {"000660": "000660.KS"}, regular=False)["000660.KS"].session == "pre"
     with pytest.raises(SourceError):
-        parse_quotes({"oops": 1}, {})
+        parse_quotes({"oops": 1}, {}, regular=True)
+
+
+def after_hours_payload(over_status: str = "OPEN") -> dict:
+    """2026-12-18 实测的盘后状态组合：marketStatus 一直是 OPEN（KRX 自己的盘后市场），KRX 和 NXT 的价不一样。"""
+    raw = load("quote_000660_005930_20261107.json")
+    for d in raw["datas"]:
+        d["marketStatus"] = "OPEN"
+        d["overMarketPriceInfo"].update({"overMarketStatus": over_status, "tradingSessionType": "AFTER_MARKET"})
+    raw["datas"][0]["overMarketPriceInfo"].update({"overPrice": "1,180,000", "compareToPreviousClosePrice": "-84,000"})
+    return raw
+
+
+@pytest.mark.parametrize(("hm", "over_status", "session", "price"), [
+    ("09:00", "CLOSE", "regular", 1176000),
+    ("15:29", "CLOSE", "regular", 1176000),
+    ("15:35", "CLOSE", "regular", 1176000),  # 收盘竞价刚出结果、NXT 盘后还没开始
+    ("15:40", "OPEN", "post", 1180000),
+    ("16:01", "OPEN", "post", 1180000),  # 以前标成 regular、用 KRX 盘后市场的价
+    ("19:59", "OPEN", "post", 1180000),
+    ("20:00", "CLOSE", "closed", 1176000),  # NXT 先收、marketStatus 晚十几秒才变 CLOSE
+])
+async def test_latest_quotes_session_from_calendar_not_market_status(monkeypatch, hm, over_status, session, price):
+    monkeypatch.setattr("tickersentinel.sources.prices_naver_kr.utcnow", lambda: kst("2026-12-18", hm))
+    transport = httpx.MockTransport(lambda r: httpx.Response(200, json=after_hours_payload(over_status)))
+    src = NaverKrPriceSource(client=httpx.AsyncClient(transport=transport))
+    q = (await src.latest_quotes(["000660.KS"]))["000660.KS"]
+    assert (q.session, q.price, q.prev_close) == (session, price, 1264000)
+
+
+def test_parse_quotes_after_hours_without_nxt_is_closed():
+    """不在 NXT 交易的股票：只有 KRX 盘后市场开着，按已收盘处理（KoreaPriceSource 换成官方收盘）。"""
+    raw = after_hours_payload()
+    raw["datas"][0]["overMarketPriceInfo"] = None
+    assert parse_quotes(raw, {"000660": "000660.KS"}, regular=False)["000660.KS"].session == "closed"
+
+
+def test_in_regular_follows_calendar():
+    src = source([])
+    assert not src.in_regular(kst("2026-12-18", "08:59")) and src.in_regular(kst("2026-12-18", "09:00"))
+    assert src.in_regular(kst("2026-12-18", "15:39")) and not src.in_regular(kst("2026-12-18", "15:40"))
+    assert not src.in_regular(kst("2026-12-19", "10:00"))  # 周六
+    # 高考日 10:00–16:30（market_calendar.SPECIAL_HOURS）
+    assert not src.in_regular(kst("2026-11-19", "09:30")) and src.in_regular(kst("2026-11-19", "16:00"))
 
 
 def test_parse_quotes_pre_market_prev_close_from_nxt():
@@ -170,10 +213,10 @@ def test_parse_quotes_pre_market_prev_close_from_nxt():
     over = d["overMarketPriceInfo"]
     over.update({"overMarketStatus": "OPEN", "tradingSessionType": "PRE_MARKET", "overPrice": "1,150,000",
                  "compareToPreviousClosePrice": "18,000", "localTradedAt": "2026-11-09T08:30:00.000000+09:00"})
-    q = parse_quotes(raw, {"000660": "000660.KS"})["000660.KS"]
+    q = parse_quotes(raw, {"000660": "000660.KS"}, regular=False)["000660.KS"]
     assert q.session == "pre" and q.price == 1150000 and q.prev_close == 1132000
     del over["compareToPreviousClosePrice"]  # 缺了：退回原来的算法
-    assert parse_quotes(raw, {"000660": "000660.KS"})["000660.KS"].prev_close == 1264000
+    assert parse_quotes(raw, {"000660": "000660.KS"}, regular=False)["000660.KS"].prev_close == 1264000
 
 
 async def test_latest_quotes_one_request():

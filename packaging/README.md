@@ -46,7 +46,7 @@ uv tool upgrade tickersentinel # 更新（装的是 git 地址时用 uv tool ins
 [uv](https://docs.astral.sh/uv/)。build.py 只用标准库，系统自带的 `python3`（3.9）就能跑。不需要完整的 Xcode。
 
 ```bash
-python3 packaging/macos/build.py                 # 编译外壳、组装 dist/TickerSentinel.app、临时签名
+python3 packaging/macos/build.py                 # 编译外壳、组装 dist/app.noindex/TickerSentinel.app、临时签名
 python3 packaging/macos/build.py --dmg --smoke   # 发布用：另做 DMG、跑冒烟检查
 python3 packaging/macos/build.py --install       # 上线：构建、冒烟，再换进 /Applications 并重启正式盯盘（见「改完代码怎么上线」）
 ```
@@ -56,10 +56,10 @@ python3 packaging/macos/build.py --install       # 上线：构建、冒烟，�
 | `--dmg` | 另做 `dist/TickerSentinel-<版本>-arm64.dmg`（UDZO；里面是 app 和指向 /Applications 的链接），`hdiutil verify`。在冒烟之后做；`hdiutil create` 偶发 “Resource busy”（GitHub 的 runner 上常见）时最多重试 5 次；先写到 `.build-app/` 里、校验通过才换成正式文件名，失败时同名的旧 DMG 也删掉（它和刚换进 dist/ 的 app 对不上） |
 | `--install` | 隐含 `--smoke`；全部通过后换进 `/Applications/TickerSentinel.app`，正式盯盘在跑就先停、换完再启动，新版起不来就换回旧版（见「改完代码怎么上线」）。只在项目文件夹里用，worktree 里拒绝 |
 | `--smoke` | 构建后在临时 HOME 下用 app 里的 python 跑 appinfo → init → appinfo → `tsen scope`、导入 fastapi / uvicorn / lark_oapi / yfinance / pandas / exchange_calendars / 网页 / App，核对包元数据版本；再把 app 挪到带空格的路径下跑一次；最后确认签名仍完好（运行时没往 app 里写东西）。环境和外壳调内核时一样（`KERNEL_FIXED_ENV` = Swift 的 `KernelEnvironment.fixed`，`tests/test_build_script.py` 核对），不另外清理；假 HOME 的用户 site-packages 和工作目录里各放一个一导入就抛错的假包（`yaml`、`calendar.py`），app 漏了 `PYTHONNOUSERSITE` / `PYTHONSAFEPATH` 就会失败。任何一步失败都非零退出 |
-| `--smoke-only` | 不构建，只对已有的 `dist/TickerSentinel.app` 跑冒烟 |
+| `--smoke-only` | 不构建，只对已有的 `dist/app.noindex/TickerSentinel.app` 跑冒烟 |
 | `--skip-swift` | 不编译外壳：用 `.build/` 里已有的二进制，没有就放一个占位的 Mach-O（只为测试其余步骤，不能发布） |
 | `--update-lock` | 只重新生成 `requirements.lock`，然后退出 |
-| `--clean` / `--clean-only` | 先删 `packaging/macos/.build-app/`、`dist/TickerSentinel.app`、`dist/TickerSentinel-*.dmg` 再构建 / 删完就退出（SwiftPM 的 `.build/` 不动） |
+| `--clean` / `--clean-only` | 先删 `packaging/macos/.build-app/`、`dist/app.noindex/TickerSentinel.app`、`dist/TickerSentinel-*.dmg` 再构建 / 删完就退出（SwiftPM 的 `.build/` 不动） |
 
 步骤（每步打印耗时，最后打印 .app 和 DMG 的体积）：
 
@@ -80,6 +80,8 @@ python3 packaging/macos/build.py --install       # 上线：构建、冒烟，�
    `dist/`（先删旧的再 rename）：中途失败（断网装不上依赖、签名失败、冒烟失败）时 `dist/` 里还是上一次成功构建的 app 和 DMG，不留半成品。
 
 中间文件在 `packaging/macos/.build-app/`，产物在 `dist/`，SwiftPM 的编译目录是 `packaging/macos/.build/`，都在 .gitignore 里。
+app 放在 `dist/app.noindex/` 里：文件夹名以 `.noindex` 结尾，Spotlight 不收录，搜索 “TickerSentinel” 时只出现 `/Applications` 里那个
+（2026-12-18 以前放在 `dist/` 下，搜得到两个；误开构建产物点“启动盯盘”会让正式服务指向它，下次构建一换就起不来）。构建、`--clean` 时顺手删掉旧位置的那份。
 本机实测（2026-12-12，图标、wheel、外壳的编译都有缓存）：不带选项约 20 秒，`--smoke` 另加约 10 秒，`--dmg` 另加 40 多秒（`--dmg --smoke` 合计约 75 秒）；
 首次 release 编译外壳另加约 30 秒。app 约 247 MB，DMG 约 89 MB（0.2.0 的数字，见 docs/decisions.md 决策 25）。
 
@@ -181,8 +183,8 @@ python3 packaging/macos/build.py --install
 - 只动正式 label：终端里的 `TSEN_LAUNCHD_LABEL` / `TSEN_PYTHON` / `TSEN_CLI_DIR` 一律去掉，`--cli` 不带 `--home`；
 - 只在项目文件夹里用：在 worktree 里运行直接拒绝（退出码 2）；不在 `dev` 分支或有没提交的改动时提醒一句（不拦）。
 
-`--smoke-only --install` 不重新构建，把已有的 `dist/TickerSentinel.app` 冒烟后装上。本地打的 app 没有隔离属性，不用到“隐私与安全性”里点“仍要打开”。
-不要直接 `ditto dist/TickerSentinel.app /Applications/TickerSentinel.app`：ditto 是合并拷贝，旧版里有、新版里删掉的文件会留下来，签名封条也就坏了。
+`--smoke-only --install` 不重新构建，把已有的 `dist/app.noindex/TickerSentinel.app` 冒烟后装上。本地打的 app 没有隔离属性，不用到“隐私与安全性”里点“仍要打开”。
+不要直接 `ditto dist/app.noindex/TickerSentinel.app /Applications/TickerSentinel.app`：ditto 是合并拷贝，旧版里有、新版里删掉的文件会留下来，签名封条也就坏了。
 这一步动的是正式服务：由作者执行，Claude 只在作者明确要求时做。
 
 ## 发布流程

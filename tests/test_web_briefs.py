@@ -221,3 +221,139 @@ async def test_overview_feed_links_to_archive(settings):
         assert f'href="/briefs/m{mid}"' in html and "在简报存档里打开" in html
         r = await c.get(f"/briefs/m{mid}", follow_redirects=True)  # 跟着跳到 b<id>
         assert r.status_code == 200 and "收盘简报" in r.text
+
+
+# ───────── 正文分节（详情页：总览 + 左边小标题、右边正文） ─────────
+
+
+def _shape(body):
+    lead, intro, secs = bd.split_sections(body)
+    return lead, intro, [(x.title, x.note, x.body) for x in secs]
+
+
+def test_split_sections_bold_lines_and_headings():
+    lead, intro, secs = _shape("**总览**：财报超预期，**指引**保守。\n\n**MU（美光）**\n- **财报解读**：第一条\n- 第二条\n\n"
+                               "### 行业·存储芯片\n- 现货价回落\n\n**联动体检**（近 120 个交易日）：\n- SKHY")
+    assert lead == "财报超预期，**指引**保守。" and intro == ""
+    assert secs == [("MU", "美光", "- **财报解读**：第一条\n- 第二条"),  # 节里的粗体标签是正文，不再拆
+                    ("行业·存储芯片", "", "- 现货价回落"), ("联动体检", "近 120 个交易日", "- SKHY")]
+
+
+def test_split_sections_bullet_headings():
+    # 小标题是列表项、正文是缩进的子项：缩进提到最外层
+    lead, _, secs = _shape("总览：板块回落\n\n- **MU**\n  - 第一条\n    - 更细的\n- **SNDK**：\n  - 第二条")
+    assert lead == "板块回落"
+    assert secs == [("MU", "", "- 第一条\n  - 更细的"), ("SNDK", "", "- 第二条")]
+    # 子项忘了缩进
+    assert [t for t, _, _ in _shape("总览\n\n- **MU**\n- 第一条\n- **SNDK**\n- 第二条")[2]] == ["MU", "SNDK"]
+    # 一项一节：- **MU**：一句话
+    _, _, secs = _shape("总览一句\n\n- **MU**：涨\n- **明日关注（12-09 周三）**：CPI\n  - 子项")
+    assert secs == [("MU", "", "涨"), ("明日关注", "12-09 周三", "CPI\n- 子项")]
+    # 列表项只有粗体名字开出来的节，里面带标签的子项（没缩进）不另成一节
+    _, _, secs = _shape("总览\n\n- **MU**\n- **公告**：减持\n- **LITE**\n- **公告**：并购")
+    assert [(t, b) for t, _, b in secs] == [("MU", "- **公告**：减持"), ("LITE", "- **公告**：并购")]
+
+
+def test_split_sections_mixed_styles():
+    # 有的带子项、有的一句话：后一节不能并进上一只股票里
+    _, _, secs = _shape("总览\n\n- **MU**\n  - 财报超预期\n- **SNDK**：无重要新闻\n- **LITE**\n  1. 订单\n- **明日关注**：CPI")
+    assert secs == [("MU", "", "- 财报超预期"), ("SNDK", "", "无重要新闻"), ("LITE", "", "1. 订单"), ("明日关注", "", "CPI")]
+    # 最后一节没有内容
+    assert [t for t, _, _ in _shape("总览\n\n- **MU**\n  一段话\n- **SNDK**")[2]] == ["MU", "SNDK"]
+    # 紧跟在 **MU** 后面的标签行是它的正文；隔开的、列表后面的是下一节
+    _, _, secs = _shape("总览\n\n**MU**\n**财报**：超预期\n**减持**：卖出\n\n**SNDK**\n- 无重要新闻\n**明日关注**：CPI")
+    assert secs == [("MU", "", "**财报**：超预期\n**减持**：卖出"), ("SNDK", "", "- 无重要新闻"), ("明日关注", "", "CPI")]
+
+
+def test_split_sections_lead_line():
+    for head in ("**总览**\n存储回落。", "## 总览\n\n存储回落。", "总览：\n存储回落。", "**总览：存储回落。**", "**总览：**存储回落。"):
+        lead, intro, secs = _shape(head + "\n\n**MU**\n- a\n\n**SNDK**\n- b")
+        assert (lead, intro, len(secs)) == ("存储回落。", "", 2), head
+    # 漏写了总览、第一行就是股票
+    lead, _, secs = _shape("**MU**：涨 3%\n**SNDK / SKHY（存储）**：跌 2%")
+    assert lead == "" and secs == [("MU", "", "涨 3%"), ("SNDK / SKHY", "存储", "跌 2%")]
+
+
+def test_split_sections_falls_back_when_there_is_no_structure():
+    for body in (None, "", "只有一段话。", "**只有一节**\n- 一条", "一段话\n\n- 第一条\n- 第二条",
+                 "**这一句很长很长很长很长很长很长很长很长很长很长很长很长很长是结论不是小标题**\n\n正文"):
+        assert bd.split_sections(body) == ("", "", [])
+
+
+async def test_long_link_titles_are_not_source_chips(settings):
+    """没用大模型的简报把整条新闻标题当链接：按普通链接显示（.is-long），来源名才是小标签。"""
+    st = Storage(":memory:")
+    title = "Micron guides below the most optimistic estimates"
+    bid = add_brief(st, "premarket", utc(2026, 11, 6, 13, 30), body=f"**行情**\n- MU\n\n**新闻**（仅列标题）\n- [{title}](https://n.example/1) [Yahoo](https://n.example/2)")
+    async with client(make_ctx(settings, storage=st, now=NOW)) as c:
+        html = (await c.get(f"/briefs/b{bid}")).text
+    assert f'<a class="is-long" href="https://n.example/1" target="_blank" rel="noopener noreferrer">{title}</a>' in html
+    assert '<a href="https://n.example/2" target="_blank"' in html
+
+
+async def test_detail_sections_render_lead_names_and_links(settings):
+    st = Storage(":memory:")
+    body = ("**总览**：<b>板块</b>回落 [路透](https://r.example/a)\n\n**MU**\n- 财报 [Yahoo](https://y.example/b)\n\n"
+            "**明日关注**\n- CPI <script>alert(1)</script>")
+    bid = add_brief(st, "premarket", utc(2026, 11, 6, 13, 30), body=body)
+    async with client(make_ctx(settings, storage=st, now=NOW)) as c:
+        html = (await c.get(f"/briefs/b{bid}")).text
+    assert 'class="ov-why br-lead"' in html and "总览" not in html.split('class="ov-why br-lead"')[1].split("</section>")[0]
+    assert "&lt;b&gt;板块&lt;/b&gt;" in html and "<script>alert" not in html
+    assert "美光 Micron" in html and 'href="https://y.example/b"' in html and html.count('class="br-sec"') == 2
+
+
+# ───────── 列表里每份的一句话 ─────────
+
+
+def test_lead_line_drops_source_links():
+    body = ("**总览**：美光大跌 [路透](https://a.example/1)（[SEC EDGAR](https://b.example/2)、[彭博](https://c.example/3)），**SNDK** 跟跌。"
+            "\n\n**MU**\n- x\n\n**SNDK**\n- y")
+    assert bd.lead_line(body) == "美光大跌，SNDK 跟跌。"
+    long = "A very long headline that is the story itself"
+    assert long in bd.lead_line(f"总览：[{long}](https://a.example/1)\n\n**MU**\n- x\n\n**SNDK**\n- y")
+    assert bd.lead_line("只有一段话，没有小标题。") == "" == bd.lead_line(None)
+
+
+def test_snippet_around_the_hit():
+    body = "**MU**\n- " + "前" * 80 + " HBM4 产能 [路透](https://a.example/hidden) " + "后" * 80
+    pre, hit, post = bd.snippet(body, "hbm4")
+    assert hit == "HBM4" and pre.startswith("…前") and post.endswith("后…") and len(pre) <= bd.SNIPPET_SIDE + 1
+    assert bd.snippet(body, "hidden") is None  # 只在网址里命中
+    assert bd.snippet(body, "(") is None and bd.snippet(body, " ") is None and bd.snippet(None, "x") is None
+
+
+async def test_list_shows_leads_facets_and_hits(settings):
+    st = Storage(":memory:")
+    body = "总览：存储板块<b>大跌</b>。\n\n**MU**\n- 受 HBM <i>价格</i>拖累\n\n**SNDK**\n- 跟跌"
+    add_brief(st, "close", utc(2026, 11, 6, 21, 15), body=body, mid="om_a")
+    add_brief(st, "premarket", utc(2026, 10, 6, 13, 30), mid="om_b")
+    async with client(make_ctx(settings, storage=st, now=NOW)) as c:
+        html = (await c.get("/briefs")).text
+        hit = (await c.get("/briefs?q=hbm")).text
+        oct_ = (await c.get("/briefs?month=2026-10")).text
+        none = (await c.get("/briefs?month=2025-01&kind=weekly")).text
+    assert '<span class="br-l">存储板块&lt;b&gt;大跌&lt;/b&gt;。</span>' in html and "<b>大跌" not in html
+    assert "受 <mark>HBM</mark> &lt;i&gt;价格" in hit
+    assert 'title="取消：2026 年 10 月"' in oct_ and 'href="/briefs?month=2026-11"' in oct_  # 选了一个月还能直接换
+    assert 'title="取消：2025 年 1 月"' in none and 'title="取消：周报"' in none and "这个筛选条件下没有简报" in none
+
+
+def test_snippet_leaves_out_runs_of_source_names():
+    body = "**MU**\n- 支撑业绩 [路透](https://a.example/1)[彭博](https://a.example/2)[SEC](https://a.example/3)，HBM4 量产"
+    assert "".join(bd.snippet(body, "hbm4")) == "MU 支撑业绩，HBM4 量产"
+    assert "".join(bd.snippet(body, "彭博")) == "MU 支撑业绩 路透 彭博 SEC，HBM4 量产"  # 搜的就是来源名
+
+
+async def test_list_filters_keep_each_other(settings):
+    st = Storage(":memory:")
+    add_brief(st, "close", utc(2026, 11, 6, 21, 15), mid="om_a")
+    add_brief(st, "premarket", utc(2026, 11, 6, 13, 30), mid="om_b")
+    async with client(make_ctx(settings, storage=st, now=NOW)) as c:
+        html = (await c.get("/briefs?kind=close&month=2026-11&from=2026-11-01")).text
+    n = dict(re.findall(r'class="ls-fi[^>]*><span>([^<]+)</span><span class="n">(\d+)</span>', html))
+    assert n["盘前"] == "1" and n["收盘"] == "1"  # 种类的份数不受自己这一组影响
+    search, dates = re.findall(r"<form.*?</form>", html, re.S)[:2]
+    for form in (search, dates):
+        assert '<input type="hidden" name="kind" value="close">' in form and '<input type="hidden" name="month" value="2026-11">' in form
+    assert '<input type="hidden" name="from" value="2026-11-01">' in search and 'type="hidden" name="from"' not in dates

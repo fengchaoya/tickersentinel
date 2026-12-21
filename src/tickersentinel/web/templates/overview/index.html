@@ -1,95 +1,90 @@
 {% extends "base.html" %}
+{# 总览（2026-12-19 改版）：标题行（收盘 / 盘中 + 提问）、左边持仓列表 + “也动了” + 接下来一周、右边选中那只的 24 小时走势和原因、底部宏观一条；
+   对话和消息流在右侧抽屉里（默认收起；收着时消息流照样实时接收，未读数显示在标题行的按钮上）。
+   列表、日程、宏观是服务器渲染的片段（htmx）；走势和原因由 static/js/overview.js 读 /api/overview/chart 画（ov-chart.js）。运行状态在侧栏底部 #}
 {% block title %}{{ _('总览') }} · tickersentinel{% endblock %}
-{% block head %}<link rel="stylesheet" href="{{ static('css/overview.css') }}">{% endblock %}
+{% block head %}<link rel="stylesheet" href="{{ static('css/quiet.css') }}"><link rel="stylesheet" href="{{ static('css/overview.css') }}">{% endblock %}
 {% block content %}
-<div class="page-head">
-  <div>
-    <h1>{{ _('总览') }}</h1>
-    <div class="sub">
-      <span id="ov-clock" data-tz="{{ settings.timezone }}">{{ now|local('%Y-%m-%d') }} {{ now|weekday }} {{ now|local('%H:%M') }} {{ now|tzabbr }}</span>
-      <span class="muted"> · {{ _('持仓 {n} 只', n=u.symbols|length) }}</span>
+<div class="ov" id="ov">
+  <header class="ov-head" data-drag>
+    <h1 id="ov-title">{{ _('总览') }}</h1>
+    <span class="ov-sub" id="ov-sub"></span>
+    <form class="ov-ask" id="ov-ask" autocomplete="off" role="search" aria-label="{{ _('向模型提问') }}">
+      <input type="text" id="ov-ask-input" maxlength="2000" enterkeyhint="send" aria-label="{{ _('向模型提问') }}" placeholder="{{ _('问一句：今天为什么跌？') }}">
+      <button type="submit" title="{{ _('发送') }}" aria-label="{{ _('发送') }}"><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true" focusable="false"><path d="M6 11V1M2 5l4-4 4 4"/></svg></button>
+    </form>
+    <button type="button" class="ov-feedbtn" id="ov-drawer-btn" aria-expanded="false" aria-controls="ov-drawer">{{ _('消息流') }}<span class="ov-unread" id="ov-unread-btn" hidden></span></button>
+  </header>
+
+  <div class="ov-mid" id="ov-mid">
+    <section class="ov-list" aria-label="{{ _many('持仓') }}">
+      <div id="ov-holdings" hx-get="/partials/overview/holdings" hx-trigger="load, every 60s [!document.hidden], tsen:alert from:body, ov:refresh" hx-swap="innerHTML">
+        <div class="ov-skel" aria-hidden="true">{% for _i in range(4) %}<span class="skeleton"></span>{% endfor %}</div>
+      </div>
+    </section>
+
+    <section class="ov-det" id="ov-det" aria-live="off" aria-label="{{ _('走势与原因') }}">
+      <div class="ov-dh"><h2 id="ov-dsym">&nbsp;</h2><span class="muted" id="ov-dname"></span></div>
+      <div class="ov-px"><b id="ov-dpx"></b><span class="ov-chg" id="ov-dchg"></span><span class="ov-chl" id="ov-dlbl"></span></div>
+      <div class="ov-ext" id="ov-dext"></div>
+      <div class="ov-plot" id="ov-plot"><div class="skeleton ov-plot-skel"></div></div>
+      <div class="ov-why" id="ov-why" aria-live="polite" hidden></div>
+    </section>
+
+    <div class="ov-more">
+      <div id="ov-others"></div>
+      <section class="ov-week" aria-labelledby="ov-week-h">
+        <div class="ov-h"><h2 id="ov-week-h">{{ _('接下来一周') }}</h2><a href="/calendar">{{ _('日历') }}</a></div>
+        <div id="ov-events" hx-get="/partials/overview/events" hx-trigger="every 10m" hx-swap="innerHTML">
+          {% include "overview/_events.html" %}
+        </div>
+      </section>
     </div>
   </div>
-</div>
 
-{# 左边一个大面板，两个选项卡（2026-11-01 用户选定）：对话（默认；和飞书同一个会话）| 消息流（和飞书里收到的一样）。
-   选中的那个占满整屏高度；浏览器记住上次停在哪个；在对话里时，消息流照样实时接收，选项卡上显示未读数。
-   运行状态在顶栏右侧的小标里（悬停看详情） #}
-<div class="ov-grid">
-  <section class="card ov-main" aria-label="{{ _('对话与消息流') }}">
-    <div class="ov-tabs" role="tablist" aria-label="{{ _('对话 / 消息流') }}">
-      <button type="button" role="tab" class="ov-tab on" id="tab-btn-chat" data-tab="chat" aria-controls="tab-chat" aria-selected="true">{{ _('对话') }}</button>
-      <button type="button" role="tab" class="ov-tab" id="tab-btn-feed" data-tab="feed" aria-controls="tab-feed" aria-selected="false">
-        {{ _('消息流') }}<span class="ov-unread" id="ov-unread" hidden></span></button>
-      <div class="actions">
-        <span id="ov-live" class="ov-live" title="{{ _('正在连接实时推送') }}"><span class="ov-live-dot"></span>{{ _('实时') }}</span>
-      </div>
+  <section class="ov-bot" aria-labelledby="ov-macro-h">
+    <div class="ov-h"><h2 id="ov-macro-h">{{ _('宏观') }}</h2><span class="spinner htmx-indicator" id="ov-macro-ind"></span><a href="/macro">{{ _('看趋势') }}</a></div>
+    <div id="ov-macro" class="ov-macro" hx-get="/partials/overview/macro" hx-trigger="load, every 60s [!document.hidden]" hx-swap="innerHTML" hx-indicator="#ov-macro-ind">
+      <div class="mq-strip" aria-hidden="true">{% for _i in range(8) %}<span class="skeleton mq-skel"></span>{% endfor %}</div>
     </div>
-
-    <div id="tab-chat" class="ov-pane ov-chat" role="tabpanel" aria-labelledby="tab-btn-chat">
-      <div id="chat-log" class="chat-log" hx-get="/partials/chat"
-           hx-trigger="load, every 60s[!document.querySelector('#chat-log .chat-wait')]" hx-swap="innerHTML"></div>
-      <div id="chat-ctx" class="chat-ctx" hidden>
-        <span class="chat-ctx-l">{{ _('关于这条推送：') }}</span><span class="chat-ctx-t" id="chat-ctx-t"></span>
-        <button type="button" class="chat-ctx-x" id="chat-ctx-x" title="{{ _('不带这条推送') }}" aria-label="{{ _('不带这条推送') }}">×</button>
-      </div>
-      <form id="chat-form" class="chat-form" autocomplete="off">
-        <textarea id="chat-input" rows="2" maxlength="2000" aria-label="{{ _('向模型提问') }}"
-                  placeholder="{{ _('问一句：MU 今天为什么跌？下周有哪些宏观数据？（Enter 发送，Shift+Enter 换行，/new 开始新对话；消息流里每条推送都可以点“问一下”）') }}"></textarea>
-        <button type="submit" class="btn btn-primary" id="chat-send">{{ _('发送') }}</button>
-      </form>
-    </div>
-
-    <div id="tab-feed" class="ov-pane" role="tabpanel" aria-labelledby="tab-btn-feed" hidden>
-      <div id="ov-feed" class="feed" data-after="{{ after }}" aria-live="polite">
-        {% include "overview/_feed.html" %}
-      </div>
-    </div>
+    <div class="ov-foot">{{ _('本地时间') }} <span id="ov-clock" data-tz="{{ settings.timezone }}">{{ now|local('%Y-%m-%d') }} {{ now|weekday }} {{ now|local('%H:%M') }} {{ now|tzabbr }}</span></div>
   </section>
-
-  <aside class="ov-side">
-    <section class="card">
-      <div class="card-h">
-        <h2>{{ _('宏观看板') }}</h2>
-        <div class="actions">
-          <a class="small" href="/macro">{{ _('看趋势 →') }}</a>
-          <span class="spinner htmx-indicator" id="ov-macro-ind"></span>
-          <button type="button" class="btn btn-sm" title="{{ _('重新取一次') }}" hx-get="/partials/overview/macro" hx-target="#ov-macro"
-                  hx-swap="innerHTML" hx-indicator="#ov-macro-ind">{{ _('刷新') }}</button>
-        </div>
-      </div>
-      <div id="ov-macro" class="card-b ov-macro" hx-get="/partials/overview/macro" hx-trigger="load, every 60s"
-           hx-swap="innerHTML" hx-indicator="#ov-macro-ind">
-        <div class="mq-skel">
-          <div class="skeleton" style="width: 40%"></div>
-          <div class="skeleton"></div><div class="skeleton"></div><div class="skeleton" style="width: 80%"></div>
-          <div class="skeleton" style="width: 35%"></div>
-          <div class="skeleton"></div><div class="skeleton" style="width: 70%"></div>
-        </div>
-      </div>
-    </section>
-
-    <section class="card">
-      <div class="card-h">
-        <h2>{{ _('今明日程') }}</h2>
-        <div class="actions"><a class="small" href="/calendar">{{ _('完整日历 →') }}</a></div>
-      </div>
-      <div id="ov-events" class="card-b ov-events" hx-get="/partials/overview/events" hx-trigger="every 10m" hx-swap="innerHTML">
-        {% include "overview/_events.html" %}
-      </div>
-    </section>
-
-    <section class="card">
-      <div class="card-h">
-        <h2>{{ _('今日异动') }}</h2>
-        <div class="actions"><a class="small" href="/alerts">{{ _('全部异动 →') }}</a></div>
-      </div>
-      <div id="ov-today" class="card-b flush ov-today" hx-get="/partials/overview/alerts" hx-trigger="every 60s, tsen:alert from:body"
-           hx-swap="innerHTML">
-        {% include "overview/_today.html" %}
-      </div>
-    </section>
-  </aside>
 </div>
+
+{# 右侧抽屉：对话（和飞书同一个会话）| 消息流（和飞书里收到的一样）。窗口 ≥1360px 时停靠、主区让出宽度，更窄时浮在上面 #}
+<aside class="ov-drawer" id="ov-drawer" aria-label="{{ _('对话与消息流') }}" hidden>
+  <div class="ov-tabs">
+    <div class="ov-tablist" role="tablist" aria-label="{{ _('对话 / 消息流') }}">
+      <button type="button" role="tab" class="ov-tab on" id="tab-btn-chat" data-tab="chat" aria-controls="tab-chat" aria-selected="true">{{ _('对话') }}</button>
+      <button type="button" role="tab" class="ov-tab" id="tab-btn-feed" data-tab="feed" aria-controls="tab-feed" aria-selected="false" tabindex="-1">
+        {{ _('消息流') }}<span class="ov-unread" id="ov-unread" hidden></span></button>
+    </div>
+    <span id="ov-live" class="ov-live" title="{{ _('正在连接实时推送') }}"><span class="ov-live-dot"></span>{{ _('实时') }}</span>
+    <button type="button" class="ov-x" id="ov-drawer-x" title="{{ _('关闭') }}" aria-label="{{ _('关闭') }}"><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true" focusable="false"><path d="M1.5 1.5l9 9M10.5 1.5l-9 9"/></svg></button>
+  </div>
+
+  <div id="tab-chat" class="ov-pane ov-chat" role="tabpanel" aria-labelledby="tab-btn-chat">
+    <div id="chat-log" class="chat-log" hx-get="/partials/chat"
+         hx-trigger="load, every 60s[!document.querySelector('#chat-log .chat-wait')]" hx-swap="innerHTML"></div>
+    <div id="chat-ctx" class="chat-ctx" hidden>
+      <span class="chat-ctx-l">{{ _('关于这条推送：') }}</span><span class="chat-ctx-t" id="chat-ctx-t"></span>
+      <button type="button" class="chat-ctx-x" id="chat-ctx-x" title="{{ _('不带这条推送') }}" aria-label="{{ _('不带这条推送') }}">×</button>
+    </div>
+    <form id="chat-form" class="chat-form" autocomplete="off">
+      <textarea id="chat-input" rows="2" maxlength="2000" aria-label="{{ _('向模型提问') }}"
+                placeholder="{{ _('问一句，Enter 发送，Shift+Enter 换行；/new 开始新对话') }}"></textarea>
+      <button type="submit" class="btn btn-primary" id="chat-send">{{ _('发送') }}</button>
+    </form>
+  </div>
+
+  <div id="tab-feed" class="ov-pane" role="tabpanel" aria-labelledby="tab-btn-feed" hidden>
+    <div id="ov-feed" class="feed" data-after="{{ after }}" aria-live="polite">
+      {% include "overview/_feed.html" %}
+    </div>
+  </div>
+</aside>
 {% endblock %}
-{% block scripts %}<script src="{{ static('js/overview.js') }}"></script>{% endblock %}
+{% block scripts %}
+<script src="{{ static('js/ov-chart.js') }}"></script>
+<script src="{{ static('js/overview.js') }}"></script>
+{% endblock %}

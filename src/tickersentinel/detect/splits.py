@@ -60,9 +60,9 @@ def new_scale_from(symbol: str, day: date) -> int:
         tz, start = ET, time(4, 0)
     elif (code := exchange_of(symbol)) is not None:
         try:
-            import exchange_calendars as xcals
+            from tickersentinel.market_calendar import exchange_calendar
 
-            tz = xcals.get_calendar(code).tz
+            tz = exchange_calendar(code).tz
         except Exception:  # noqa: BLE001 - 不认识的交易所：按 UTC 0 点
             tz = UTC
     return int(datetime.combine(day, start, tzinfo=tz).timestamp())

@@ -1,6 +1,7 @@
 """盯盘主循环的稳健性（2026-11-21 第四轮审查）：段开始那一次取数出错时的降级与重估（monitor-1）、热更新落在一轮检测中间
 （monitor-2）、篮子成分这一次没取到（monitor-9）、持仓本身是自己主题的同业时的留一法篮子（config-3）。全部离线。"""
 
+import asyncio
 from datetime import date, datetime, timedelta
 
 import pandas as pd
@@ -516,3 +517,91 @@ async def test_utc_reference_in_replay_matches_live(settings, calendar):
     replay = await prepare_context(settings, group, target, prices, intraday={"BTC-USD": btc}, daily={})
     assert live.prev_close["BTC-USD"] == pytest.approx(expected)
     assert replay.prev_close["BTC-USD"] == pytest.approx(expected)
+
+
+# ───────── 一组的数据源挂住：只放弃这一组（2026-12-17） ─────────
+
+
+class HangingPrices(FlakyPrices):
+    """hang 打开时，取含 MU 的分钟线永远不返回（模拟夜盘 Hyperliquid 连不上、每个请求都等满超时）；boom 打开时数据源自己抛 TimeoutError。"""
+
+    def __init__(self, bars, daily=None):
+        super().__init__(bars, daily)
+        self.hang = False
+        self.boom = False
+
+    async def intraday_bars(self, symbols, start, end=None, *, prepost=False):
+        if "MU" in symbols and self.hang:
+            await asyncio.Event().wait()
+        if "MU" in symbols and self.boom:
+            raise TimeoutError("数据源自己的超时")
+        return await super().intraday_bars(symbols, start, end, prepost=prepost)
+
+
+async def test_hanging_group_is_dropped_and_other_markets_still_alert(settings, calendar, monkeypatch):
+    """us 组取数挂住：原来整轮检测等到 App.job_timeout（4 分钟）被放弃，排在后面的 cme 组（首尔、东京、沪深同理）一起没检测；
+    现在 us 组到了自己的限时就放弃，cme 组照常推送；超时的组下一次排到最后，恢复后回到原来的位置。"""
+    import tickersentinel.jobs.monitor as monitor_mod
+
+    monkeypatch.setattr(monitor_mod, "GROUP_TIMEOUT", 0.2)
+    monkeypatch.setattr(monitor_mod, "GROUP_PREPARE_TIMEOUT", 0.2)
+    day = date(2026, 10, 9)
+    segs = us_segments(calendar, day)
+    mu, mu_d = make_bars(segs)
+    soxx, soxx_d = make_bars(segs, price=250, seed=4)
+    cme = CmeClock()
+    target = cme.segment_for(day)
+    csegs = [*cme.previous(target, 6), target]
+    gold, _ = make_bars(csegs, price=4000, sigma=0.0001, seed=5)
+    silver, _ = make_bars(csegs, price=50, sigma=0.0001, seed=6, shocks={(("cme", day), 900): 0.05})  # 美东 09:00 涨 5%
+    prices = HangingPrices({"MU": mu, "SOXX": soxx, "GC=F": gold, "SI=F": silver}, {"MU": mu_d, "SOXX": soxx_d})
+    settings.universe.watchlist += [Instrument(symbol="GC=F", name="黄金", asset_class="future"),
+                                    Instrument(symbol="SI=F", name="白银", asset_class="future",
+                                               alert=AlertRules(day_pct=[1.5, 2.5]))]
+    mon, _, notifier = monitor_for(settings, calendar, prices, symbols=("MU", "GC=F", "SI=F"))
+    assert [g.key for g in mon.groups] == ["us", "cme"]
+    order: list[str] = []
+    run_group = mon._run_group
+
+    async def record(group, now, gen, out):
+        order.append(group.key)
+        return await run_group(group, now, gen, out)
+
+    monkeypatch.setattr(mon, "_run_group", record)
+    prices.hang = True
+    with pytest.raises(TimeoutError, match="us 组检测超过"):  # 还是算这一次检测失败（App 记失败次数、连续失败时提醒）
+        await mon.tick(now=et(day, 10, 0))
+    assert order == ["us", "cme"] and mon._slow == {"us"}
+    assert [m.title for _, m in notifier.sent] == ["🔺 SI=F【期货】 60分钟急涨 5.1 个点"]  # cme 组照常检测、推送
+    order.clear()
+    with pytest.raises(TimeoutError):
+        await mon.tick(now=et(day, 10, 1))
+    assert order == ["cme", "us"]  # 上一次超时的组排到最后
+    order.clear()
+    prices.hang = False
+    await mon.tick(now=et(day, 10, 2))
+    assert order == ["cme", "us"] and mon._slow == set() and "us" in mon.ctx
+    order.clear()
+    await mon.tick(now=et(day, 10, 3))
+    assert order == ["us", "cme"]
+    # 数据源自己抛的 TimeoutError 不是这一组的限时到了：按一般的失败，不排到最后
+    order.clear()
+    prices.boom = True
+    with pytest.raises(TimeoutError, match="数据源自己的超时"):
+        await mon.tick(now=et(day, 10, 4))
+    assert mon._slow == set()
+
+
+async def test_group_budget_is_wider_when_the_baseline_must_be_estimated(settings, calendar):
+    import tickersentinel.jobs.monitor as monitor_mod
+
+    day = date(2026, 10, 9)
+    segs = us_segments(calendar, day)
+    mu, mu_d = make_bars(segs)
+    soxx, soxx_d = make_bars(segs, price=250, seed=4)
+    mon, _, _ = monitor_for(settings, calendar, SegPrices({"MU": mu, "SOXX": soxx}, {"MU": mu_d, "SOXX": soxx_d}))
+    us = mon.groups[0]
+    assert mon._group_budget(us, et(day, 10, 0)) == monitor_mod.GROUP_PREPARE_TIMEOUT  # 还没有这一段的上下文：要估基线
+    await mon.tick(now=et(day, 10, 0))
+    assert mon._group_budget(us, et(day, 10, 1)) == monitor_mod.GROUP_TIMEOUT  # 段内：只检测
+    assert mon._group_budget(us, et(day, 16, 5)) == monitor_mod.GROUP_PREPARE_TIMEOUT  # 换到盘后段：重新估

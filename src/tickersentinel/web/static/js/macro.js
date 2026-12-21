@@ -111,13 +111,14 @@
     };
   }
 
-  /** 实际值的文字（和总览看板一致）：收益率 4.93%；≥ 1000 不带小数并加千分位；价格类（kind = price）前面加 $。 */
-  function fmtValue(v, kind, digits) {
+  /** 实际值的文字（和总览看板一致）：收益率 4.93%；≥ 1000 不带小数并加千分位；价格类（kind = price）前面加货币符号：
+      prefix 是后端按代码给的（持仓：首尔 ₩、东京 ¥……），没给时 $。 */
+  function fmtValue(v, kind, digits, prefix) {
     if (v === null || v === undefined || !isFinite(v)) return "—";
     if (kind === "yield") return Number(v).toFixed(digits === undefined ? 2 : digits) + "%";
     var d = digits === undefined ? (Math.abs(v) >= 1000 ? 0 : Math.abs(v) >= 1 ? 2 : 4) : digits;
     var num = Number(v).toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d });
-    return (kind === "price" ? "$" : "") + num;
+    return (kind === "price" ? (prefix == null ? "$" : prefix) : "") + num;
   }
 
   /** 纵轴刻度要几位小数：按这张图的数值范围，刻度大约五格、彼此分得开。 */
@@ -295,19 +296,29 @@
   function hhmm(v) { var d = new Date(v); return pad(d.getUTCHours()) + ":" + pad(d.getUTCMinutes()); }
 
   /** 横轴标签放在哪：自己挑（ECharts 在断轴的横轴上自动挑的刻度太稀，小图上常常只剩一个）。
-      窗口超过 36 小时：每天第一个点标日期；短窗口：每天第一个点标日期，其余每隔 step 小时的第一个点标时刻。
-      返回 {values: [毫秒], days: {毫秒: 1}}（days = 标日期的那些）。 */
+      窗口超过 36 小时（压掉断轴的空档以后算：周日晚看“24 小时”跨了周末，按交易时间仍是短窗口）：每天第一个点标日期；
+      短窗口：每天第一个点标日期，其余每隔 step 小时的第一个点标时刻。返回 {values: [毫秒], days: {毫秒: 1}}（days = 标日期的那些）。 */
   function labelTicks(times, small) {
     var out = [], days = {}, prevDay = null, prevBucket = null;
     if (!times.length) return { values: out, days: days };
-    var long = times[times.length - 1] - times[0] > 36 * 3600;
-    var step = (small ? 4 : 3) * 3600;
+    // cum：压掉断轴空档以后的横向位置（秒）。断轴两边的标签在图上挨着，按它判断挤不挤
+    var gap = gapSeconds(), cum = [0];
+    for (var k = 1; k < times.length; k++) cum.push(cum[k - 1] + (times[k] - times[k - 1] <= gap ? times[k] - times[k - 1] : 0));
+    var span = cum[cum.length - 1], long = span > 36 * 3600;
+    var step = (small ? 4 : 3) * 3600, at = [];  // at：已放的标签在 times 里的下标
     times.forEach(function (t, i) {
       var day = Math.floor(t / 86400), bucket = Math.floor(t / step);
-      if (prevDay !== null && day !== prevDay) { out.push(ms(t)); days[ms(t)] = 1; }
-      else if (!long && i > 0 && bucket !== prevBucket) out.push(ms(t));
+      var date = prevDay !== null && day !== prevDay, tick = !date && !long && i > 0 && bucket !== prevBucket;
       prevDay = day;
       prevBucket = bucket;
+      if (!date && !tick) return;
+      if (cum[i] < span * 0.03) return;  // 离左边太近：居中的标签会出图（只剩“4日”）
+      if (date) {  // 日期优先：紧挨在前面的时刻标签让掉（断轴后的“20日”不被它挤掉）
+        while (at.length && !days[ms(times[at[at.length - 1]])] && cum[i] - cum[at[at.length - 1]] < step / 2) { out.pop(); at.pop(); }
+        days[ms(t)] = 1;
+      } else if (at.length && cum[i] - cum[at[at.length - 1]] < step / 2) return;
+      out.push(ms(t));
+      at.push(i);
     });
     return { values: out, days: days };
   }
@@ -501,11 +512,11 @@
       head.appendChild(tag);
     }
     var vals = el("span", "tr-vals");
-    var cur = el("span", "tr-val", fmtValue(it.value, it.kind));
+    var cur = el("span", "tr-val", fmtValue(it.value, it.kind, undefined, it.prefix));
     cur.title = it.value_implied ? L("最新值是按 {p} 期货折算的", { p: it.proxy }) : L("窗口里最后一个值");
     vals.appendChild(cur);
     var chg = el("span", "tr-chg " + ud(it.change, it.unit), fmtChange(it.change, it.unit));
-    chg.title = L("较窗口起点（{v}）", { v: fmtValue(it.base, it.kind) }) +
+    chg.title = L("较窗口起点（{v}）", { v: fmtValue(it.base, it.kind, undefined, it.prefix) }) +
                 (it.proxy ? L("；起点或终点落在收益率没有数据的时段，含 {p} 期货折算", { p: it.proxy }) : "");
     vals.appendChild(chg);
     head.appendChild(vals);
@@ -583,7 +594,7 @@
     var d = S.series, withDate = !!d && !sameDay(d.start_local, d.end_local);
     if (at === undefined) { o.hover.textContent = wall(t, withDate) + " " + L("没有交易"); return; }
     var v = o.values[at];
-    o.hover.textContent = wall(at, withDate) + " " + fmtValue(v, o.item.kind) + " " + fmtChange(changeOf(o.item, v), o.item.unit) +
+    o.hover.textContent = wall(at, withDate) + " " + fmtValue(v, o.item.kind, undefined, o.item.prefix) + " " + fmtChange(changeOf(o.item, v), o.item.unit) +
                           (o.implied && o.implied[at] ? L("（期货折算）") : "");
   }
 
@@ -1176,7 +1187,7 @@
   function dualReading(it, v) {
     if (v === null || v === undefined || !isFinite(v)) return "—";
     var ch = changeOf(it, v);
-    return fmtValue(v, it.kind) + (ch === null ? "" : L("（{x}）", { x: fmtChange(ch, it.unit) }));
+    return fmtValue(v, it.kind, undefined, it.prefix) + (ch === null ? "" : L("（{x}）", { x: fmtChange(ch, it.unit) }));
   }
 
   function renderDual(c, box, legend) {
@@ -1579,6 +1590,7 @@
       getJSON("/api/bars/refresh", { method: "POST" }).then(function (r) {
         var msg = L("补抓完成，写入 {n} 行", { n: r.rows || 0 });
         if (r.backfilling > 0) msg += L("；正在后台补历史，过几分钟再刷新");
+        if (r.error) msg += L("；有的没取到：") + r.error;
         refreshNote.textContent = msg;
         loadAll();
       }).catch(function (err) {

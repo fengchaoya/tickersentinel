@@ -1,0 +1,41 @@
+{# 总览左边的持仓列表（web/overview_holdings.py 的 hb）。每 60 秒、有新异动时由 htmx 整块换掉；
+   标题行的文字、“也动了”放在 data-* / <template> 里，由 overview.js 搬到各自的位置；选中哪一行也由它标 #}
+{%- macro arrow(v) -%}{{ 'up' if v and v > 0 else 'down' if v and v < 0 else 'flat' }}{%- endmacro -%}
+<div class="ov-hb"{% if hb.error %} data-error="1"{% endif %} data-selected="{{ hb.selected or '' }}" data-title="{{ hb.title or '' }}"
+     data-sub="{{ hb.date_text or '' }}{% if hb.rows %}{% if hb.date_text %} · {% endif %}{{ _('{n} 条异动', n=hb.total_alerts) if hb.total_alerts else _('没有异动') }}{% endif %}">
+{%- if hb.error %}
+  <div class="ov-none">{{ _('持仓行情暂时读不到') }}<br><span class="small">{{ hb.error }}</span></div>
+{%- endif %}
+{%- for r in hb.rows %}
+  <button type="button" class="ov-row{% if r.stale %} is-stale{% endif %}" data-sym="{{ r.symbol }}"{% if r.stale %} title="{{ _('行情有一阵没更新了') }}"{% endif %}>
+    <span class="ov-rn"><b>{{ r.symbol }}</b><small><span class="ov-nm">{{ r.name }}</span>{% if r.alerts %}<span class="ov-ct"> · {{ _('{n} 条', n=r.alerts) }}</span>{% endif %}</small></span>
+    <span class="ov-sp {{ r.change_pct|ud }}">
+      {%- if r.spark %}<svg width="{{ r.spark.width }}" height="{{ r.spark.height }}" viewBox="0 0 {{ r.spark.width }} {{ r.spark.height }}" aria-hidden="true" focusable="false">
+        {%- if r.spark.base_y is not none %}<path class="bl" d="M0 {{ r.spark.base_y }}H{{ r.spark.width }}"/>{% endif -%}
+        <polyline class="ln" points="{{ r.spark.points }}"/></svg>{% endif -%}
+    </span>
+    {#- 大字是最新成交价：盘后 / 夜盘 / 盘前有成交时是它（涨跌前写时段；已经旧了时写是哪一刻的，悬停看完整说明），
+        小字是最近一次收盘的涨跌（overview_holdings.headline） #}
+    <span class="ov-rp"><b>{{ r.price_text or '—' }}</b><small class="ov-rc{% if r.tag %} has-tag{% endif %}{% if r.old %} is-old{% endif %}"{% if r.tag %} title="{{ r.change_label }}"{% endif %}>
+      {%- if r.tag %}<span class="ov-rl">{{ r.tag }}</span> {% endif %}<i class="{{ r.change_pct|ud }}">{{ r.change_text }}</i></small>
+      {#- 小字是那个交易日当天的涨跌：写“周五 -6.2%”，不写“周五收盘 -6.2%”（会读成较周五收盘） #}
+      {%- if r.ext %}<small class="ov-rx" title="{{ r.ext.label }} {{ r.ext.price_text }}">{{ r.ext.day }} <i class="{{ r.ext.change_pct|ud }}">{{ r.ext.change_text }}</i></small>{% endif %}</span>
+  </button>
+{%- else %}
+  {%- if not hb.error %}
+  <div class="ov-none">{{ _('还没有持仓。加上自己的股票，这里会显示走势和异动。') }}<br><a class="btn btn-sm" href="/holdings">{{ _('去加持仓') }}</a></div>
+  {%- endif %}
+{%- endfor %}
+  <template class="ov-others-t">
+  {%- if hb.others %}
+    <div class="ov-h"><h2>{{ _('也动了') }}</h2><a href="/alerts">{{ _('全部异动') }}</a></div>
+    <ul class="ov-oth">
+    {%- for o in hb.others %}
+      <li><a href="/alerts/{{ o.last_id }}"><span class="{{ arrow(o.direction) }}" aria-hidden="true">{{ '▲' if o.direction and o.direction > 0 else '▼' if o.direction and o.direction < 0 else '•' }}</span>
+        <span class="ov-on">{{ o.name or o.symbol }}{% if o.count > 1 %} <small>{{ _('{n} 条', n=o.count) }}</small>{% endif %}</span>
+        <span class="ov-ow">{{ o.why }}</span><time class="num">{{ o.last_at|local('%H:%M') }}</time></a></li>
+    {%- endfor %}
+    </ul>
+  {%- endif %}
+  </template>
+</div>

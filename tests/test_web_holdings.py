@@ -308,6 +308,43 @@ async def test_simple_plan_skips_linkage_and_replay_and_standalone_only_writes_f
 
 
 @pytest.mark.usefixtures("yahoo")
+async def test_new_listing_is_flagged_at_lookup_and_both_modes_give_a_writable_plan(cfg, monkeypatch):
+    """刚上市的股票（2026-12-19 作者加 ANT 时遇到）：查代码时就说明；“直接添加”和“找联动”都能走到写入。"""
+    from datetime import timedelta
+
+    from tickersentinel.sources.peer_candidates import Profile
+    from tickersentinel.timeutil import utcnow
+
+    s, _ = cfg
+    listed = utcnow().date() - timedelta(days=30)
+
+    async def names(symbols, timeout=15.0):
+        return {x: Profile(x, "NewCo, PBC", quote_type="EQUITY", first_trade=listed) for x in symbols}
+
+    monkeypatch.setattr(discover, "yahoo_names", names)
+    daily = synthetic_daily()
+    daily["NEWCO"] = daily["NEWCO"].tail(21)
+    ctx = _ctx(s, prices_factory=lambda: FakePrices(daily))
+    async with client(ctx) as c:
+        d = (await c.get("/api/holdings/lookup", params={"symbol": "NEWCO"})).json()
+        assert d["can_add"] and d["reason"] is None
+        new = d["new_listing"]
+        assert new["first_trade"] == listed.isoformat() and 15 <= new["days"] <= 23 and new["ready"] in new["text"]
+        assert (await c.get("/api/holdings/lookup", params={"symbol": "000990.KS"})).json()["new_listing"] is None  # 不是美股：本来就不打分
+        linked = await _plan(c, ctx, {"symbol": "NEWCO", "mode": "linked"})
+        simple = await _plan(c, ctx, {"symbol": "NEWCO", "mode": "simple"})
+        for j in (linked, simple):
+            assert j["state"] == "done", j
+            p = j["result"]
+            assert p["theme"]["default"] and discover.NEW_LISTING_NOTE in p["notes"] and p["queries"] == {"en": ["NewCo"]}
+        en = (await c.get(f"/api/holdings/plan/{p['id']}", cookies={"tsen_lang": "en"})).json()
+        assert en["notes"][0].startswith("Newly listed")
+        r = await c.post("/api/holdings/apply", headers=write_headers(ctx), json={"id": p["id"], "expect": p["expect"]})
+        assert r.status_code == 200, r.text
+        assert "NEWCO" in ctx.settings.universe.symbols
+
+
+@pytest.mark.usefixtures("yahoo")
 async def test_simple_plan_into_an_existing_theme(cfg):
     s, _ = cfg
     ctx = _ctx(s)

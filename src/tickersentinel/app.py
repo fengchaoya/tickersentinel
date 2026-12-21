@@ -177,7 +177,7 @@ class App:
         # 韩国 DART 同样一个客户端：新闻（公告）与事件（业绩说明会、内部人交易计划）共用额度和缓存；预览模式不下载代码表
         self.dart = build_dart(settings, read_only=dry_run)
         self.news = NewsHub(build_news_sources(settings, sec, self.dart), settings.universe)
-        self.events = EventHub(settings, build_event_sources(settings, sec, self.dart), self.storage)
+        self.events = EventHub(settings, build_event_sources(settings, sec, self.dart, read_only=dry_run), self.storage)
         self.llm = LLMClient(settings.llm)
         self.digest = EventDigest(settings, self.events, self.storage, self.llm)
         # 每条推送都记进 messages 表（网页的消息流从这里读），发送失败照样抛出、补发逻辑不变
@@ -471,7 +471,8 @@ class App:
             await self._notify_incident(
                 "bars", "分钟线采集", since,
                 f"分钟线采集已连续失败 {st.failures} 轮（约 {mins} 分钟）：{st.last_error or '原因见日志'}\n"
-                "盯盘自己取数，不受影响；网页的宏观页、走势图会缺这一段，恢复后自动补上。")
+                "网页的宏观页、走势图会缺这一段，恢复后自动补上。盘中检测自己取数，"
+                "但用的是同一批数据源（例如夜盘的 Hyperliquid）：它要是也受了影响，会另外提醒“盘中检测已连续失败”。")
 
     async def maybe_reload_scope(self, *, notify: bool = True) -> None:
         """配置文件变了就重新读。读不通（正在编辑、写错了）只提醒一次，继续按原来的范围运行，改好后自动读到。

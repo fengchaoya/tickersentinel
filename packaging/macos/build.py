@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """打包 TickerSentinel.app（docs/macos-app.md §5）。只用标准库，系统自带的 python3（3.9）就能跑。
 
-    python3 packaging/macos/build.py                  # 编译外壳、组装 dist/TickerSentinel.app、临时签名
+    python3 packaging/macos/build.py                  # 编译外壳、组装 dist/app.noindex/TickerSentinel.app、临时签名
     python3 packaging/macos/build.py --dmg --smoke    # 另做 DMG、跑冒烟检查（发布用这个）
     python3 packaging/macos/build.py --skip-swift     # 不编译外壳：用已有的二进制，没有就放一个占位可执行文件
     python3 packaging/macos/build.py --update-lock    # 只重新生成 requirements.lock（升级依赖），然后退出
@@ -39,7 +39,10 @@ LOCK = HERE / "requirements.lock"
 WORK = HERE / ".build-app"
 DIST = ROOT / "dist"
 APP_NAME = "TickerSentinel"
-APP = DIST / f"{APP_NAME}.app"
+# app 放在 .noindex 结尾的文件夹里：Spotlight 不收录，搜索时只出现装在 /Applications 的那个
+# （放在 dist/ 下时搜得到两个，误开构建产物点“启动盯盘”会让正式服务指向这里，下次构建一换就起不来）
+APP = DIST / "app.noindex" / f"{APP_NAME}.app"
+LEGACY_APP = DIST / f"{APP_NAME}.app"  # 2026-12-18 以前的位置：构建、清理时顺手删掉
 # 在这里组装、签名、冒烟，全部通过后才换进 dist/：中途失败不在 dist/ 留下半成品（旁边还是上一次成功构建的 app 和 DMG）
 STAGE_APP = WORK / "stage" / f"{APP_NAME}.app"
 BUNDLE_ID = "io.github.fengchaoya.tickersentinel"
@@ -587,6 +590,13 @@ def publish_app(staged: Path = STAGE_APP, final: Path = APP) -> None:
     os.replace(staged, final)
 
 
+def remove_legacy_app(legacy: Path = LEGACY_APP) -> None:
+    """删掉旧位置（dist/ 下直接放）的构建产物：它会被 Spotlight 收录，和 /Applications 里的 app 一起出现在搜索里。"""
+    if legacy.exists():
+        shutil.rmtree(legacy)
+        log(f"  删掉旧位置的构建产物 {legacy}")
+
+
 # ───────── 6. 冒烟 ─────────
 
 def smoke(app: Path, version: str) -> None:
@@ -914,7 +924,7 @@ def update_lock() -> None:
 # ───────── 清理 ─────────
 
 def clean() -> None:
-    for p in (WORK, APP):
+    for p in (WORK, APP, LEGACY_APP):
         if p.exists():
             shutil.rmtree(p)
             log(f"  删掉 {p}")
@@ -933,7 +943,7 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
     parser.add_argument("--update-lock", action="store_true", help="只重新生成 requirements.lock，然后退出")
     parser.add_argument("--clean", action="store_true", help="先删掉 .build-app/ 和旧的 .app / DMG 再构建")
     parser.add_argument("--clean-only", action="store_true", help="只清理，不构建")
-    parser.add_argument("--smoke-only", action="store_true", help="不构建，只对已有的 dist/TickerSentinel.app 跑冒烟检查")
+    parser.add_argument("--smoke-only", action="store_true", help="不构建，只对已有的 dist/app.noindex/TickerSentinel.app 跑冒烟检查")
     parser.add_argument("--install", action="store_true",
                         help=f"冒烟通过后换进 {INSTALL_DIR}/{APP_NAME}.app：正式盯盘服务在跑就先停、换完再启动（新版本起不来时换回旧版本）；"
                              "隐含 --smoke；只在项目文件夹（不是 worktree）里用")
@@ -1007,6 +1017,7 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
             with timer.step("冒烟检查"):
                 smoke(STAGE_APP, version)
         publish_app(STAGE_APP, APP)
+        remove_legacy_app()
         dmg = None
         if args.dmg:
             with timer.step("DMG"):

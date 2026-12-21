@@ -7,11 +7,17 @@
   --fd-c1: var(--series-3);
   --fd-c2: var(--series-4);
 }
-.mc-fed .card-h { flex-wrap: wrap; }
-.mc-fed-solo { margin-top: 16px; }
+.mc-body > .mc-fed { margin-top: 28px; }
 .fd-head { display: flex; flex-wrap: wrap; gap: 4px 14px; align-items: baseline; margin-bottom: 8px; }
 .fd-table td { vertical-align: middle; }
 .fd-cell { min-width: 180px; }
+/* 宏观页两栏时主栏很窄（1280 宽的窗口里约 700px）：收紧列距、最后一列的表头允许折行，这一列（结论）不能被切掉 */
+@container mcm (max-width: 760px) {
+  table.data.fd-table th, table.data.fd-table td { padding-left: 7px; padding-right: 7px; }
+  table.data.fd-table th:first-child, table.data.fd-table td:first-child { padding-left: 0; }
+  table.data.fd-table th:last-child { white-space: normal; }
+  .fd-cell { min-width: 150px; }
+}
 .fd-bar { display: flex; height: 10px; border-radius: 3px; overflow: hidden; background: var(--panel-2); }
 .fd-seg { display: block; height: 100%; min-width: 1px; }
 .fd-seg + .fd-seg { border-left: 1px solid var(--panel); }
@@ -23,6 +29,6 @@
 .b-c2 { background: var(--fd-c2); }
 .fd-legend { display: flex; flex-wrap: wrap; gap: 4px 14px; color: var(--muted); margin: 8px 2px 4px; }
 .fd-key { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 4px; vertical-align: -1px; }
-.fd-chart-h { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; margin: 14px 0 6px; }
+.fd-chart-h { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; margin: 18px 0 6px; font-size: 13px; }
 .fd-chart { position: relative; height: 200px; }
 .fd-chart .chart-msg { color: var(--muted); font-size: 13px; padding: 40px 12px; text-align: center; }

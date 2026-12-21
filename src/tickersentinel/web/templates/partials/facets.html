@@ -1,0 +1,13 @@
+{# 列表页右栏的筛选项（异动列表、简报列表）：facets = common.facet() 的结果；每项带条数，点一下筛选、再点一下取消。
+   （items、clear 要写成下标：点号会取到 dict 自己的方法。）宽度不够时排到列表上面、横着一行一组 #}
+{% macro item(i) %}<li><a class="ls-fi{{ ' on' if i.on }}" href="{{ i.href }}"{% if i.on %} aria-current="true"{% endif %} title="{{ _('取消：{x}', x=i.text) if i.on else (i.text ~ (' · ' ~ i.hint if i.hint else '')) }}"><span>{{ i.text }}</span><span class="n">{{ i.count }}</span></a></li>{% endmacro %}
+{% for g in facets %}
+<section class="ls-fg">
+  <div class="ls-fh"><h2>{{ g.title }}</h2>{% if g["clear"] %}<a href="{{ g["clear"] }}">{{ _('全部') }}</a>{% endif %}</div>
+  <ul>{% for i in g["items"] %}{{ item(i) }}{% endfor %}</ul>
+  {% if g.more %}
+  <details class="ls-more"><summary>{{ _('其余 {n} 个', n=g.more|length) }}</summary>
+    <ul>{% for i in g.more %}{{ item(i) }}{% endfor %}</ul></details>
+  {% endif %}
+</section>
+{% endfor %}

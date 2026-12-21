@@ -1,14 +1,15 @@
-"""总览页（/）：左边“对话 / 消息流”两个选项卡（消息流和飞书里收到的一样，实时推送），右边宏观看板、今明日程、今日异动。
-运行状态只在顶栏小标（partials/status_dot.html，factory.py 的 /partials/status-dot）；网页提问的接口在 pages/chat.py。
+"""总览页（/）：持仓列表、24 小时走势图和异动原因、接下来一周的日程、宏观一条，右侧抽屉里是“对话 / 消息流”（消息流和飞书里收到的一样，
+实时推送）。运行状态只在导航栏的小标（partials/status_dot.html，factory.py 的 /partials/status-dot）；网页提问的接口在 pages/chat.py。
 
 路由：
-- GET /                          页面（消息流第一页、日程、今日异动直接渲染；宏观看板随后用 htmx 取）
-- GET /partials/overview/macro   宏观看板（每 60 秒刷新；取不到时说明原因，仍是 200）
-- GET /partials/overview/events  今明日程
-- GET /partials/overview/alerts  今日异动
-- GET /partials/overview/feed    往前翻一页消息流（before_id 或 before_ts）
-- GET /api/feed                  同上，JSON
-- GET /api/stream?after=<id>     SSE：新消息（每 POLL_SECONDS 秒查一次库，没有新消息时不做别的事）
+- GET /                            页面（消息流第一页、日程直接渲染；持仓列表、走势图、宏观随后取——要等日线、行情，不能卡住页面）
+- GET /partials/overview/holdings  持仓列表（?symbol= 选中的；overview_holdings.holdings_board）
+- GET /api/overview/chart          一只持仓的 24 小时走势、异动和归因，JSON（?symbol=；不是持仓 404，没有数据 available=false）
+- GET /partials/overview/macro     宏观一条（每 60 秒刷新；取不到时说明原因，仍是 200）
+- GET /partials/overview/events    接下来一周的日程
+- GET /partials/overview/feed      往前翻一页消息流（before_id 或 before_ts）
+- GET /api/feed                    同上，JSON
+- GET /api/stream?after=<id>       SSE：新消息（每 POLL_SECONDS 秒查一次库，没有新消息时不做别的事）
 """
 
 from __future__ import annotations
@@ -18,13 +19,15 @@ import time as _time
 from datetime import datetime
 from typing import Any, AsyncIterator
 
-from fastapi import APIRouter, Query, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 
 from tickersentinel.web import overview_feed as feed
+from tickersentinel.web import overview_holdings as holdings
 from tickersentinel.web import overview_panels as panels
 from tickersentinel.web.common import render
 from tickersentinel.web.context import MODE_NAMES, WebContext
+from tickersentinel.web.i18n import t
 
 router = APIRouter()
 
@@ -76,8 +79,22 @@ async def page(request: Request):
     ctx = _ctx(request)
     first = feed.feed_page(ctx)
     return render(request, "overview/index.html", nav="overview", page=first, after=ctx.storage.last_message_id(),
-                  when=when_fn(ctx), ev=panels.event_rows(ctx),
-                  ta=panels.today_alerts(ctx), safe_url=panels.safe_url)
+                  when=when_fn(ctx), ev=panels.event_rows(ctx), safe_url=panels.safe_url)
+
+
+@router.get("/partials/overview/holdings")
+async def holdings_list(request: Request, symbol: str | None = None):
+    ctx = _ctx(request)
+    hb = await holdings.holdings_board(ctx, holdings.daily_cache(request.app.state), symbol)
+    return render(request, "overview/_holdings.html", hb=hb, when=when_fn(ctx))
+
+
+@router.get("/api/overview/chart")
+async def chart(request: Request, symbol: str = "") -> Any:
+    data = await holdings.chart_payload(_ctx(request), holdings.daily_cache(request.app.state), symbol)
+    if data is None:
+        raise HTTPException(404, t("{s} 不在持仓里", s=symbol[:40]))
+    return data
 
 
 @router.get("/partials/overview/macro")
@@ -90,12 +107,6 @@ async def macro(request: Request):
 async def events(request: Request):
     ctx = _ctx(request)
     return render(request, "overview/_events.html", ev=panels.event_rows(ctx), safe_url=panels.safe_url)
-
-
-@router.get("/partials/overview/alerts")
-async def alerts_today(request: Request):
-    ctx = _ctx(request)
-    return render(request, "overview/_today.html", ta=panels.today_alerts(ctx))
 
 
 @router.get("/partials/overview/feed")

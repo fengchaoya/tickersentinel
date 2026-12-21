@@ -1,33 +1,24 @@
-{# 今明日程（overview_panels.event_rows） #}
-{%- macro rows(items) -%}
+{# 接下来 7 天的日程（overview_panels.event_rows）：一行一条，同一天的日期只写一次 #}
+{%- if ev.error %}
+<div class="ov-none">{{ _('事件日历暂时读不到') }}<br><span class="small">{{ ev.error }}</span></div>
+{%- elif not ev.rows %}
+<div class="ov-none">{{ _('接下来 7 天没有日程') }}</div>
+{%- else %}
 <ul class="ev-list">
-  {%- for r in items %}
+  {%- for r in ev.rows %}
   {%- set e = r.event %}
-  <li class="ev-row">
-    <span class="ev-time num">{{ r.time_text }}{% if r.tz_text %}<small> {{ r.tz_text }}</small>{% endif %}</span>
+  {%- set link = safe_url(e.url) %}
+  {%- set same = not loop.first and loop.previtem.day_text == r.day_text %}
+  <li class="ev-row{% if same %} is-same{% endif %}">
+    <span class="ev-day num">{% if same %}<span class="sr-only">{{ r.day_text }}</span>{% else %}{{ r.day_text }}{% endif %}</span>
+    <span class="ev-time num"{% if r.tz_text %} title="{{ r.time_text }} {{ r.tz_text }}"{% endif %}>{{ r.time_text }}</span>
     <span class="ev-main">
-      <span class="badge badge-{{ r.badge_cls }}">{{ _(r.badge) }}</span>
-      {%- set link = safe_url(e.url) %}
       {%- if link %}<a class="ev-title" href="{{ link }}" target="_blank" rel="noopener noreferrer">{{ e|evtitle }}</a>
       {%- else %}<span class="ev-title">{{ e|evtitle }}</span>{% endif %}
-      {%- if r.holding %} <span class="badge badge-accent">{{ _('持仓') }}</span>{% endif %}
-      {%- if not e.confirmed %} <span class="badge badge-outline" title="{{ _('日期是数据源的估计，可能变动') }}">{{ _('预计') }}</span>{% endif %}
+      {%- if r.holding %} <span class="ev-tag is-hold">{{ _('持仓') }}</span>{% endif %}
+      {%- if not e.confirmed %} <span class="ev-tag" title="{{ _('日期是数据源的估计，可能变动') }}">{{ _('预计') }}</span>{% endif %}
     </span>
   </li>
   {%- endfor %}
 </ul>
-{%- endmacro -%}
-{%- if ev.error %}
-<div class="empty">{{ _('事件日历暂时读不到') }}<br><span class="small">{{ ev.error }}</span></div>
-{%- elif not ev.today and not ev.tomorrow %}
-<div class="empty">{{ _('今天和明天没有日程') }}</div>
-{%- else %}
-<div class="ev-day">
-  <div class="ev-dname">{{ _('今天') }} <span class="muted">{{ ev.today_date.strftime('%m-%d') }} {{ wkday(ev.today_date.weekday()) }}</span></div>
-  {%- if ev.today %}{{ rows(ev.today) }}{% else %}<div class="ev-none muted small">{{ _('没有日程') }}</div>{% endif %}
-</div>
-<div class="ev-day">
-  <div class="ev-dname">{{ _('明天') }} <span class="muted">{{ ev.tomorrow_date.strftime('%m-%d') }} {{ wkday(ev.tomorrow_date.weekday()) }}</span></div>
-  {%- if ev.tomorrow %}{{ rows(ev.tomorrow) }}{% else %}<div class="ev-none muted small">{{ _('没有日程') }}</div>{% endif %}
-</div>
 {%- endif %}

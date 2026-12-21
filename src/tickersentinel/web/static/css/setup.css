@@ -157,7 +157,7 @@
 .sw-done > .ui-dot { margin-top: 7px; }
 .sw-done-title { font-weight: 600; }
 
-@media (max-width: 860px) {
+@media (max-width: 920px) {
   .sw-layout { grid-template-columns: minmax(0, 1fr); }
   .sw-side { position: static; }
   .sw-steps { flex-direction: row; overflow-x: auto; gap: 4px; padding-bottom: 2px; }

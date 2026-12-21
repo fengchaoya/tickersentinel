@@ -129,17 +129,6 @@ public enum ServiceState: Equatable, Sendable {
         }
     }
 
-    public enum Tone: String, Sendable { case green, yellow, red, gray }
-
-    public var tone: Tone {
-        switch self {
-        case .running, .external: return .green
-        case .starting, .stopping, .stale, .portConflict, .otherHome: return .yellow
-        case .kernelUnavailable, .configError, .crashing: return .red
-        case .notInitialized, .stopped: return .gray
-        }
-    }
-
     /// 网页能看（窗口里放 WKWebView）
     public var showsWeb: Bool {
         switch self {

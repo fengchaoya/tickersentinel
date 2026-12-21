@@ -22,7 +22,7 @@ from tickersentinel.models import Event
 from tickersentinel.sources.events_macro import MACRO_GROUPS
 from tickersentinel.timeutil import ET, UTC, fmt_local, tz_abbr
 from tickersentinel.web import i18n
-from tickersentinel.web.event_text import event_title
+from tickersentinel.web.event_text import event_title, lockup_text
 
 CATEGORIES = {"all": "全部", "macro": "宏观", "company": "公司", "holdings": "持仓"}
 VIEWS = {"month": "月历", "list": "列表"}
@@ -40,6 +40,7 @@ HINT_ET = {"盘前": time(8, 0), "开盘": time(9, 30), "盘中": time(12, 0), "
 LEGEND = [
     ("fed", "美联储"), ("us", "美国数据"), ("ust", "美债拍卖"), ("boj", "日本央行"), ("kr", "韩国数据"), ("mkt", "美股市场"),
     ("hold", "持仓"), ("co", "相关公司"), ("insider", "拟减持"), ("lockup", "解禁"),
+    ("index", "指数调整"),
 ]
 
 def _wd(d: date) -> str:
@@ -129,7 +130,7 @@ def classify(e: Event, settings, tz: ZoneInfo, holdings: set[str] | None = None,
         holding = e.symbol in holdings
         category = "company"
         tag = i18n.t(KIND_TAGS.get(e.kind, "日程"))
-        tone = {"insider_sale": "insider", "lockup_expiry": "lockup"}.get(e.kind, "hold" if holding else "co")
+        tone = {"insider_sale": "insider", "lockup_expiry": "lockup", "index_change": "index"}.get(e.kind, "hold" if holding else "co")
         name = i18n.t(names.get(e.symbol, ""))
         company = f"{e.symbol} {name}" if name and name != e.symbol else e.symbol
     if at is not None:
@@ -180,6 +181,15 @@ def tz_label(tz: ZoneInfo, start: date, end: date) -> str:
         if a and a not in abbrs:
             abbrs.append(a)
     return "/".join(abbrs)
+
+
+def tz_text(tz: ZoneInfo, start: date, end: date) -> str:
+    """标题行写的时区：美洲的时区只写缩写（CST、CDT/CST）；别处的缩写会重名或是 “+08” 这种，带上时区名（CST（Asia/Shanghai））。"""
+    label = tz_label(tz, start, end)
+    name = str(tz)
+    if name.startswith(("America/", "US/")) and label and not label.startswith(("+", "-")):
+        return label
+    return f"{label}（{name}）" if label else name
 
 
 def load_events(ctx, start: date, end: date, cat: str = "all") -> list[CalEvent]:
@@ -526,8 +536,16 @@ def detail_rows(c: CalEvent, settings) -> list[tuple[str, str]]:
             rows.append((i18n.t("期限"), str(d["term"])))
         if d.get("quarterly"):
             rows.append((i18n.t("类型"), i18n.t("季度到期（四巫日）")))
+    if d.get("rule"):
+        rows.append((i18n.t("日期怎么定的"), lockup_text(str(d["rule"]))))
+    if d.get("effective"):
+        rows.append((i18n.t("生效日"), i18n.t("{d} 开盘前；被动资金多在前一个交易日收盘前后换仓", d=d["effective"])))
+    if d.get("original"):
+        rows.append((i18n.t("招股书原文"), str(d["original"])))
+    if isinstance(d.get("schedule"), list):
+        rows += [(i18n.t("批次 {n}", n=n), lockup_text(str(x))) for n, x in enumerate(d["schedule"], 1)]
     if d.get("note"):
-        rows.append((i18n.t("备注"), str(d["note"])))
+        rows.append((i18n.t("备注"), lockup_text(str(d["note"]))))
     return rows
 
 

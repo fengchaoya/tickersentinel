@@ -13,6 +13,8 @@
   11-06 逐分钟加总 = 当日 KRX 总量）。
 - 报价 QUOTE_URL（逗号分隔多只）：closePriceRaw = KRX 最新价（收盘后是 KRX 盘后最后价，不是官方收盘！）、
   compareToPreviousClosePriceRaw（昨收 = 两者相减）、overMarketPriceInfo = NXT 盘前 / 盘后。
+  **marketStatus 不能用来判断正规时段**：KRX 自己的盘后市场开着时它也是 OPEN（2026-12-18 实测 16:01–20:00 KST 一直是，20:00:21 才变 CLOSE），
+  所以正规时段按交易日历判断（in_regular），和分钟线的切法一致。
 
 拼接（同一段里只用一个市场，决策 18 的原则：成交量口径要和基线一致）：
 - KRX 正规时段 [开盘, 收盘]（exchange_calendars 的 XKRX，不写死时间）只用 KRX 的 K 线；收盘集合竞价那根标在 15:30（= 收盘时刻；
@@ -25,7 +27,7 @@
 
 礼貌：通用 User-Agent、请求串行且间隔 ≥ MIN_GAP、只请求这段时间需要的那个市场（正规时段只取 KRX，盘前盘后只取 NXT）。
 robots.txt 是 Disallow: /，所以默认关闭、README 写明“非官方接口，可能随时失效，可一键切回 yfinance”。
-还没在开盘时实测：最后一根的延迟、正在走的那一分钟会不会出现、开盘时报价的 marketStatus 取值（周一 11-09 KST 要测）。
+还没实测：NXT 盘前（08:00–08:50）和 KRX 正规时段报价的状态取值（TODO.md「待核实」）。
 """
 
 from __future__ import annotations
@@ -192,10 +194,12 @@ def _raw(d: dict, key: str) -> float | None:
     return _num(d.get(f"{key}Raw") if d.get(f"{key}Raw") is not None else d.get(key))
 
 
-def parse_quotes(payload: Any, symbols: dict[str, str]) -> dict[str, Quote]:
+def parse_quotes(payload: Any, symbols: dict[str, str], *, regular: bool) -> dict[str, Quote]:
     """报价接口的响应 → {代码: Quote}。symbols：Naver 代码 → 我们的代码（000660 → 000660.KS）。
+    regular：取到响应时是不是 KRX 正规时段（NaverKrPriceSource.in_regular）。响应里的 marketStatus 分不出来：KRX 盘后市场开着也是 OPEN。
 
-    price：KRX 正规时段开着用 KRX 最新价；NXT 盘前 / 盘后开着时用 NXT 的价（和分钟线的拼接同一口径）；都收了记 session="closed"
+    price：KRX 正规时段开着用 KRX 最新价；NXT 盘前 / 盘后开着时用 NXT 的价（和分钟线的拼接同一口径）；其余（包括只有 KRX 盘后
+    市场开着、这只股票不在 NXT 交易的）记 session="closed"
     （这时 closePriceRaw 是 KRX 盘后最后一笔，不是官方收盘：KoreaPriceSource 会换成 yfinance 日线的官方收盘）。
     prev_close：closePriceRaw − compareToPreviousClosePriceRaw（= 前一交易日 15:30 的官方收盘）；NXT 盘前 / 盘后开着时
     用 overPrice − overMarketPriceInfo.compareToPreviousClosePrice。"""
@@ -212,7 +216,7 @@ def parse_quotes(payload: Any, symbols: dict[str, str]) -> dict[str, Quote]:
         prev = krx - diff if diff is not None else None
         ts = _parse_ts(d.get("localTradedAt"))
         over = d.get("overMarketPriceInfo") if isinstance(d.get("overMarketPriceInfo"), dict) else {}
-        if str(d.get("marketStatus", "")).upper() == "OPEN":
+        if regular and str(d.get("marketStatus", "")).upper() == "OPEN":
             out[sym] = Quote(sym, krx, prev, ts=ts, session="regular")
         elif over and str(over.get("overMarketStatus", "")).upper() == "OPEN" and _num(over.get("overPrice")) is not None:
             kind = str(over.get("tradingSessionType", "")).upper()
@@ -268,6 +272,10 @@ class NaverKrPriceSource(PriceSource):
             return []
         return [s for s in got if nxt_window(s)[0] < end and nxt_window(s)[1] > start]
 
+    def in_regular(self, now: datetime) -> bool:
+        """now 在不在 KRX 正规时段。收盘后 AUCTION_SLACK 以内也算：收盘竞价刚出结果（VI 延长时晚两分钟），NXT 盘后 15:40 才开始。"""
+        return any(s.open <= now < s.close + AUCTION_SLACK for s in self.sessions(now, now + timedelta(minutes=1)))
+
     @staticmethod
     def needs(sessions: list[Session], start: datetime, end: datetime, prepost: bool) -> tuple[bool, bool]:
         """[start, end) 要不要取 KRX（和正规时段有重叠）、NXT（prepost 且和盘前或盘后有重叠）。"""
@@ -318,7 +326,7 @@ class NaverKrPriceSource(PriceSource):
         if not codes:
             return {}
         payload = await self._get(QUOTE_URL.format(codes=",".join(codes)))
-        return parse_quotes(payload, codes)
+        return parse_quotes(payload, codes, regular=self.in_regular(utcnow()))
 
     async def aclose(self) -> None:
         await self._client.aclose()

@@ -59,6 +59,19 @@ def md_to_html(text: str | None) -> Markup:
     return Markup("".join(parts))
 
 
+def md_line(text: str | None) -> Markup:
+    """一句话（标题）：只换链接和粗体，不套 <p>。"""
+    return Markup(inline(html.escape(text or "", quote=True)))
+
+
+_LONG_A = re.compile(r"<a (href=[^>]*)>([^<]{25,})</a>")
+
+
+def long_links(text: str) -> Markup:
+    """已经转好的 HTML 里，链接文字长的（整条新闻标题，不是来源名）加上 class="is-long"：样式上不当来源小标签。"""
+    return Markup(_LONG_A.sub(r'<a class="is-long" \1>\2</a>', str(text)))
+
+
 def strip_md(text: str | None) -> str:
     """去掉 Markdown 记号，只留文字（列表摘要、title 属性用）。"""
     if not text:

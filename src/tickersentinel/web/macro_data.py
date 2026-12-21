@@ -6,6 +6,9 @@
 - 起点：窗口开始那一刻之前最后一根（三天内），没有就用窗口里第一根；
 - 休市（周末、节假日）或库里的数据没更新时，预设窗口的终点移到非 24 小时品种最后一根（market_end）：周六看“24 小时”
   看的是周五收盘前的 24 小时，比特币也画同一段，横向才能比；
+- “24 小时”“5 天”按交易时间往回数（closed_spans / count_back）：除加密货币外所有变量都没有数据、超过 CLOSED_GAP 的一段（周末、
+  节假日）不算，周日晚开盘后看“24 小时”看的是周五收盘前那一截 + 周日晚这一截（2026-12-20 作者要求）；小图各自按自己的点断轴，
+  休市那段压成一条缝。比特币也画同一段，它的变化里含周末；
 - 收益率没数据的时段（^TNX / ^TYX 在 Yahoo 上只有美东 08:20–15:00）用国债期货折算（splice）：Δ收益率 = β · Δln 期货价，
   β 用两边都有数据的 5 分钟变化回归（实测 10 年 ≈ −14bp / 1%，相关约 −0.95）；折算的点单独返回（fill），图上画虚线；
 - 降采样：按窗口长短取 1 / 5 / 15 / 30 / 60 / 240 分钟一个点（每桶最后一根），每条线不超过 MAX_POINTS 个点，没成交的时段留空；
@@ -26,6 +29,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from typing import TYPE_CHECKING, Any
@@ -33,6 +37,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import pandas as pd
 
+from tickersentinel.agents.render import fmt_price
 from tickersentinel.config import _infer_class, is_pseudo
 from tickersentinel.timeutil import UTC
 from tickersentinel.web import i18n
@@ -53,15 +58,18 @@ WINDOW_SPANS = {"24h": timedelta(hours=24), "5d": timedelta(days=5), "1m": timed
 ALERT_BEFORE = timedelta(hours=3)
 ALERT_AFTER = timedelta(minutes=90)
 MARKET_GAP = timedelta(hours=2)  # 非 24 小时品种最后一根早于这么久：算休市（CME 每天只停 1 小时）
+CLOSED_GAP = timedelta(hours=2)  # 除加密货币外都没有数据、超过这么久的一段算休市：“24 小时 / 5 天”往回数时跳过
+CLOSED_LOOKBACK = timedelta(days=6)  # 往回数时最多跳过这么多休市（周末 + 圣诞、元旦这种连着的长假）
+TRADING_WINDOWS = ("24h", "5d")  # 按交易时间往回数的预设窗口（“今天”按日历、“1 个月”本来就含周末）
 PROXY_GAP = timedelta(minutes=10)  # 收益率相邻两根相隔超过这么久才用期货补
 PROXY_ANCHOR = timedelta(minutes=30)  # 锚点时刻的期货价最多往前找多久
 BETA_MIN_N = 60  # 估计 β 至少要这么多个 5 分钟变化
-SPARK_MAX_AGE = timedelta(days=7)  # 小走势线：最后一根早于这么久就不画
 SESSION_HOURS = 18.0  # 工作日每天有数据的小时数（中位数）低于这个：只在交易时段有数据（期货 ≈ 23、VIX ≈ 13、KOSPI ≈ 6.5）
 CLASSIFY_DAYS = 10  # 判断“只在交易时段有数据”看多少天
 MIN_CLASSIFY_DAYS = 3  # 去掉头尾两天后至少要有这么多个工作日才判断
 ET = "America/New_York"
 HOLDING_GROUP = "持仓"
+TOP_GROUPS = (HOLDING_GROUP, "大宗商品")  # 趋势小图和对比图选变量时排在最前的分组（2026-12-19 作者定），其余按配置里的顺序
 
 
 @dataclass
@@ -121,29 +129,61 @@ def all_symbols(settings: "Settings") -> list[str]:
 # ───────── 时间窗口 ─────────
 
 
+def crypto_names(settings: "Settings") -> list[str]:
+    """宏观页上 24 小时交易的加密货币变量的名称（“跳过了休市”的说明里写：只有它们在休市时还有数据）。"""
+    return [ind.name for ind in indicators(settings) if _infer_class(ind.symbol) == "crypto"]
+
+
+def market_symbols(settings: "Settings") -> list[str]:
+    """看“开没开盘”用的代码：基础宏观变量（含盘外替代品）和持仓里非 24 小时的品种（期货、利率、外汇、股指、个股）。"""
+    syms = [s for i in settings.macro.indicators for s in (i.symbol, i.off_hours_symbol) if s]
+    syms += [i.symbol for i in settings.universe.holdings if not is_pseudo(i.symbol)]
+    return [s for s in dict.fromkeys(syms) if _infer_class(s) != "crypto"]
+
+
 def market_end(store: "BarStore", settings: "Settings", now: datetime) -> datetime | None:
-    """休市（周末、节假日）或库里的数据没更新时，预设窗口该截到哪：基础宏观变量和持仓里非 24 小时品种（期货、利率、外汇、
-    股指、个股）最后一根的结束时刻——周五是美股盘后结束的美东 20:00（期货 17:00 就停了）；最后一根离现在不到 MARKET_GAP
-    （正常交易）或库里没有数据时 None。"""
+    """休市（周末、节假日）或库里的数据没更新时，预设窗口该截到哪：market_symbols 最后一根的结束时刻——周五是美股盘后结束的
+    美东 20:00（期货 17:00 就停了）；最后一根离现在不到 MARKET_GAP（正常交易）或库里没有数据时 None。"""
     last: datetime | None = None
-    syms = [(i.symbol, i.off_hours_symbol) for i in settings.macro.indicators]
-    syms += [(i.symbol, None) for i in settings.universe.holdings if not is_pseudo(i.symbol)]
-    for pair in syms:
-        for s in pair:
-            if not s or _infer_class(s) == "crypto":
-                continue
-            t = store.last_ts(s)
-            if t is not None and (last is None or t > last):
-                last = t
+    for s in market_symbols(settings):
+        t = store.last_ts(s)
+        if t is not None and (last is None or t > last):
+            last = t
     if last is None or now - last <= MARKET_GAP:
         return None
     return last + timedelta(minutes=1)
 
 
+def closed_spans(store: "BarStore", settings: "Settings", start: datetime, end: datetime) -> list[tuple[datetime, datetime]]:
+    """[start, end] 里的休市：market_symbols 都没有数据、超过 CLOSED_GAP 的一段（前一格结束 → 后一格开始），时间升序。
+    只认两头都有数据的空档：库里最早一根之前（还没开始采）、最后一根之后（刚收盘，market_end 管）不算。"""
+    slots = store.active_slots(market_symbols(settings), start, end)
+    step = timedelta(minutes=5)
+    return [(a + step, b) for a, b in zip(slots, slots[1:]) if b - (a + step) > CLOSED_GAP]
+
+
+def count_back(end: datetime, span: timedelta, closed: list[tuple[datetime, datetime]]) -> datetime:
+    """从 end 往回数 span 的交易时间（跳过 closed 里的休市），返回起点。"""
+    t, left = end, span
+    for a, b in sorted(closed, reverse=True):
+        if a >= t:
+            continue
+        if b >= t:  # end 落在休市里：从这段休市开始前接着数
+            t = a
+            continue
+        if t - b >= left:
+            break
+        left -= t - b
+        t = a
+    return t - left
+
+
 def resolve_window(window: str | None, now: datetime, tz, *, start: datetime | None = None, end: datetime | None = None,
-                   alert_ts: datetime | None = None, anchor: datetime | None = None) -> tuple[datetime, datetime, str]:
+                   alert_ts: datetime | None = None, anchor: datetime | None = None,
+                   closed: list[tuple[datetime, datetime]] | None = None) -> tuple[datetime, datetime, str]:
     """(start, end, 名称)。优先级：异动（前 3 小时、后 90 分钟）> 自定义起止 > 预设窗口（默认 24 小时）。
-    anchor（market_end 的结果）：预设窗口截到这一刻，不截到现在（“今天”= anchor 那一天）。"""
+    anchor（market_end 的结果）：预设窗口截到这一刻，不截到现在（“今天”= anchor 那一天）。
+    closed（closed_spans 的结果）：TRADING_WINDOWS 往回数时跳过这些休市。"""
     if alert_ts is not None:
         return alert_ts - ALERT_BEFORE, min(alert_ts + ALERT_AFTER, now), i18n.t("异动前后")
     if start is not None:
@@ -158,11 +198,19 @@ def resolve_window(window: str | None, now: datetime, tz, *, start: datetime | N
         local = now.astimezone(tz)
         midnight = datetime(local.year, local.month, local.day, tzinfo=tz)
         return midnight.astimezone(UTC), now, i18n.t(WINDOWS[w])
+    if w in TRADING_WINDOWS and closed:
+        return count_back(now, WINDOW_SPANS[w], closed), now, i18n.t(WINDOWS[w])
     return now - WINDOW_SPANS[w], now, i18n.t(WINDOWS[w])
 
 
-def step_minutes(start: datetime, end: datetime) -> int:
-    span = (end - start).total_seconds() / 60
+def currency(symbol: str) -> str:
+    """持仓价格前面的货币符号（和推送、总览同一套：首尔 ₩、东京 ¥，没有后缀的 $）。"""
+    return fmt_price(symbol, 0.0).split("0", 1)[0]
+
+
+def step_minutes(start: datetime, end: datetime, skipped: Iterable[tuple[datetime, datetime]] = ()) -> int:
+    """每条线几分钟一个点：按窗口的交易时长（减去跳过的休市）挑，跨周末的“24 小时”和平日一样细。"""
+    span = ((end - start) - sum((b - a for a, b in skipped), timedelta())).total_seconds() / 60
     return next((s for s in STEPS if span / s <= MAX_POINTS), STEPS[-1])
 
 
@@ -363,14 +411,14 @@ def has_gap(times: list[int], step: int) -> bool:
 
 
 def series_payload(store: "BarStore", settings: "Settings", calendar: "MarketCalendar | None",
-                   start: datetime, end: datetime) -> dict[str, Any]:
+                   start: datetime, end: datetime, skipped: Iterable[tuple[datetime, datetime]] = ()) -> dict[str, Any]:
     """趋势小图：每个变量的实际值（points / fill 是 [图表时间, 值]），附窗口起点的参照值 base 和较起点的变化 change（bp 或 %）。
-    按分组排好；库里没有数据的变量也列出来（items 里 points 为空）。
+    按分组排好（TOP_GROUPS 在前）；库里没有数据的变量也列出来（items 里 points 为空）。
     收益率有期货折算的部分放在 fill（画虚线），proxy 写明用的哪个期货、beta_bp = 期货涨 1% 时收益率变几个 bp。
     compress：只在交易时段有数据（hours_per_day < SESSION_HOURS），小图把各段拼起来。"""
     tz = settings.tz
     inds = indicators(settings)
-    step = step_minutes(start, end)
+    step = step_minutes(start, end, skipped)
     picks = {ind.key: pick_symbol(ind, calendar, start, end) for ind in inds}
     wanted = {s for s, _ in picks.values()} | {ind.proxy for ind in inds if ind.proxy}
     lookback = start - max(REF_LOOKBACK, timedelta(days=CLASSIFY_DAYS))
@@ -382,7 +430,7 @@ def series_payload(store: "BarStore", settings: "Settings", calendar: "MarketCal
         item: dict[str, Any] = {"key": ind.key, "name": (ind.off_hours_name or ind.name) if fut else ind.name,
                                 "kind": ind.kind, "unit": ind.unit, "symbol": sym, "futures": fut,
                                 "sub_tag": sub_tag(sym) if fut else None, "holding": ind.holding, "group": ind.group,
-                                "sigma_day": None,
+                                "prefix": currency(sym) if ind.holding else None, "sigma_day": None,
                                 "points": [], "fill": [], "proxy": None, "beta_bp": None,
                                 "change": None, "value": None, "base": None, "value_implied": False,
                                 "compress": False, "hours_per_day": None}
@@ -419,6 +467,8 @@ def series_payload(store: "BarStore", settings: "Settings", calendar: "MarketCal
                     t = win.index[-1].to_pydatetime()
                     last_ts = t if last_ts is None or t > last_ts else last_ts
         groups.setdefault(ind.group, []).append(item)
+    top = [g for name in TOP_GROUPS if (g := i18n.t(name)) in groups]
+    groups = {g: groups[g] for g in dict.fromkeys([*top, *groups])}
     return {"start": start.isoformat(), "end": end.isoformat(), "start_local": shift(start, tz), "end_local": shift(end, tz),
             "step_minutes": step, "data_until": last_ts.isoformat() if last_ts else None,
             "groups": [{"name": g, "items": items} for g, items in groups.items()]}
@@ -558,7 +608,8 @@ def movers(store: "BarStore", settings: "Settings", calendar: "MarketCalendar | 
                       "kind": ind.kind, "unit": ind.unit, "symbol": sym, "futures": fut,
                       "change": round(chg, 4), "z": round(z, 3) if z is not None else None,
                       "from": a, "to": b, "minutes": minutes, "proxy": ind.proxy if implied else None,
-                      "holding": ind.holding, "sub_tag": sub_tag(sym) if fut else None})
+                      "holding": ind.holding, "sub_tag": sub_tag(sym) if fut else None,
+                      "prefix": currency(sym) if ind.holding else None})
     # 按 |z| 排：涨得最明显和跌得最明显的都排在前面（方向看颜色）；截取前几条时不会把大跌的变量截掉
     items.sort(key=lambda x: (x["z"] is None, -abs(x["z"] if x["z"] is not None else x["change"])))
     return {"start": start.isoformat(), "end": end.isoformat(), "items": items}
@@ -711,7 +762,7 @@ def pair_payload(store: "BarStore", settings: "Settings", calendar: "MarketCalen
             "best": st["best"], "lead_min": st["lead_min"], "lags": st["lags"], "summary": summary}
 
 
-# ───────── 收益率曲线、小走势线 ─────────
+# ───────── 收益率曲线 ─────────
 
 
 def curve_payload(store: "BarStore", since: date) -> dict[str, Any]:
@@ -724,75 +775,3 @@ def curve_payload(store: "BarStore", since: date) -> dict[str, Any]:
         spread = (df["10Y"] - df["2Y"]) * 100
         series["2s10s"] = [[d, (None if pd.isna(v) else round(float(v), 1))] for d, v in zip(days, spread)]
     return {"days": days, "series": series}
-
-
-def sparkline(store: "BarStore", symbol: str, now: datetime, *, proxy: str | None = None, hours: int = 24, width: int = 64,
-              height: int = 18, points: int = 64) -> dict[str, Any] | None:
-    """总览看板每行的小走势线：这个代码最后一根往前 hours 小时的收盘价（和看板“24h”同一口径：周末看的是周五收盘前的
-    24 小时），缩放进 width × height 的 SVG，返回 {points, up}。最后一根早于 SPARK_MAX_AGE 或数据太少时 None。
-    proxy：收益率的空档用这个国债期货折算补上（同宏观页）。横轴按点的顺序排，没有交易的时段不占位置。"""
-    last = store.last_ts(symbol)
-    if last is None:
-        return None
-    if proxy:
-        pl = store.last_ts(proxy)
-        if pl is not None and pl > last:
-            last = pl
-    if now - last > SPARK_MAX_AGE:
-        return None
-    start = last - timedelta(hours=hours)
-    if proxy:
-        ind = Indicator(symbol, symbol, "", "yield", symbol, proxy=proxy)
-        data = store.series([symbol, proxy], start - REF_LOOKBACK, last)
-        close, _, _ = _closes(ind, symbol, data)
-        if close is None:
-            return None
-        close = close[close.index >= pd.Timestamp(start)]
-    else:
-        data = store.series([symbol], start, last).get(symbol)
-        if data is None:
-            return None
-        close = data["close"].dropna()
-    if len(close) < 5:
-        return None
-    step = max(1, math.ceil(len(close) / points))
-    vals = close.to_numpy(dtype=float)[::step]
-    if vals[-1] != close.iloc[-1]:
-        vals = np.append(vals, close.iloc[-1])
-    return spark_points(vals, width, height)
-
-
-def spark_points(vals, width: int = 64, height: int = 18) -> dict[str, Any]:
-    """一串数缩放进 width × height 的 SVG polyline：{points, up, width, height}。"""
-    vals = np.asarray(vals, dtype=float)
-    lo, hi = float(vals.min()), float(vals.max())
-    rng = hi - lo or 1.0
-    n = len(vals)
-    pts = " ".join(f"{i * (width - 2) / max(n - 1, 1) + 1:.1f},{height - 1 - (v - lo) / rng * (height - 2):.1f}"
-                   for i, v in enumerate(vals))
-    return {"points": pts, "up": bool(vals[-1] >= vals[0]), "width": width, "height": height}
-
-
-CURVE_ROWS = (("2Y", "美债2年"), ("10Y", "美债10年"), ("30Y", "美债30年"), ("2s10s", "2s10s 利差"))
-
-
-def curve_rows(store: "BarStore", today: date, days: int = 90) -> list[dict[str, Any]]:
-    """总览看板的“财政部收益率曲线”：每个期限一行（和其他行同样的列），值 = 最近一天的收盘收益率（利差为 bp），
-    变化 = 较前一个交易日（bp），小走势线 = 最近 days 天的日线（财政部每天只公布一次收盘，没有日内数据）。"""
-    df = store.curve(today - timedelta(days=days))
-    if df.empty:
-        return []
-    if "2Y" in df.columns and "10Y" in df.columns:
-        df = df.assign(**{"2s10s": (df["10Y"] - df["2Y"]) * 100})
-    out = []
-    for key, name in CURVE_ROWS:
-        if key not in df.columns:
-            continue
-        s = df[key].dropna()
-        if s.empty:
-            continue
-        bp = 1.0 if key == "2s10s" else 100.0  # 收益率是 %，换成 bp
-        out.append({"key": key, "name": name, "value": float(s.iloc[-1]), "spread": key == "2s10s",
-                    "change_bp": (float(s.iloc[-1] - s.iloc[-2]) * bp) if len(s) >= 2 else None,
-                    "day": s.index[-1], "spark": spark_points(s.to_numpy()) if len(s) >= 5 else None})
-    return out

@@ -7,11 +7,14 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import RedirectResponse
 
 from tickersentinel.web import briefs_data as bd
-from tickersentinel.web.common import render
+from tickersentinel.web.alerts_data import symbol_name
+from tickersentinel.web.common import facet, render
 from tickersentinel.web.context import WebContext
 from tickersentinel.web.i18n import t
 
@@ -30,10 +33,17 @@ async def page(request: Request):
     entries = bd.load_entries(ctx.storage)
     picked = bd.apply(entries, f, tz, ctx.storage)
     pg = bd.paginate(picked, f.page)
+    # 每组的份数按另外几项筛选算、不管自己这一组选了什么（和异动列表一样）
+    kinds = bd.counts_by_kind(bd.apply(entries, replace(f, kind=""), tz, ctx.storage) if f.kind else picked)
+    months = bd.months(bd.apply(entries, replace(f, month=""), tz, ctx.storage) if f.month else picked, tz)
+    if f.month and all(m["value"] != f.month for m in months):
+        months.append({"value": f.month, "text": bd.month_text(f.month), "count": 0})
+    facets = [facet(t("种类"), f, "kind", [(k, t(n), kinds[k]) for k, n in bd.KINDS if kinds[k] or k == f.kind], "/briefs"),
+              facet(t("月份"), f, "month", [(m["value"], m["text"], m["count"]) for m in months], "/briefs", limit=bd.MAX_MONTHS)]
     return render(
         request, "briefs/index.html", nav="briefs",
-        f=f, kinds=bd.KINDS, months=bd.months(entries, tz), counts=bd.counts_by_kind(picked),
-        groups=bd.group_by_day(pg.items, tz), pg=pg, total_all=len(entries), keep=f.keep(),
+        f=f, facets=[x for x in facets if x], clear_href="/briefs" if f.active else "",
+        groups=bd.group_by_day(bd.fill_lines(ctx.storage, pg.items, f.q), tz, ctx.clock()), pg=pg, total_all=len(entries), keep=f.keep(),
         failed=sum(1 for e in picked if not e.ok),
     )
 
@@ -62,10 +72,14 @@ async def detail(request: Request, key: str):
     newer = seq[pos - 1] if pos > 0 else None
     older = seq[pos + 1] if pos + 1 < len(seq) else None
     full = bd.with_body(ctx.storage, e)
+    lead, intro, sections = bd.split_sections(full.body)
+    for sec in sections:
+        if not sec.note and ctx.settings.universe.find(sec.title) is not None:
+            sec.note = symbol_name(ctx.settings, sec.title)  # 代码下面写名称
     return render(
         request, "briefs/detail.html", nav="briefs",
         e=full, newer=newer, older=older, f=f, keep=f.keep(), position=pos + 1, count=len(seq),
-        back=f"/briefs{f.keep()}",
+        lead=lead, intro=intro, sections=sections, back=f"/briefs{f.keep()}",
     )
 
 

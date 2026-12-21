@@ -1,6 +1,7 @@
 """网页的异动页：列表与筛选、CSV、详情各卡片、标注、走势图数据。全部离线（合成行情 + 内存库）。"""
 
 import json
+import re
 from datetime import date, datetime, timedelta
 
 import pytest
@@ -11,7 +12,7 @@ from tickersentinel.models import Alert, Event, Trigger  # noqa: E402
 from tickersentinel.storage import Storage  # noqa: E402
 from tickersentinel.timeutil import UTC  # noqa: E402
 from tickersentinel.web import alerts_chart  # noqa: E402
-from tickersentinel.web.alerts_data import Filters, parse_attribution, parse_macro, to_view  # noqa: E402
+from tickersentinel.web.alerts_data import Filters, facet_counts, filter_rows, parse_attribution, parse_macro, to_view  # noqa: E402
 
 from conftest import FakePriceSource, TARGET_DAY, at, build_market, isolate, utc  # noqa: E402
 from web_support import client, make_ctx, write_headers  # noqa: E402
@@ -139,13 +140,14 @@ async def test_list_renders_grouped_rows(settings, calendar, seeded):
     assert r.status_code == 200
     html = r.text
     # 默认 7 天：10-03 之后的都在，08-20 的不在
-    assert f'data-href="/alerts/{ids["mu"]}"' in html and f'data-href="/alerts/{ids["old"]}"' not in html
-    assert f'data-href="/alerts/{ids["legacy"]}"' in html and f'data-href="/alerts/{ids["broken"]}"' in html
+    assert f'href="/alerts/{ids["mu"]}" title=' in html and f'href="/alerts/{ids["old"]}" title=' not in html
+    assert f'href="/alerts/{ids["legacy"]}" title=' in html and f'href="/alerts/{ids["broken"]}" title=' in html
     # 按本地日期分组，新的在前
     assert html.index("2026-10-09 周五") < html.index("2026-10-08 周四") < html.index("2026-10-05 周一")
-    assert "同一波" in html and f'href="/alerts/{ids["mu"]}" class="small">见 #{ids["mu"]}' in html
-    assert "同业盘中下调指引" in html and "badge-accent\">板块" in html
-    assert '板块 <span class="down">-1.3%</span> · 个股 <span class="down">-1.9%</span>' in html  # β 1.3 × 基准 -1.0
+    assert "今天 <span>10-09 周五</span>" in html and "昨天 <span>10-08 周四</span>" in html  # 今年的不写年份
+    assert f'<a class="al-same" href="/alerts/{ids["mu"]}">和 ' in html and "那条是同一波" in html  # 跟帖压成一行，链到源头
+    assert "同业盘中下调指引" in html and 'title="主导">板块</span>' in html
+    assert "板块 -1.3% · 个股 -1.9%" in html  # β 1.3 × 基准 -1.0
     assert "盘后" in html and "首尔" in html and "夜间信号" in html  # 时段、只盯盘的标签
     assert "扩大" in html
     assert "关口" in html  # 旧版规则照常显示
@@ -158,7 +160,7 @@ async def test_list_filters(settings, calendar, seeded):
     ctx = make_ctx(settings, storage=st, now=NOW)
 
     def present(html, key):
-        return f'data-href="/alerts/{ids[key]}"' in html
+        return f'href="/alerts/{ids[key]}" title=' in html
 
     async with client(ctx) as c:
         today = (await c.get("/alerts?range=today")).text
@@ -169,7 +171,8 @@ async def test_list_filters(settings, calendar, seeded):
         assert not present(thirty, "old") and present(thirty, "legacy")
         mu = (await c.get("/alerts?symbol=MU&range=all")).text
         assert present(mu, "mu") and present(mu, "legacy") and present(mu, "old") and not present(mu, "skhy")
-        assert 'value="MU" selected' in mu
+        assert 'class="ls-fi on" href="/alerts?range=all" aria-current="true" title="取消：MU"' in mu  # 再点一下取消
+        assert 'href="/alerts?range=all&amp;symbol=SKHY"' in mu  # 选了 MU 照样能直接换成别的代码
         post = (await c.get("/alerts?seg=post")).text
         assert present(post, "sndk_post") and not present(post, "mu")
         regular = (await c.get("/alerts?seg=regular")).text
@@ -216,7 +219,7 @@ async def test_list_empty_db_and_cap(settings, calendar, monkeypatch):
     monkeypatch.setattr(page, "MAX_ROWS", 2)
     async with client(make_ctx(settings, storage=st, now=NOW)) as c:
         html = (await c.get("/alerts?range=all")).text
-    assert "只显示最近 2 条" in html and html.count('class="clickable') == 2
+    assert "只显示最近 2 条" in html and html.count('class="al-row') == 2
 
 
 # ───────── CSV ─────────
@@ -275,6 +278,7 @@ async def test_detail_renders_all_cards(settings, calendar, seeded):
     assert "20分钟急跌 3.2 个点" in html  # 标题触发
     assert "全天：较昨收跌超 5%" in html  # 第二个触发
     assert "$104.00" in html
+    assert 'class="split-bar big"' in html and 'class="split-legend' in html  # 拆分卡片的色条和图例
     # 上一条 / 下一条（按时间）
     assert f'href="/alerts/{ids["skhy"]}"' in html  # 下一条（更晚）
     assert f'href="/alerts/{ids["sndk_post"]}"' in html  # 上一条（更早）
@@ -288,7 +292,7 @@ async def test_detail_renders_all_cards(settings, calendar, seeded):
     assert "美元/韩元" in html and "存储芯片" in html
     assert "2s10s" in html and "+49bp" in html
     # 归因：结构化 + 链接从推送原文里还原 + 日程 + 无法还原的 #n
-    assert "同业盘中下调指引，板块普跌" in html and "主导：板块" in html
+    assert "同业盘中下调指引，板块普跌" in html and "主导 <b>板块</b>" in html
     assert 'href="https://reuters.example/a" target="_blank" rel="noopener noreferrer">Reuters' in html
     assert 'href="https://search.example/b"' in html
     assert "日程：美国 CPI" in html and "候选新闻 #4" in html
@@ -302,7 +306,7 @@ async def test_detail_renders_all_cards(settings, calendar, seeded):
     # 标注表单（已有内容回填、转义）
     assert f'hx-post="/api/alerts/{ids["mu"]}/label"' in html
     assert "WDC 指引, 板块&#34;联动&#34;" in html or "WDC 指引, 板块&quot;联动&quot;" in html
-    assert 'id="alert-chart"' in html and "lightweight-charts" in html
+    assert 'id="alert-chart"' in html and "/js/ov-chart.js" in html and "/js/alert-chart.js" in html
 
 
 async def test_detail_same_wave_post_legacy_broken_and_404(settings, calendar, seeded):
@@ -312,6 +316,7 @@ async def test_detail_same_wave_post_legacy_broken_and_404(settings, calendar, s
         follow = (await c.get(f"/alerts/{ids['skhy']}")).text
         assert "这条是同一波行情的跟帖" in follow and f'href="/alerts/{ids["mu"]}">#{ids["mu"]} MU' in follow
         assert "同业盘中下调指引" in follow  # 顺着取第一条的结论
+        assert 'href="https://reuters.example/a"' in follow and "主导 <b>板块</b>" in follow  # 第一条的各条原因也列出来
         post = (await c.get(f"/alerts/{ids['sndk_post']}")).text
         assert "盘后" in post and "较今日收盘" in post and "扩大" in post and "未送达" in post
         assert 'href="https://ir.example/q3"' in post  # 非结构化归因按 Markdown 显示
@@ -490,6 +495,8 @@ async def test_bars_symbol_benchmark_peers_and_refs(settings, calendar):
     assert mu["ref"] == pytest.approx(prev_close, rel=1e-6)
     close0 = float(market.intraday["MU"]["close"].loc[first_ts])
     assert p0["value"] == pytest.approx((close0 / prev_close - 1) * 100, abs=1e-3)
+    # 悬停框的价格由百分数乘回参照价：换成首尔那样上百万的价格也要准到个位
+    assert 1_300_000 * (1 + p0["value"] / 100) == pytest.approx(1_300_000 * close0 / prev_close, abs=0.05)
     # 窗口：异动前 3 小时（这里被开盘截住，合成行情没有盘前）到异动后 90 分钟
     assert p0["time"] == _shifted(sess.open, settings)
     assert mu["points"][-1]["time"] == _shifted(ts + timedelta(minutes=90), settings)
@@ -505,6 +512,9 @@ async def test_bars_symbol_benchmark_peers_and_refs(settings, calendar):
     # 全天累计的档位：方向向下，越过了 5%，再多画下一档
     assert [x["value"] for x in d["levels"]] == [-5.0, -8.0] and d["levels"][0]["hit"] and not d["levels"][1]["hit"]
     assert d["ref_note"] is None and d["complete"] is True
+    assert d["anchor_earlier"] is False and d["prefix"] == "$" and d["decimals"] == 2
+    # 时段（图上方的名字和分隔线）：只有和画的这段时间有交集的
+    assert [(x["label"], x["start"] <= d["marker"]["time"] <= x["end"]) for x in d["segments"]][-1] == ("盘中", True)
 
     # 缓存：数据源换掉之后仍返回同一份
     ctx.prices = None
@@ -875,3 +885,128 @@ async def test_chart_keeps_prev_close_when_drawn_bars_are_old_scale(settings, ca
     assert got["source"] == "Yahoo"
     sym = next(s for s in got["series"] if s["role"] == "symbol")
     assert sym["ref"] == pytest.approx(prev_close) and sym["points"] == want["series"][0]["points"]
+
+
+async def test_chart_window_reaches_the_start_of_the_move(settings, calendar):
+    """全天累计的起点常在异动前 3 小时以外：从起点前 15 分钟画起；起点在更早的一段里（不在图上）时说明，不标在左边缘。"""
+    market = build_market(calendar)
+    sess = market.target
+    ts = at(sess, 330)
+
+    async def bars(anchor):
+        st = Storage(":memory:")
+        day = Trigger(rule="day", direction=-1, move_pct=-5.4, level_pct=5.0, anchor_ts=anchor)
+        aid = st.record_alert(_alert("MU", ts, triggers=[day], prev_close=100.0), "2026-10-09")
+        async with client(make_ctx(settings, storage=st, prices=FakePriceSource(market), now=NOW)) as c:
+            return (await c.get(f"/api/alerts/{aid}/bars")).json()
+
+    d = await bars(ts - timedelta(minutes=300))
+    assert d["series"][0]["points"][0]["time"] == _shifted(ts - timedelta(minutes=315), settings)
+    assert d["anchor_time"] == _shifted(ts - timedelta(minutes=300), settings) and d["anchor_earlier"] is False
+    d = await bars(ts - timedelta(minutes=60))  # 近的照旧：异动前 3 小时
+    assert d["series"][0]["points"][0]["time"] == _shifted(ts - timedelta(hours=3), settings)
+    d = await bars(sess.open - timedelta(hours=30))
+    assert d["anchor_earlier"] is True and d["anchor_time"] is None
+    assert d["series"][0]["points"][0]["time"] == _shifted(sess.open, settings)
+
+
+async def test_follow_up_lists_reasons_of_the_first_alert(settings, calendar):
+    """跟帖沿 same_wave_as 找到源头：中间隔一层也列源头的原因；源头没用上大模型时列新闻；指向自己、指向已删的不出错。"""
+    st = Storage(":memory:")
+    ts = utc(2026, 10, 9, 15, 30)
+    ids = [st.record_alert(_alert("MU", ts + timedelta(minutes=i), triggers=[_rapid()]), "2026-10-09") for i in range(7)]
+
+    def put(i, data, text=""):
+        st.conn.execute("UPDATE alerts SET attribution_json = ?, attribution_text = ? WHERE id = ?",
+                        (json.dumps(data, ensure_ascii=False) if data else None, text, ids[i]))
+
+    put(0, {"summary": "同业下调指引", "causes": [{"cause": "WDC 指引", "confidence": "高"}], "driver": "板块", "watch": "关注点：AI 支出"})
+    put(1, {"same_wave_as": ids[0]})
+    put(2, {"same_wave_as": ids[1]})
+    put(3, None, "（大模型不可用，以下为异动前后的相关新闻，按发布时间排列）\n- 初步判断：以板块因素为主（基于板块拆分）\n"
+                 "- 10:20（异动前 10 分钟）[NAND 现货价回落](https://n.example/1) — 路透")
+    put(4, {"same_wave_as": ids[3]})
+    put(5, {"same_wave_as": ids[5]}, "见上一条")
+    put(6, {"same_wave_as": 99999})
+    async with client(make_ctx(settings, storage=st, calendar=calendar, now=NOW)) as c:
+        page = [(await c.get(f"/alerts/{i}")).text for i in ids]
+    for i in (1, 2):
+        assert "<h3>同业下调指引</h3>" in page[i] and "WDC 指引" in page[i] and f'<a href="/alerts/{ids[0]}">#{ids[0]} MU' in page[i]
+    assert "关注点：AI 支出" in page[0]  # 只去掉重复的“关注”，“关注点”是另一个词
+    for i in (3, 4):
+        assert "没有大模型的归因，先列出相关新闻" in page[i] and 'href="https://n.example/1"' in page[i] and "<h3>（大模型" not in page[i]
+    assert "见上一条" in page[5] and "原因见" not in page[5]
+    assert "（已不存在）" in page[6]
+
+
+# ───────── 列表的筛选栏、每行的一句话 ─────────
+
+
+def test_facet_counts_ignore_their_own_group(settings, calendar, seeded):
+    st, _ = seeded
+    rows = st.alert_rows()
+    every, all_counts = facet_counts(rows, Filters(range="all"), NOW, settings.tz)
+    assert len(every) == len(rows) == sum(all_counts["symbol"].values()) == sum(all_counts["seg"].values())
+    f = Filters(range="all", symbol="MU")
+    picked, counts = facet_counts(rows, f, NOW, settings.tz)
+    assert [r["id"] for r in picked] == [r["id"] for r in filter_rows(rows, f, NOW, settings.tz)]
+    assert counts["symbol"] == all_counts["symbol"]  # 选了 MU，别的代码的条数不变（可以直接换）
+    assert sum(counts["seg"].values()) == len(picked) == counts["symbol"]["MU"]  # 其他组按选了 MU 之后的算
+    # 选中的值没有记录时也留在栏里（条数 0），不然没法取消
+    none, counts = facet_counts(rows, Filters(range="all", symbol="MU", seg="utc"), NOW, settings.tz)
+    assert none == [] and counts["seg"]["utc"] == 0 and counts["symbol"]["MU"] == 0
+
+
+async def test_list_collapses_extra_symbols_and_explains_missing_attribution(settings, calendar, monkeypatch):
+    st = Storage(":memory:")
+    ids = seed(st, calendar)
+    st._exec("UPDATE alerts SET attribution_json = NULL, attribution_text = ? WHERE id = ?",
+             ("（大模型调用失败：ConnectError，以下为异动前后最近的相关新闻，按发布时间排列）\n- 初步判断：板块联动（基于板块拆分）\n"
+              "- 09:20（异动前 5 分钟）[标题](https://n.example/1) — 路透", ids["mu"]))
+    st._exec("UPDATE alerts SET attribution_json = ? WHERE id = ?", (json.dumps({"same_wave_as": 99999}), ids["skhy"]))
+    from tickersentinel.web.pages import alerts as page
+
+    monkeypatch.setattr(page, "MAX_SYMBOLS", 1)
+    async with client(make_ctx(settings, storage=st, now=NOW)) as c:
+        html = (await c.get("/alerts?range=all")).text
+        en = (await c.get("/alerts?range=all", headers={"Cookie": "tsen_lang=en"})).text
+        sel = (await c.get("/alerts?range=all&symbol=SNDK")).text
+    assert "没有大模型的归因，列了 1 条相关新闻" in html and "ConnectError" not in html  # 第一行不是结论
+    assert "同一波行情，原来那条已经不在了" in html and 'href="/alerts/99999"' not in html
+    assert '<details class="ls-more"><summary>其余 ' in html
+    assert sel.index('title="取消：SNDK"') < sel.index('<details class="ls-more">')  # 选中的总在外面，不收起来
+    assert "1 related news item listed" in en
+
+
+async def test_list_rows_name_other_symbol_notes_and_full_day_count(settings, calendar, monkeypatch):
+    st = Storage(":memory:")
+    ids = seed(st, calendar)
+    st._exec("UPDATE alerts SET attribution_json = ? WHERE id = ?", (json.dumps({"same_wave_as": ids["mu"]}), ids["skhy"]))
+    st._exec("UPDATE alerts SET label = ?, notes = ? WHERE id = ?", ("同业指引下调", "其实是对冲盘", ids["mu"]))
+    from tickersentinel.web.pages import alerts as page
+
+    async with client(make_ctx(settings, storage=st, now=NOW)) as c:
+        html = (await c.get("/alerts?range=all")).text
+        monkeypatch.setattr(page, "MAX_ROWS", 1)
+        cut = (await c.get("/alerts?range=all")).text
+    at_mu = re.search(rf'<a class="al-same" href="/alerts/{ids["mu"]}">([^<]+)</a>', html)[1]
+    assert re.fullmatch(r"和 (\d\d-\d\d )?\d\d:\d\d MU 那条是同一波", at_mu)  # 源头是另一只：写出代码
+    assert 'title="同业指引下调（其实是对冲盘）"' in html and '<span class="nt">其实是对冲盘</span>' in html
+    first_day = re.search(r'<span class="n">(\d+) 条</span>', html)[1]
+    assert int(first_day) > 1 and re.findall(r'<span class="n">(\d+) 条</span>', cut)[0] == first_day  # 截断不影响那天的条数
+
+
+def test_rule_counts_cover_every_trigger(settings, calendar, seeded):
+    st, ids = seeded
+    row = st.alert_row(ids["mu"])  # 同时触发急涨急跌和全天累计
+    _, counts = facet_counts([row], Filters(range="all"), NOW, settings.tz)
+    assert counts["rule"] == {"rapid": 1, "day": 1}
+
+
+def test_day_head_shows_the_year_only_for_other_years(settings):
+    from tickersentinel.web.common import day_head
+
+    now = utc(2027, 1, 1, 18, 0)
+    assert day_head(utc(2026, 12, 31, 18, 0), settings.tz, now) == {"date": "2026-12-31", "weekday": "周四", "rel": "昨天", "title": "2026-12-31 周四"}
+    assert day_head(utc(2027, 1, 1, 3, 0), settings.tz, now)["date"] == "2026-12-31"  # 按本地日期
+    assert day_head(now, settings.tz, now)["date"] == "01-01" and day_head(None, settings.tz, now)["date"] == "时间未知"

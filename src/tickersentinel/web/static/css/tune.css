@@ -7,7 +7,9 @@
 /* 总表 */
 .tn-table td { vertical-align: middle; }
 .tn-table tr.on td { background: var(--accent-soft); }
+@media (max-width: 1440px) { table.data.tn-table th, table.data.tn-table td { padding-left: 7px; padding-right: 7px; } }  /* 左侧栏占了 204px */
 .tn-table tr.tn-member td:first-child { padding-left: 28px; }
+.tn-table .tn-code { min-width: 150px; max-width: 250px; }  /* 夜间篮子的名字长（“光模块夜间信号（上海 / 深圳篮子）”）：折行，不把右边的列挤出去 */
 .tn-table .tn-name { max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tn-win { display: inline-block; margin-right: 8px; }
 .tn-win:last-child { margin-right: 0; }
@@ -58,6 +60,6 @@ table.data.tn-mini td, table.data.tn-mini th { padding: 4px 10px; }
 /* 撤销 */
 .tn-undo { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
 
-@media (max-width: 960px) {
+@media (max-width: 1080px) {
   .tn-now, .tn-form, .tn-actions { grid-template-columns: minmax(0, 1fr); }
 }

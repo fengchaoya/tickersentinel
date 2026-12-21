@@ -156,3 +156,27 @@ def test_dev_python_borrows_main_checkout_venv_in_worktree(build, tmp_path):
     py.write_text("", encoding="utf-8")
     assert build.dev_python(wt, env={}).resolve() == py.resolve()
     assert build.dev_python(tmp_path / "nowhere", env={}) == tmp_path / "nowhere" / ".venv" / "bin" / "python"
+
+
+def test_built_app_is_hidden_from_spotlight(build):
+    """构建产物放在 .noindex 结尾的文件夹里：Spotlight 只搜得到 /Applications 里那个，不会误开构建产物去控制正式服务。"""
+    assert build.APP.parent.name.endswith(".noindex") and build.APP.parent.parent == build.DIST
+    assert build.LEGACY_APP == build.DIST / build.APP.name
+
+
+def test_legacy_dist_app_is_removed(build, tmp_path, monkeypatch):
+    legacy = tmp_path / "dist" / "TickerSentinel.app"
+    (legacy / "Contents").mkdir(parents=True)
+    build.remove_legacy_app(legacy)
+    assert not legacy.exists()
+    build.remove_legacy_app(legacy)  # 没有时什么都不做
+
+    work, app = tmp_path / "work", tmp_path / "dist" / "app.noindex" / "TickerSentinel.app"
+    for p in (work, app, legacy):
+        p.mkdir(parents=True)
+    monkeypatch.setattr(build, "WORK", work)
+    monkeypatch.setattr(build, "APP", app)
+    monkeypatch.setattr(build, "LEGACY_APP", legacy)
+    monkeypatch.setattr(build, "DIST", tmp_path / "dist")
+    build.clean()
+    assert not work.exists() and not app.exists() and not legacy.exists()

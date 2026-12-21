@@ -9,7 +9,7 @@ import WebKit
 /// JS 桥：网页的 `tsen.native.call(action)` → `window.webkit.messageHandlers.tsen` → 这里执行 → `window.tsenNativeReply(id, result)`。
 @MainActor
 final class WebController: NSObject, ObservableObject {
-    let webView: WKWebView
+    let webView: ShellWebView
     @Published private(set) var loadError: String?
     @Published private(set) var isLoading = false
     @Published private(set) var loadedURL: URL?
@@ -26,6 +26,8 @@ final class WebController: NSObject, ObservableObject {
     /// 现在装的是哪个网页（两个进程碰巧用同一个端口时也要重新加载）
     enum Source { case service, setup }
     private var loadedSource: Source?
+    /// 网页给标题栏让出的地方（每个页面开始加载时由 WKUserScript 写上，变了再写一次）
+    private var chrome: WindowChrome?
 
     static let cookieName = "tsen_lang"
     /// 网页靠它（或 UA 里的 TickerSentinelApp/）认出自己在 app 的窗口里（web/common.py 的 in_app）
@@ -42,7 +44,7 @@ final class WebController: NSObject, ObservableObject {
         // 弱引用代理：WKUserContentController 强持有 handler，直接加 self 会和 WKWebView 循环引用
         let proxy = ScriptMessageProxy()
         cfg.userContentController.add(proxy, name: NativeBridge.handlerName)
-        webView = WKWebView(frame: .zero, configuration: cfg)
+        webView = ShellWebView(frame: .zero, configuration: cfg)
         webView.allowsBackForwardNavigationGestures = true
         webView.allowsMagnification = true
         webView.setValue(false, forKey: "drawsBackground")  // 加载前不闪白
@@ -105,6 +107,27 @@ final class WebController: NSObject, ObservableObject {
         loadError = nil
     }
 
+    // MARK: - 标题栏
+
+    /// 高度来自窗口布局（MainWindow），宽度量红黄绿按钮最右边那个
+    func titlebar(height: Double) {
+        let zoom = webView.window?.standardWindowButton(.zoomButton) ?? NSApp.windows.lazy.compactMap {
+            $0.identifier?.rawValue.hasPrefix(AppScene.mainWindowID) == true ? $0.standardWindowButton(.zoomButton) : nil
+        }.first
+        let width = zoom.map { $0.convert($0.bounds, to: nil).maxX + 10 } ?? 80
+        let new = WindowChrome(height: height, width: width)
+        guard new != chrome else { return }
+        chrome = new
+        let controller = webView.configuration.userContentController
+        controller.removeAllUserScripts()
+        controller.addUserScript(WKUserScript(source: new.script, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        applyChrome()
+    }
+
+    private func applyChrome() {
+        if let chrome { webView.evaluateJavaScript(chrome.script, completionHandler: nil) }
+    }
+
     // MARK: - JS 桥（tsen.native）
 
     fileprivate func receive(_ message: WKScriptMessage) {
@@ -147,6 +170,25 @@ final class WebController: NSObject, ObservableObject {
             NSApp.activate(ignoringOtherApps: true)
             guard panel.runModal() == .OK, let url = panel.url else { done(["cancelled": true]); return }
             done(["path": url.path])
+        case .showMenu:
+            let at = NSPoint(x: Double(req.payload["left"] ?? "") ?? 0, y: Double(req.payload["top"] ?? "") ?? webView.bounds.height)
+            done(["ok": true])
+            // 菜单开着时 popUp 不返回。放进 RunLoop 的回调里弹：这里是主队列的任务，占着它的话状态轮询、别的桥回复都要等菜单关掉
+            RunLoop.main.perform(inModes: [.common]) { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, let model = self.model else { return }
+                    let menu = ServiceMenu(model: model)
+                    withExtendedLifetime(menu) { menu.popUp(above: at, in: self.webView) }  // 菜单项的 target 是弱引用
+                }
+            }
+        case .dragWindow:
+            webView.dragWindow()
+            done(["ok": true])
+        case .syncWindow:
+            let name: NSAppearance.Name? = ["light": .aqua, "dark": .darkAqua][req.payload["theme"] ?? ""]
+            if NSApp.appearance?.name != name { NSApp.appearance = name.flatMap { NSAppearance(named: $0) } }
+            applyChrome()
+            done(["ok": true])
         }
     }
 
@@ -216,7 +258,7 @@ final class WebController: NSObject, ObservableObject {
                 guard let self, let model = self.model else { return }
                 // 有一条和外壳现在的语言不同：那是网页里刚点的
                 if let changed = values.first(where: { $0 != model.language }) {
-                    model.adoptWebLanguage(changed)
+                    model.adoptLanguage(changed)
                 }
             }
         }
@@ -410,6 +452,84 @@ private final class ScriptMessageProxy: NSObject, WKScriptMessageHandler {
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         MainActor.assumeIsolated { target?.receive(message) }
     }
+}
+
+/// 主窗口的 WKWebView：铺到标题栏下面，所以要自己管两件事——
+/// 不让 WebKit 按安全区把页面往下推（网页的侧栏自己让出红黄绿按钮，见 WindowChrome）；记住最近一次按下鼠标的事件，网页说“这里是空白”时拿它拖窗口。
+final class ShellWebView: WKWebView {
+    private var lastMouseDown: NSEvent?
+
+    override var safeAreaInsets: NSEdgeInsets { NSEdgeInsets() }
+
+    override func mouseDown(with event: NSEvent) {
+        lastMouseDown = event
+        super.mouseDown(with: event)
+    }
+
+    /// 网页的消息晚一点才到：鼠标已经松开时不拖。连按两下照系统设置（桌面与程序坞 → 连按窗口标题栏）缩放 / 最小化 / 什么都不做
+    func dragWindow() {
+        guard let window, !window.styleMask.contains(.fullScreen), let event = lastMouseDown, event.window === window else { return }
+        lastMouseDown = nil
+        if event.clickCount == 2 {
+            switch UserDefaults.standard.string(forKey: "AppleActionOnDoubleClick") {
+            case "Minimize": window.performMiniaturize(nil)
+            case "None": break
+            default: window.performZoom(nil)
+            }
+            return
+        }
+        guard NSEvent.pressedMouseButtons & 1 == 1 else { return }
+        window.performDrag(with: event)
+    }
+}
+
+/// 网页左下角“⋯”弹出的原生菜单：原来窗口工具栏上的几个按钮。能不能点和菜单栏图标的菜单同一套判断。
+@MainActor
+final class ServiceMenu: NSObject {
+    private let model: AppModel
+    private var actions: [() -> Void] = []
+
+    init(model: AppModel) { self.model = model }
+
+    /// point：按钮左上角（webView 坐标，原点在左上）；菜单的左下角对着它
+    func popUp(above point: NSPoint, in view: NSView) {
+        let menu = build()
+        menu.popUp(positioning: nil, at: NSPoint(x: point.x, y: point.y - menu.size.height - 6), in: view)
+    }
+
+    func build() -> NSMenu {
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        info(menu, L("状态：{0}", L(model.state.title)))
+        if let busy = model.busy { info(menu, busy) }
+        menu.addItem(.separator())
+        add(menu, L("启动盯盘"), "play.fill", enabled: model.canStartService) { [model] in model.start() }
+        add(menu, L("停止盯盘"), "stop.fill", enabled: model.canStopService) { [model] in model.stop() }
+        add(menu, L("重启盯盘"), "arrow.triangle.2.circlepath", enabled: model.canRestartService) { [model] in model.restart() }
+        menu.addItem(.separator())
+        add(menu, L("刷新"), "arrow.clockwise", key: "r") { [model] in model.reloadPage() }
+        add(menu, L("在浏览器中打开"), "safari", enabled: model.canOpenInBrowser) { [model] in model.openInBrowser() }
+        return menu
+    }
+
+    private func info(_ menu: NSMenu, _ title: String) {
+        let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        item.isEnabled = false
+        menu.addItem(item)
+    }
+
+    private func add(_ menu: NSMenu, _ title: String, _ symbol: String, key: String = "", enabled: Bool = true,
+                     _ run: @escaping () -> Void) {
+        let item = NSMenuItem(title: title, action: #selector(pick(_:)), keyEquivalent: key)
+        item.target = self
+        item.tag = actions.count
+        item.isEnabled = enabled
+        item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+        actions.append(run)
+        menu.addItem(item)
+    }
+
+    @objc private func pick(_ sender: NSMenuItem) { actions[sender.tag]() }
 }
 
 /// SwiftUI 包装：把 WebController 里的那个 WKWebView 放进视图树。

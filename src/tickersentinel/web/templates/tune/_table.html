@@ -12,7 +12,7 @@
     {% for r in rows %}
       <tr class="clickable{% if r.kind == 'night_member' %} tn-member{% endif %}{% if code and (code == r.code or code == r.target) %} on{% endif %}"
           data-href="/tune?code={{ r.target|urlencode }}#detail">
-        <td class="nowrap">
+        <td class="tn-code">
           <a href="/tune?code={{ r.target|urlencode }}#detail"><strong>{{ r.display }}</strong></a>
           <span class="badge badge-outline">{{ r.kind_name }}</span>
           {% if r.name %}<div class="muted small tn-name" title="{{ r.name }}">{{ r.name }}{% if r.class_name %} · {{ r.class_name }}{% endif %}</div>

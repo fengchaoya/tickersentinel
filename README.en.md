@@ -8,7 +8,7 @@ news, filings and the event calendar for the most likely cause; it sends schedul
 upcoming earnings and macro events. Messages go to Feishu (Lark), and you can ask questions in Feishu or in a local web UI.
 Holdings and sector linkages live entirely in config files — no industry or ticker is hard-coded.
 
-> **Language note**: the **web UI is bilingual** — switch between Chinese and English with the 中 / EN button in the top bar (or open
+> **Language note**: the **web UI is bilingual** — switch between Chinese and English with the 中 / EN button in the navigation bar (or open
 > `http://127.0.0.1:8765/?lang=en`; without a choice it follows your browser's language). Push messages, briefs, LLM attributions, chat
 > answers and CLI output are in **Chinese**, and so are the design notes in [CLAUDE.md](CLAUDE.md) and [docs/decisions.md](docs/decisions.md);
 > in the English UI that generated content still appears in Chinese. This README is the English guide to setting it up and running it.
@@ -28,7 +28,7 @@ Holdings and sector linkages live entirely in config files — no industry or ti
 - **Feishu push and chat**: pushes and threaded replies go through a Feishu bot (long connection, no public address needed). Message
   the bot to ask a question; it looks up macro data, intraday moves, news, alert history and the calendar before answering.
   Optional: sync the event calendar into a Feishu calendar and write every alert into a Feishu Bitable for labelling the true cause later.
-- **Local web UI**: overview (chat, message feed, macro board), alert list and details, brief archive, event calendar, macro trends page
+- **Local web UI**: overview (24-hour chart and alert causes for each holding, chat, message feed), alert list and details, brief archive, event calendar, macro trends page
   (with rate-decision odds), holdings, sensitivity tuning and settings (LLMs, push channel, keys… are all editable in the browser, with a
   first-run wizard). Localhost only; can be installed as a standalone app from Chrome / Safari.
 - **Local minute-bar store**: 1-minute bars for macro variables and holdings are saved every two minutes, so you are not limited by
@@ -448,13 +448,13 @@ the replay length (0 = no replay).
 `tsen run` also starts a localhost-only web UI, by default at http://127.0.0.1:8765. It needs the `web` dependency group; if it isn't
 installed, the port is taken, or `web.enabled: false`, the startup message says why and monitoring continues as usual.
 
-The UI is available in English and Chinese: use the **中 / EN** button at the top right (remembered in a cookie), or add `?lang=en` to any
+The UI is available in English and Chinese: use the **中 / EN** button at the bottom of the left navigation bar (remembered in a cookie), or add `?lang=en` to any
 URL. Labels, charts, trigger descriptions and event titles switch language; content generated in Chinese (push text, briefs, attributions,
 chat answers) is shown as written.
 
 | Page | What's there |
 |---|---|
-| Overview `/` | Two tabs on the left: **Chat** (ask directly, see "Chat") and **Feed** (every push appears live, with attributions under their alerts; while you're on Chat, the tab shows an unread count; every push has an "ask about this" button that asks with that push's full text). On the right: macro board (live snapshot, each row with a 24-hour sparkline; the Treasury yield curve with a 90-day trend, and one row of rate-decision odds at the end), today's and tomorrow's events, today's alerts |
+| Overview `/` | On the left: your holdings (price, change, pre-market / after-hours / overnight quote, 24-hour sparkline), other monitored assets that moved, and the week ahead. On the right: the last 24 hours of the selected holding (overnight, pre-market, regular and after-hours drawn as one line, closed hours squeezed out; assets without round-the-clock data show the last trading day), with alerts marked on the line; click one to see its cause. At the bottom: a macro strip and rate-decision odds. You can ask a question right in the title row; **Chat** (see "Chat") and **Feed** live in a drawer on the right (every push appears live, with attributions under their alerts; while the drawer is closed its button shows an unread count; every push has an "ask about this" button that asks with that push's full text) |
 | Alerts `/alerts` | Filter by time range, ticker, session, rule, labelled or not; export CSV (opens directly in Excel) |
 | Alert detail `/alerts/<id>` | Minute chart (up to 3 hours before to 90 minutes after, within the session; the stock, its sector benchmark and a few peers all drawn as "% vs. reference price", trigger point marked), sector / stock-specific split, macro co-movement (from the start of this move to the alert, which variables moved most unusually), the macro snapshot at the time, attribution, nearby events, earlier/later alerts in the same wave; fill in the "true cause" and notes here |
 | Calendar `/calendar` | Month view and list view (14 / 30 / 60 / 100 days); filter all / macro / company / holdings; macro and company in different colors, holdings in bold, "estimated" dates in dashed boxes; click for details |
@@ -500,11 +500,11 @@ chat answers) is shown as written.
   `tsen web --preview` uses an in-memory copy of the real database and saves nothing (questions still get answers; "fetch now" is unavailable) — click around freely.
   `tsen web --setup` is settings mode: no monitoring and no writes to the real database, only the settings, holdings, first-run wizard and
   config repair pages; it opens even when the config is broken (random port). The macOS app uses it whenever monitoring isn't running.
-- **Status badge** in the top bar: running · last check time / check errors / collection errors / tsen run not running (no check for over
+- **Status badge** at the bottom of the navigation bar: running · last check time / check errors / collection errors / tsen run not running (no check for over
   3 minutes); hover to see the start time, last check and minute-bar collection.
 - **Install as an app**: Chrome menu "Cast, save, and share → Install page as app" (or the install icon at the right of the address bar);
   Safari menu "File → Add to Dock".
-- Up/down colors default to red = up, green = down (`web.up_color: green` reverses it, also under General in the settings page), and can be toggled temporarily at the top right;
+- Up/down colors default to red = up, green = down (`web.up_color: green` reverses it, also under General in the settings page), and can be toggled temporarily in the navigation bar;
   light / dark follows the system and can also be toggled manually.
 - Alert charts read the local minute-bar store first and only fetch from Yahoo what isn't there; Yahoo keeps 1-minute bars for only about
   30 days, so older alerts not in the store show numbers only, without a chart.
@@ -517,7 +517,7 @@ Two entry points, same bot and same tools behind them:
 
 - **Feishu**: with `tsen run` running and Feishu as the push channel, message the bot in the `FEISHU_CHAT_ID` chat (@ it in a group).
   It first replies "收到，思考中…" (got it, thinking…) and then answers.
-- **Local web UI**: the "Chat" tab on the overview page; works whenever `tsen run` or `tsen web` is running, no Feishu needed. When pushing
+- **Local web UI**: the ask box at the top of the overview page (answers open in the "Chat" side drawer); works whenever `tsen run` or `tsen web` is running, no Feishu needed. When pushing
   via Feishu, the web UI and Feishu share **the same conversation** (shared context; Feishu Q&A also appears in the web UI), but Q&A in the
   web UI is not sent to Feishu. Without Feishu, the web UI has its own conversation.
 
@@ -847,7 +847,7 @@ app in Applications and starts monitoring again, rolling back to the old app if 
 "正式运行在 app 时：开发与上线" in [packaging/README.md](packaging/README.md) (in Chinese).
 
 The macOS app's shell lives in `packaging/macos/` (Swift; the Xcode Command Line Tools are enough): run `swift build` and `swift test` in that
-directory, and `python3 packaging/macos/build.py --smoke` to build `dist/TickerSentinel.app` and smoke-test it (`--dmg` also produces the DMG).
+directory, and `python3 packaging/macos/build.py --smoke` to build `dist/app.noindex/TickerSentinel.app` and smoke-test it (`--dmg` also produces the DMG).
 See [packaging/README.md](packaging/README.md) for building and releasing, and [docs/macos-app.md](docs/macos-app.md) for the design (both in Chinese).
 The version number lives only in `src/tickersentinel/__init__.py`.
 

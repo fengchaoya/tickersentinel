@@ -1,9 +1,11 @@
-"""总览页：消息流（归因挂在异动下面、翻页、历史记录补齐、实时推送 SSE）、宏观看板、今明日程、今日异动。全部离线。
-运行状态只在顶栏小标里（/partials/status-dot）。"""
+"""总览页：页面骨架（标题行、抽屉）、各个片段的 HTML、消息流（归因挂在异动下面、翻页、历史记录补齐、实时推送 SSE）、宏观一条、
+接下来一周的日程。全部离线。持仓列表和 24 小时走势的计算在 tests/test_web_overview_holdings.py；运行状态只在导航栏的小标里（/partials/status-dot）。"""
 
 import asyncio
 import json
+import re
 from datetime import date, timedelta
+from pathlib import Path
 
 import pytest
 
@@ -14,12 +16,12 @@ from tickersentinel.models import Alert, Event, Message, Trigger  # noqa: E402
 from tickersentinel.sources.base import SourceError  # noqa: E402
 from tickersentinel.sources.macro import MacroQuote, MacroSnapshot, TreasuryCurve  # noqa: E402
 from tickersentinel.storage import Storage  # noqa: E402
-from tickersentinel.web import overview_feed, overview_panels  # noqa: E402
+from tickersentinel.web import i18n, overview_feed, overview_panels  # noqa: E402
 from tickersentinel.web.context import HEARTBEAT_KEY  # noqa: E402
 from tickersentinel.web.factory import create_app  # noqa: E402
 from tickersentinel.web.pages import overview as page_mod  # noqa: E402
 
-from conftest import utc  # noqa: E402
+from conftest import isolate, utc  # noqa: E402
 from web_support import client, make_ctx  # noqa: E402
 
 NOW = utc(2026, 10, 9, 15, 0)  # 美东 11:00、芝加哥 10:00（周五，盘中）
@@ -70,19 +72,128 @@ async def test_empty_database_renders_every_block(settings):
         r = await c.get("/")
         assert r.status_code == 200
         html = r.text
-        assert "总览" in html and "2026-10-09 周五 10:00 CDT" in html
-        assert "还没有推送记录" in html and "今天（10-09）还没有异动" in html and "今天和明天没有日程" in html
+        assert "总览" in html and "还没有推送记录" in html
         assert 'data-after="0"' in html
-        assert "还没有 tsen run 的运行记录" in (await c.get("/partials/status-dot")).text  # 运行状态在顶栏小标里
+        assert "还没有 tsen run 的运行记录" in (await c.get("/partials/status-dot")).text  # 运行状态在导航栏的小标里
         assert "/static/js/overview.js" in html and "/static/css/overview.css" in html
         assert "宏观快照已关闭" in (await c.get("/partials/overview/macro")).text
-        for path in ("/partials/overview/events", "/partials/overview/alerts",
+        assert "接下来 7 天没有日程" in html and "接下来 7 天没有日程" in (await c.get("/partials/overview/events")).text
+        assert (await c.get("/partials/overview/alerts")).status_code == 404  # 今日异动并进了持仓列表
+        for path in ("/partials/overview/events", "/partials/overview/holdings", "/partials/overview/holdings?symbol=NOPE",
                      "/partials/overview/feed?before_id=10", "/partials/overview/feed?before_ts=2026-10-01T00:00:00%2B00:00",
                      "/partials/overview/feed?before_id=abc", "/partials/overview/feed?before_ts=garbage"):
             assert (await c.get(path)).status_code == 200, path
         data = (await c.get("/api/feed")).json()
         assert data == {"items": [], "count": 0, "next_before_id": None, "next_before_ts": None}
         assert (await c.get("/api/feed?limit=xyz&before_id=")).status_code == 200
+
+
+# ───────── 页面骨架 ─────────
+
+
+def element(html: str, el_id: str) -> str:
+    """带这个 id 的开始标签。"""
+    return re.search(rf'<[a-z]+\b[^>]*\bid="{re.escape(el_id)}"[^>]*>', html).group(0)
+
+
+async def test_page_has_every_element_the_script_uses(settings):
+    async with client(make_ctx(settings, now=NOW)) as c:
+        html = (await c.get("/")).text
+    js = (Path(page_mod.__file__).parents[1] / "static/js/overview.js").read_text(encoding="utf-8")
+    used = set(re.findall(r'(?:\$|getElementById)\("([\w-]+)"\)', js))
+    assert {"ov-holdings", "ov-plot", "ov-why", "ov-drawer", "tab-chat", "tab-feed", "chat-form", "ov-feed", "ov-live"} <= used
+    ids = re.findall(r'\bid="([\w-]+)"', html)
+    assert not used - set(ids) and len(ids) == len(set(ids))  # 一个不缺，也没有重复的
+    assert html.index("js/ov-chart.js?v=") < html.index("js/overview.js?v=")
+
+
+async def test_drawer_and_lazy_parts(settings):
+    """抽屉默认收着、对话在前；持仓列表、宏观由 htmx 随后取（要等日线、行情），不卡住页面。"""
+    async with client(make_ctx(settings, now=NOW)) as c:
+        html = (await c.get("/")).text
+    assert element(html, "ov-drawer").endswith(" hidden>") and 'aria-expanded="false"' in element(html, "ov-drawer-btn")
+    assert 'aria-controls="ov-drawer"' in element(html, "ov-drawer-btn") and "hidden" in element(html, "ov-unread-btn")
+    drawer = html[html.index('id="ov-drawer"'):html.index("</aside>")]
+    for el_id in ("tab-btn-chat", "tab-btn-feed", "tab-chat", "tab-feed", "chat-log", "chat-form", "chat-input", "ov-feed"):
+        assert f'id="{el_id}"' in drawer, el_id
+    assert "hidden" not in element(html, "tab-chat") and "hidden" in element(html, "tab-feed")
+    holdings, macro = element(html, "ov-holdings"), element(html, "ov-macro")
+    assert 'hx-get="/partials/overview/holdings"' in holdings and "load" in holdings and "tsen:alert from:body" in holdings
+    assert 'hx-get="/partials/overview/macro"' in macro and "load" in macro
+    assert 'id="ov-ask-input"' in html and 'class="ov-row' not in html
+
+
+# ───────── 持仓列表的 HTML ─────────
+
+
+def board_of(**kw) -> dict:
+    row = {"symbol": "MU", "name": "Micron <b>", "price_text": "$96.00", "change_pct": 0.84, "change_text": "+0.8%",
+           "change_label": "盘后", "tag": "盘后", "old": False,
+           "ext": {"label": "周五收盘", "day": "周五", "price_text": "$95.20", "change_pct": -4.6, "change_text": "-4.6%",
+                   "as_of": None}, "alerts": 2,
+           "spark": {"points": "1.0,2.0 3.0,4.0", "width": 56, "height": 30, "base_y": 9.5}, "stale": False}
+    flat = {**row, "symbol": "SNDK", "name": "Sandisk", "price_text": "—", "change_pct": None, "change_text": "—", "ext": None,
+            "change_label": "", "tag": None,
+            "alerts": 0, "spark": None, "stale": True}
+    other = {"symbol": "night:memory:XKRX", "name": "夜间篮子", "count": 3, "last_id": 7, "last_at": NOW, "direction": 1, "why": "急涨 2.0%"}
+    return {"error": None, "title": "周五收盘", "date_text": "10 月 9 日", "total_alerts": 5, "selected": "MU",
+            "rows": [row, flat], "others": [other], **kw}
+
+
+def render_board(settings, hb: dict, lang: str = "zh") -> str:
+    tok = i18n.set_lang(lang)
+    try:
+        return page_mod.fragment(create_app(make_ctx(settings, now=NOW)), "overview/_holdings.html", hb=hb, _=i18n.t)
+    finally:
+        i18n.reset_lang(tok)
+
+
+def test_holdings_rows_and_others(settings):
+    html = render_board(settings, board_of())
+    assert 'data-selected="MU"' in html and 'data-title="周五收盘"' in html and "10 月 9 日 · 5 条异动" in html
+    mu, sndk = html.split('<button type="button" class="ov-row')[1:]
+    assert 'data-sym="MU"' in mu and "$96.00" in mu and '<span class="ov-rl">盘后</span> <i class="up">+0.8%</i>' in mu and "has-tag" in mu
+    name, count = re.search(r'<span class="ov-nm">(.*?)</span><span class="ov-ct">(.*?)</span>', mu).groups()  # 名字长了省略，条数照样看得到
+    assert name == "Micron &lt;b&gt;" and count.replace("&nbsp;", " ").strip() == "· 2 条"
+    assert '周五 <i class="down">-4.6%</i>' in mu and 'title="周五收盘 $95.20"' in mu and 'points="1.0,2.0 3.0,4.0"' in mu and 'd="M0 9.5H56"' in mu
+    sndk, others = sndk.split("<template")
+    assert "is-stale" in sndk and "行情有一阵没更新了" in sndk and "<svg" not in sndk and "ov-rx" not in sndk and " 条" not in sndk
+    assert "也动了" in others and 'href="/alerts/7"' in others and "夜间篮子 <small>3 条</small>" in others and "10:00" in others
+
+
+def test_old_extended_quote_says_when(settings):
+    hb = board_of()
+    hb["rows"][0].update(tag="03:10", old=True, change_label="盘后（截至 03:10）")
+    html = render_board(settings, hb)
+    assert "ov-rc has-tag is-old" in html and 'title="盘后（截至 03:10）"' in html and '<span class="ov-rl">03:10</span>' in html
+    assert "is-old" not in render_board(settings, board_of())
+
+
+def test_holdings_empty_and_error(settings):
+    html = render_board(settings, board_of(rows=[], others=[], selected=None, total_alerts=0, title="总览"))
+    assert "还没有持仓" in html and 'href="/holdings"' in html and "也动了" not in html and "异动" not in re.search(r'data-sub="([^"]*)"', html)[1]
+    html = render_board(settings, board_of(rows=[], others=[], selected=None, error="RuntimeError: <boom>"))
+    assert "data-error" in html and "data-error" not in render_board(settings, board_of())  # 前端凭它不动走势和原因
+    assert "持仓行情暂时读不到" in html and "&lt;boom&gt;" in html and "还没有持仓" not in html
+    assert "· 没有异动" in render_board(settings, board_of(total_alerts=0))
+
+
+def test_holdings_in_english_with_singular(settings):
+    hb = board_of(title="Fri close", date_text="Oct 9", total_alerts=1)
+    hb["rows"][0].update(alerts=1, ext=None, tag="After-hours", change_label="After-hours")
+    hb["others"][0].update(name="Basket", why="Up 2.0%")
+    html = render_board(settings, hb, "en")
+    html = re.sub(r"<template.*", "", html, flags=re.S) + html[html.index("<template"):]
+    assert "Oct 9 · 1 alert\"" in html and re.search(r"· 1 alert</span>", html) and "3 alerts" in html
+    assert not re.search(r"[\u4e00-\u9fff]", html), html
+
+
+async def test_holdings_endpoint_without_holdings(settings):
+    isolate(settings, [])
+    async with client(make_ctx(settings, now=NOW)) as c:
+        r = await c.get("/partials/overview/holdings")
+        assert r.status_code == 200 and "还没有持仓" in r.text
+        assert (await c.get("/")).status_code == 200
 
 
 # ───────── 消息流 ─────────
@@ -363,7 +474,7 @@ def test_feed_item_helpers():
     assert empty.direction == 0 and empty.preview == ""
 
 
-# ───────── 运行状态（顶栏小标） ─────────
+# ───────── 运行状态（导航栏的小标） ─────────
 
 
 async def test_status_pill_follows_heartbeat(settings):
@@ -381,7 +492,7 @@ async def test_status_pill_follows_heartbeat(settings):
         assert "tsen run 未运行" in (await c.get("/partials/status-dot")).text
 
 
-# ───────── 宏观看板 ─────────
+# ───────── 宏观一条 ─────────
 
 
 class FakeMacro:
@@ -409,38 +520,48 @@ def macro_snapshot() -> MacroSnapshot:
     ], curve=TreasuryCurve(date(2026, 10, 8), {"2Y": 3.52, "10Y": 4.11, "30Y": 4.6}), errors={"vix": "没有数据"})
 
 
-async def test_macro_panel_renders_groups_curve_and_theme(settings):
-    ctx = make_ctx(settings, now=NOW, macro=FakeMacro(macro_snapshot()))
-    async with client(ctx) as c:
-        r = (await c.get("/partials/overview/macro")).text
-    assert "利率" in r and "美债10年" in r and "4.12%" in r and "+3bp" in r and "1h -1bp" in r
-    assert "原油" in r and "$78.40" in r and "-1.3%" in r and "24h" in r
-    assert "标普期货" in r and "美股休市" in r
-    assert "财政部收益率曲线" in r and "10-08" in r and "3.52%" in r and "2s10s" in r and "+59bp" in r
-    assert "板块指标 · 存储芯片" in r and "1,380" in r
-    assert "快照 10:00 CDT" in r and "有 1 项没取到" in r
-    assert "括号" not in r and "标“24h”的为较 24 小时前" in r
-    assert r.index("板块指标") > r.index("原油")
+async def test_macro_data_has_base_quotes_only(settings):
+    """只留基础宏观变量，按分组排好；板块指标、收益率曲线在宏观页。"""
+    snap = macro_snapshot()
+    snap.quotes.reverse()
+    m = await overview_panels.macro_data(make_ctx(settings, now=NOW, macro=FakeMacro(snap)))
+    assert m["state"] == "ok" and [q.key for q in m["quotes"]] == ["us10y", "oil", "es"]  # 利率、大宗商品、股指
+    assert m["off_hours"] and m["errors"] == ["vix"] and m["at"] == NOW and m["fed"] is None
+    assert not {"themes", "curve_rows", "sparks"} & set(m)
 
 
-async def test_macro_panel_error_and_timeout(settings, monkeypatch):
+async def test_macro_strip_html(settings):
+    async with client(make_ctx(settings, now=NOW, macro=FakeMacro(macro_snapshot()))) as c:
+        html = (await c.get("/partials/overview/macro")).text
+        en = (await c.get("/partials/overview/macro", headers={"Cookie": "tsen_lang=en"})).text
+    cells = html.split('<a class="mq"')[1:]
+    assert len(cells) == 3 and "--cols: 3" in html and "美元/韩元" not in html and "4.11" not in html  # 板块指标、收益率曲线不在这里
+    assert "美债10年" in cells[0] and "4.12%" in cells[0] and "+3bp" in cells[0] and "<small>" not in cells[0]  # 较昨收不用写
+    assert "-1.3%" in cells[1] and "<small>24h</small>" in cells[1]
+    assert "6,012" in cells[2] and "<small>较美股收盘</small>" in cells[2]
+    assert "有 1 项没取到" in html and 'title="vix"' in html and "快照 10:00" in html and "议息预期" not in html
+    assert "vs US close" in en and "1 unavailable" in en
+    async with client(make_ctx(settings, now=NOW, macro=FakeMacro(MacroSnapshot(at=NOW)))) as c:
+        assert "没有取到任何宏观指标" in (await c.get("/partials/overview/macro")).text
+
+
+async def test_macro_data_error_timeout_and_disabled(settings, monkeypatch):
+    assert await overview_panels.macro_data(make_ctx(settings, now=NOW)) == {"state": "disabled"}
     ctx = make_ctx(settings, now=NOW, macro=FakeMacro(exc=SourceError("宏观数据全部取不到：yfinance 超时")))
+    m = await overview_panels.macro_data(ctx)
+    assert m["state"] == "error" and "yfinance 超时" in m["reason"]
     async with client(ctx) as c:
         r = await c.get("/partials/overview/macro")
         assert r.status_code == 200 and "宏观数据暂时取不到" in r.text and "yfinance 超时" in r.text and "重试" in r.text
     monkeypatch.setattr(overview_panels, "MACRO_EXTRA_SECONDS", 0.0)
     settings.macro.timeout_seconds = 0.05
-    ctx = make_ctx(settings, now=NOW, macro=FakeMacro(macro_snapshot(), delay=2))
-    async with client(ctx) as c:
-        r = await c.get("/partials/overview/macro")
-        assert r.status_code == 200 and "宏观数据暂时取不到" in r.text and "还没取到" in r.text
-    empty = MacroSnapshot(at=NOW)
-    ctx = make_ctx(settings, now=NOW, macro=FakeMacro(empty))
-    async with client(ctx) as c:
-        assert "没有取到任何宏观指标" in (await c.get("/partials/overview/macro")).text
+    m = await overview_panels.macro_data(make_ctx(settings, now=NOW, macro=FakeMacro(macro_snapshot(), delay=2)))
+    assert m["state"] == "error" and "还没取到" in m["reason"]
+    m = await overview_panels.macro_data(make_ctx(settings, now=NOW, macro=FakeMacro(MacroSnapshot(at=NOW))))
+    assert m["state"] == "ok" and m["quotes"] == [] and m["fed"] is None
 
 
-# ───────── 今明日程 ─────────
+# ───────── 接下来一周的日程 ─────────
 
 
 def seed_events(st: Storage) -> None:
@@ -453,8 +574,14 @@ def seed_events(st: Storage) -> None:
               time_hint="盘后", confirmed=True, source="sec_144"),
         Event(kind="earnings", symbol="NVDA", day=date(2026, 10, 9), title="不在监控范围的公司", key="earnings:ZZZZ:2026Q4",
               confirmed=True, source="yfinance"),
-        Event(kind="custom", symbol="MU", day=date(2026, 10, 12), title="后天的日程", key="custom:1", confirmed=True,
+        Event(kind="custom", symbol="MU", day=date(2026, 10, 12), title="下周一的日程", key="custom:1", confirmed=True,
               source="config"),
+        Event(kind="custom", symbol="MU", day=date(2026, 10, 15), title="第七天的日程", key="custom:2", confirmed=True,
+              source="config"),
+        Event(kind="custom", symbol="MU", day=date(2026, 10, 16), title="一周以后的日程", key="custom:3", confirmed=True,
+              source="config"),
+        Event(kind="macro", symbol="BLS", day=date(2026, 10, 9), title="早上已经公布的数据", key="bls:1",
+              at=utc(2026, 10, 9, 12, 30), confirmed=True, source="bls"),
         # 美东 10-09 23:30 = 芝加哥 22:30，按本地日期是今天
         Event(kind="macro", symbol="KR", day=date(2026, 10, 10), title="韩国 10 月前 10 天出口", key="kr:1",
               at=utc(2026, 10, 10, 3, 30), confirmed=False, source="calendar_rules"),
@@ -464,55 +591,54 @@ def seed_events(st: Storage) -> None:
 
 
 @pytest.mark.parametrize("with_hub", [False, True])
-async def test_events_today_and_tomorrow(settings, with_hub):
+async def test_events_next_seven_days(settings, with_hub):
     st = Storage(":memory:")
     seed_events(st)
     st._exec("UPDATE events SET symbol = 'ZZZZ' WHERE key = 'earnings:ZZZZ:2026Q4'")
     hub = EventHub(settings, [], st) if with_hub else None
-    ctx = make_ctx(settings, storage=st, now=NOW, events=hub)
-    async with client(ctx) as c:
-        r = (await c.get("/partials/overview/events")).text
-    today, tomorrow = r.split("明天", 1)
-    assert "美光 2026 财年四季度业绩" in today and "15:05" in today and "CDT" in today and "财报" in today
-    assert 'href="https://investors.example/mu"' in today and 'rel="noopener noreferrer"' in today
-    assert "持仓" in today and "韩国 10 月前 10 天出口" in today and "22:30" in today and "韩国数据" in today
-    assert "FOMC 议息决议" in tomorrow and "美联储" in tomorrow and "全天" in tomorrow and "预计" in tomorrow
-    assert "javascript:" not in r
-    assert "董事拟减持" in tomorrow and "拟减持" in tomorrow and "盘后" in tomorrow
-    assert "不在监控范围" not in r and "后天的日程" not in r
-    assert today.index("美光") < today.index("韩国")  # 按时间排
+    ev = overview_panels.event_rows(make_ctx(settings, storage=st, now=NOW, events=hub))
+    assert ev["error"] is None
+    assert [(r.day_text, r.time_text, r.event.title) for r in ev["rows"]] == [
+        ("今天", "15:05", "美光 2026 财年四季度业绩"), ("今天", "22:30", "韩国 10 月前 10 天出口"),  # 美东 10-10，本地还是今天
+        ("明天", "全天", "FOMC 议息决议"), ("明天", "盘后", "董事拟减持 1 万股"),
+        ("周一 10-12", "全天", "下周一的日程"), ("周四 10-15", "全天", "第七天的日程")]  # 两个半小时前公布的、第八天的都不在
+    mu, kr, fomc, sale, *_ = ev["rows"]
+    assert mu.tz_text == "CDT" and mu.holding and not kr.holding and not fomc.holding and sale.holding
+    assert mu.event.confirmed and not fomc.event.confirmed
+    assert overview_panels.safe_url(mu.event.url) and overview_panels.safe_url(fomc.event.url) is None  # javascript: 不给链接
 
 
-# ───────── 今日异动 ─────────
-
-
-async def test_today_alerts_summary(settings):
+async def test_events_html(settings):
     st = Storage(":memory:")
-    st.record_alert(mk_alert("MU", NOW - timedelta(minutes=90), move=-3.2), "2026-10-09")
-    st.record_alert(mk_alert("MU", NOW - timedelta(minutes=20), direction=1, move=5.6), "2026-10-09")
-    st.record_alert(mk_alert("SKHY", NOW - timedelta(minutes=40), move=-2.0), "2026-10-09")
-    st.record_alert(mk_alert("SNDK", utc(2026, 10, 9, 4, 30)), "2026-10-08")  # 芝加哥 10-08 23:30：昨天
-    insert_raw_alert(st, symbol="SKHY", ts=(NOW - timedelta(minutes=5)).isoformat(), triggers_json="[]", move_pct=-6.5)
-    insert_raw_alert(st, symbol="basket:memory", ts=(NOW - timedelta(minutes=70)).isoformat(), triggers_json="oops",
-                     move_pct=None, direction=1)
+    seed_events(st)
+    st._exec("UPDATE events SET symbol = 'ZZZZ' WHERE key = 'earnings:ZZZZ:2026Q4'")
+    async with client(make_ctx(settings, storage=st, now=NOW)) as c:
+        html = (await c.get("/partials/overview/events")).text
+        assert html.strip() in (await c.get("/")).text  # 首屏直接带着
+        en = (await c.get("/partials/overview/events", headers={"Cookie": "tsen_lang=en"})).text
+    mu, kr, fomc, *_ = html.split('<li class="ev-row')[1:]
+    assert 'href="https://investors.example/mu" target="_blank" rel="noopener noreferrer"' in mu
+    assert "javascript:" not in html and "<a" not in fomc and "FOMC 议息决议" in fomc
+    assert "持仓</span>" in mu and "预计" not in mu and "预计</span>" in fomc and "持仓</span>" not in fomc
+    assert "is-same" not in mu and "is-same" in kr and '<span class="sr-only">今天</span>' in kr  # 同一天只写一次，读屏照读
+    assert "Today" in en and "Tomorrow" in en and "Mon 10-12" in en and "Holding" in en
+
+
+async def test_events_are_capped_and_survive_errors(settings):
+    st = Storage(":memory:")
+    for i in range(9):
+        st.upsert_event(Event(kind="custom", symbol="MU", day=date(2026, 10, 10 + i % 3), title=f"日程 {i}", key=f"custom:{i}",
+                              confirmed=True, source="config"), now=NOW)
     ctx = make_ctx(settings, storage=st, now=NOW)
-    async with client(ctx) as c:
-        r = (await c.get("/partials/overview/alerts")).text
-    assert "SNDK" not in r
-    assert 'href="/alerts?symbol=MU"' in r and "2 次" in r and "+5.6 个点" in r
-    assert "-6.5%" in r  # 旧记录：没有触发明细时用 move_pct
-    assert "存储芯片篮子" in r and "basket%3Amemory" in r
-    assert r.index("SKHY") < r.index("MU") < r.index("存储芯片篮子")  # 最近有异动的在上面
-    assert "10-09 · 3 只 · 共 5 次" in r  # 日期在片段里，随片段刷新
-    data = overview_panels.today_alerts(ctx)
-    assert data["total"] == 5 and data["day"] == "10-09"
+    rows = overview_panels.event_rows(ctx)["rows"]
+    assert len(rows) == overview_panels.EVENT_ROWS and [r.event.title for r in rows[:3]] == ["日程 0", "日程 3", "日程 6"]
 
+    class Broken:
+        def upcoming(self, *a):
+            raise RuntimeError("database is locked")
 
-def test_headline_move_prefers_rule_priority():
-    row = {"triggers_json": json.dumps([{"rule": "day", "direction": -1, "move_pct": -5.5, "anchor_pct": 1.0},
-                                        {"rule": "rapid", "direction": -1, "move_pct": -3.0}]), "move_pct": -9}
-    assert overview_panels.headline_move(row) == (-3.0, "%")
-    assert overview_panels.headline_move({"triggers_json": None, "move_pct": "x"}) == (None, "%")
+    ctx.events = Broken()
+    assert overview_panels.event_rows(ctx) == {"error": "database is locked", "rows": []}
 
 
 # ───────── 实时推送（SSE） ─────────
@@ -590,76 +716,6 @@ async def test_stream_rejects_foreign_host(settings):
     async with client(ctx) as c:
         r = await c.get("/api/stream", headers={"Host": "evil.example:8765"})
         assert r.status_code == 400
-
-
-
-# ───────── 宏观看板的小走势线（决策 21） ─────────
-
-
-def spark_store():
-    """最近 24 小时的 ^TNX（往上走）和 CL=F（往下走）分钟线；ES=F、KRW=X 库里没有。"""
-    import numpy as np
-    import pandas as pd
-
-    from tickersentinel.barstore import BarStore
-
-    st = BarStore(":memory:")
-    idx = pd.date_range(NOW - timedelta(hours=24), NOW, freq="1min", tz="UTC", inclusive="left")
-    st.upsert("^TNX", pd.DataFrame({"close": np.linspace(4.0, 4.2, len(idx))}, index=idx))
-    st.upsert("CL=F", pd.DataFrame({"close": np.linspace(80.0, 78.0, len(idx))}, index=idx))
-    return st
-
-
-async def test_macro_panel_sparklines_from_bar_store(settings):
-    ctx = make_ctx(settings, now=NOW, macro=FakeMacro(macro_snapshot()), bars=spark_store())
-    async with client(ctx) as c:
-        r = (await c.get("/partials/overview/macro")).text
-        page = (await c.get("/")).text
-    assert r.count('<svg class="spark') == 2
-    assert 'class="spark up"' not in r  # 走势线用中性色：线是 24 小时，旁边的涨跌是较昨收，方向可能相反
-    assert "<polyline points=" in r and 'stroke="currentColor"' in r
-    assert r.count('class="mq-spark"') == 4  # 每行都有这一列（没数据的行空着），列不会错位
-    assert r.count('href="/macro"') == 4 and "小走势线为各自最后一笔往前 24 小时" in r  # 每行都能点进 /macro
-    assert "美债10年" in r and "+3bp" in r  # 原来的内容照旧
-    assert 'href="/macro"' in page and "看趋势" in page and 'hx-trigger="load, every 60s"' in page
-
-
-async def test_macro_panel_treasury_curve_rows_align_with_the_others(settings):
-    """财政部收益率曲线和其他行用同一套列：每个期限一行，近 90 天日线走势线，较前日（bp）。"""
-    from datetime import date
-
-    from tickersentinel.timeutil import utcnow
-
-    st = spark_store()
-    today = utcnow().date()
-    st.upsert_curve((today - timedelta(days=i), {"2Y": 3.5 + i * 0.01, "10Y": 4.0, "30Y": 4.6}) for i in range(10, 0, -1))
-    ctx = make_ctx(settings, now=NOW, macro=FakeMacro(macro_snapshot()), bars=st)
-    async with client(ctx) as c:
-        r = (await c.get("/partials/overview/macro")).text
-    assert "美债2年" in r and "2s10s 利差" in r and "较前日" in r and "近 90 天" in r
-    assert "3.51%" in r and "-1bp" in r  # 最近一天 2Y = 3.51%，较前一天 −1bp
-    assert r.count('<col class="c-name">') >= 2  # 每组同一套列宽
-    assert isinstance(today, date)
-
-
-async def test_macro_panel_without_bar_store_has_no_spark_column(settings, monkeypatch):
-    ctx = make_ctx(settings, now=NOW, macro=FakeMacro(macro_snapshot()))
-    async with client(ctx) as c:
-        r = (await c.get("/partials/overview/macro")).text
-    assert "<svg" not in r and "小走势线" not in r  # 走势线那一列留空（各组上下对齐）
-    assert "美债10年" in r and 'href="/macro"' in r
-
-    # 读库出错：只是不画，看板照常
-    from tickersentinel.web import macro_data
-
-    def boom(*a, **k):
-        raise RuntimeError("database is locked")
-
-    monkeypatch.setattr(macro_data, "sparkline", boom)
-    ctx = make_ctx(settings, now=NOW, macro=FakeMacro(macro_snapshot()), bars=spark_store())
-    async with client(ctx) as c:
-        r = await c.get("/partials/overview/macro")
-    assert r.status_code == 200 and "<svg" not in r.text and "美债10年" in r.text
 
 
 async def test_stream_ends_when_server_starts_exiting(settings):

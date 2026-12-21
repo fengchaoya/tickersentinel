@@ -1,7 +1,7 @@
 """网页界面的中英文切换（只管网页上的文字；推送正文、简报、归因、事件标题这些内容是生成时的语言，不翻译）。
 
 - 当前语言放在 contextvar 里，每个请求由 LangMiddleware 定下：?lang= > cookie `tsen_lang` > 浏览器的 Accept-Language > 中文。
-  带 ?lang= 的请求顺便写 cookie（分享一个 /?lang=en 的链接就能直接看英文）。顶栏的“中 / EN”按钮写 cookie 再刷新页面（app.js）。
+  带 ?lang= 的请求顺便写 cookie（分享一个 /?lang=en 的链接就能直接看英文）。导航栏里的“中 / EN”按钮写 cookie 再刷新页面（app.js）。
 - 文案以中文原文为键：模板里 `{{ _("总览") }}`、Python 里 `t("总览")`；英文词表在 i18n_en.py。没有收进词表的原样返回，
   所以配置里的名字、数据源给的文字可以照样交给 `_()`：认得的翻，不认得的不动。带变量的用 str.format：`t("{n} 分钟前", n=3)`。
 - 前端脚本的文案在 static/js/i18n.en.js（只在英文时加载），用 `tsen.t("中文", {变量})`。
@@ -15,7 +15,7 @@ from typing import Any, Awaitable, Callable
 from urllib.parse import parse_qs
 
 from tickersentinel.config import BASKET_PREFIX, EXCHANGE_NAMES, NIGHT_PREFIX, is_pseudo, split_basket_code
-from tickersentinel.web.i18n_en import EN
+from tickersentinel.web.i18n_en import EN, EN_MANY, EN_ONE
 
 LANGS = ("zh", "en")
 DEFAULT = "zh"
@@ -43,13 +43,18 @@ def reset_lang(token: contextvars.Token) -> None:
 
 
 def t(msg: Any, /, **kw: Any) -> str:
-    """界面文案：英文时查词表（查不到原样），有变量时再 format。msg 不是字符串（None、数字）时原样转成字符串。"""
+    """界面文案：英文时查词表（查不到原样；n = 1 时先查单数的写法），有变量时再 format。msg 不是字符串（None、数字）时原样转成字符串。"""
     if msg is None:
         return ""
     s = str(msg)
     if _lang.get() == "en":
-        s = EN.get(s, s)
+        s = (EN_ONE.get(s) if kw.get("n") == 1 else None) or EN.get(s, s)
     return s.format(**kw) if kw else s
+
+
+def many(msg: str) -> str:
+    """导航、页面和列表的标题：英文有单独的复数写法时用它（“持仓” → Holdings；徽标上的“持仓”是 Holding），没有时同 t()。"""
+    return EN_MANY[msg] if _lang.get() == "en" and msg in EN_MANY else t(msg)
 
 
 def pick(zh: str, en: str) -> str:

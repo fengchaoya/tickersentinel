@@ -24,26 +24,28 @@ from tickersentinel.web import alerts_chart
 from tickersentinel.web.alerts_data import (
     LABELED,
     MAX_ROWS,
+    MAX_SYMBOLS,
     MAX_TEXT,
     RANGES,
     RULES,
     SEGMENTS,
-    CONFIDENCE_BADGES,
     Filters,
+    attribution_source,
     et_time,
+    facet_counts,
     filter_rows,
     group_by_day,
     nearby_events,
-    parse_attribution,
+    parse_fallback,
     parse_macro,
+    parse_ts,
     split_bar,
-    summarize,
-    symbol_options,
+    symbol_counts,
     to_csv,
     to_view,
 )
 from tickersentinel.web import i18n
-from tickersentinel.web.common import render
+from tickersentinel.web.common import facet, render, ui_display
 from tickersentinel.web.i18n import t
 from tickersentinel.web.context import WebContext
 
@@ -68,6 +70,17 @@ def _id(raw: str) -> int:
     return int(raw)
 
 
+def _row_extras(v: dict, row: dict, by_id: dict[int, dict], settings) -> dict:
+    """列表的一行另外要的：跟帖挂在哪一条下面（时刻；源头是另一只时带上代码——多半是同板块先动的那只），没用上大模型时的说明（归因原文的第一行不是结论）。"""
+    if v["same_wave_as"] and v["same_wave_as"] != v["id"]:
+        lead = by_id.get(v["same_wave_as"])
+        v["lead"] = {"id": v["same_wave_as"], "ts": parse_ts(lead.get("ts")) if lead else None, "missing": lead is None,
+                     "other": ui_display(settings.universe, lead["symbol"]) if lead and lead.get("symbol") not in (None, v["symbol"]) else ""}
+    elif not v["driver"]:
+        v["fallback"] = parse_fallback(row.get("attribution_text"))
+    return v
+
+
 @router.get("/alerts")
 async def page(request: Request):
     ctx = _ctx(request)
@@ -75,17 +88,25 @@ async def page(request: Request):
     f = Filters.parse(request.query_params)
     now = ctx.clock()
     rows = ctx.storage.alert_rows()
-    picked = filter_rows(rows, f, now, s.tz)
+    picked, counts = facet_counts(rows, f, now, s.tz)
     picked.reverse()  # 新的在前
-    shown = picked[:MAX_ROWS]
-    views = [to_view(r, s) for r in shown]
-    for v in views:
-        v["bar"] = split_bar(v)
+    by_id = {r["id"]: r for r in rows}
+    views = [_row_extras(to_view(r, s), r, by_id, s) for r in picked[:MAX_ROWS]]
+    groups = group_by_day(views, s.tz, now)
+    if len(picked) > MAX_ROWS and (day := groups[-1]["day"]) is not None:  # 最后一天只显示了一部分：条数按全部的写
+        groups[-1]["n"] = sum(1 for r in picked if (ts := parse_ts(r.get("ts"))) is not None and ts.astimezone(s.tz).date() == day)
+    symbols, names = symbol_counts(counts["symbol"], s)
+    facets = [facet(title, f, key, opts, "/alerts", **kw) for title, key, opts, kw in (
+        (t("代码"), "symbol", symbols, {"hints": names, "limit": MAX_SYMBOLS}),
+        (t("时段"), "seg", [(k, t(n), counts["seg"][k]) for k, n in SEGMENTS if k in counts["seg"]], {}),
+        (t("规则"), "rule", [(k, t(n), counts["rule"][k]) for k, n in RULES if k in counts["rule"]], {}),
+        (t("标注"), "labeled", [(k, t(n), counts["labeled"][k]) for k, n in LABELED if k in counts["labeled"]], {}))]
     return render(
         request, "alerts/index.html", nav="alerts",
-        f=f, ranges=RANGES, segments=SEGMENTS, rules=RULES, labeled_opts=LABELED,
-        symbols=symbol_options(rows, s, f.symbol), summary=summarize(picked, s), groups=group_by_day(views, s.tz),
-        truncated=len(picked) > MAX_ROWS, max_rows=MAX_ROWS, total_all=len(rows),
+        f=f, ranges=RANGES, facets=[x for x in facets if x],
+        clear_href="/alerts" + f.query(symbol="", seg="", rule="", labeled="") if f.active else "",
+        total=len(picked), up=sum((r.get("direction") or 0) > 0 for r in picked), down=sum((r.get("direction") or 0) < 0 for r in picked),
+        groups=groups, truncated=len(picked) > MAX_ROWS, max_rows=MAX_ROWS, total_all=len(rows),
         csv_href="/alerts.csv" + f.query(),
     )
 
@@ -132,23 +153,22 @@ async def detail(request: Request, alert_id: str):
     if row is None:
         raise HTTPException(404, t("这条异动不存在"))
     v = to_view(row, s)
+    v["bar"] = split_bar(v)
     rows = ctx.storage.alert_rows()
     prev, nxt, follows = _neighbors(rows, alert_id)
-    attr = parse_attribution(row)
+    src, attr, lead_id = attribution_source(ctx.storage, row)  # 跟帖自己没有归因，直接列出源头那一条的原因
     lead = None
-    if attr["same_wave_as"] is not None:
-        lead_row = ctx.storage.alert_row(attr["same_wave_as"])
-        lead = to_view(lead_row, s) if lead_row else {"id": attr["same_wave_as"], "missing": True}
-        if lead_row:
-            lead["lead_summary"] = ctx.storage.attribution_summary(attr["same_wave_as"])
+    if lead_id is not None:
+        lead = to_view(src, s) if src is not row else {"id": lead_id, "missing": True}
     before, ahead = nearby_events(ctx, v["alert"]) if v.get("alert") is not None else ([], [])
     moves = await macro_moves(ctx, v.get("alert"), v.get("ts"))
     return render(
         request, "alerts/detail.html", nav="alerts",
-        v=v, attr=attr, lead=lead, follows=[to_view(r, s) for r in follows],
+        v=v, attr=attr, fallback=None if attr["structured"] else parse_fallback(attr["text"]), lead=lead,
+        follows=[to_view(r, s) for r in follows],
         prev=to_view(prev, s) if prev else None, next=to_view(nxt, s) if nxt else None,
         macro=parse_macro(row.get("macro_json"), s), events_before=before, events_ahead=ahead,
-        et_time=et_time(v["ts"]) if v.get("ts") else "", conf_badges=CONFIDENCE_BADGES, max_text=MAX_TEXT,
+        et_time=et_time(v["ts"]) if v.get("ts") else "", max_text=MAX_TEXT,
         has_prices=ctx.prices is not None or ctx.bars is not None, moves=moves, alert_id=alert_id,
         recent=v.get("ts") is not None and (ctx.clock() - v["ts"]).total_seconds() < 600,
     )

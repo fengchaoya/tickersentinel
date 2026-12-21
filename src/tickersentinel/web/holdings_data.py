@@ -298,7 +298,7 @@ async def lookup(settings: Settings, symbol: str, timeout: float = LOOKUP_TIMEOU
     already = "holding" if sym in u.symbols else ("watch" if u.find(sym) is not None else None)
     out: dict[str, Any] = {"symbol": sym, "name": None, "exchange": None, "quote_type": None, "class": cls,
                            "class_label": _class_label(cls), "found": False, "supported": True, "reason": None,
-                           "already": already, "can_add": False, "theme_hint": None}
+                           "already": already, "can_add": False, "theme_hint": None, "new_listing": None}
     if (why := symbol_problem(sym)) is not None:
         out.update(supported=False, reason=why)
         return out
@@ -323,6 +323,11 @@ async def lookup(settings: Settings, symbol: str, timeout: float = LOOKUP_TIMEOU
                          else i18n.t("{s} 现在是主题的夜间信号：添加后它也是持仓", s=sym))
     if cls != "us_equity":
         out["theme_hint"] = i18n.t("不是美股：只按类别默认的警报标准盯盘，不做板块拆分，找联动也只是核对名字和类别")
+    elif (new := discover.listing_progress(p.first_trade)) is not None:  # 刚上市：找联动打不了分，页面直接选“直接添加”
+        days, ready = new
+        out["new_listing"] = {"first_trade": p.first_trade.isoformat(), "days": days, "ready": ready.isoformat(),
+                              "text": i18n.t("{d} 才上市，有 {n} 个交易日的日线；打分要 60 个以上，大约 {r} 以后才能找联动",
+                                             d=p.first_trade.isoformat(), n=days, r=ready.isoformat())}
     out["can_add"] = True
     return out
 
@@ -362,6 +367,8 @@ async def simple_proposal(settings: Settings, symbol: str, prices: "PriceSource 
     prop.benchmark = th.benchmark
     prop.queries = {"en": [short_name(name)]}
     notes = ["直接添加：没有找联动（同业、板块基准、夜间信号）；以后可以删掉再用“找联动”重新加"]
+    if cls == "us_equity" and discover.listing_progress(names[sym].first_trade) is not None:
+        notes = [discover.NEW_LISTING_NOTE]
     sigma = None
     if prices is not None:
         try:
@@ -371,7 +378,7 @@ async def simple_proposal(settings: Settings, symbol: str, prices: "PriceSource 
         except Exception:  # 取不到日线：照用类别默认
             log.info("直接添加 %s：日线没取到", sym, exc_info=True)
     if sigma is None:
-        notes.append("没有足够的日线算日波动，警报标准用类别默认")
+        notes.append(discover.DEFAULT_ALERT_NOTE)
     prop.sigma_pct = sigma
     d_rapid, d_day, ref = discover.class_rules(settings, cls)
     prop.rapid = discover.suggest_rapid(sigma, d_rapid, ref)

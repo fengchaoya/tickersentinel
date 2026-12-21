@@ -230,6 +230,12 @@ struct NativeBridgeTests {
         #expect(NativeBridge.parse(["id": "a_B-9", "action": "openDataFolder", "payload": ["sub": "config", "n": 1]])
                 == NativeRequest(id: "a_B-9", action: .openDataFolder, payload: ["sub": "config"]))
         #expect(NativeBridge.parse(["id": "x", "action": "chooseFolder"])?.action == .chooseFolder)
+        #expect(NativeBridge.parse(["id": "x", "action": "dragWindow", "payload": NSNull()])?.action == .dragWindow)
+        #expect(NativeBridge.parse(["id": "x", "action": "syncWindow", "payload": ["theme": "dark"]])?.payload == ["theme": "dark"])
+        let menu = NativeBridge.parse(["id": "x", "action": "showMenu", "payload": ["left": "12.5", "top": "700"]])
+        #expect(menu == NativeRequest(id: "x", action: .showMenu, payload: ["left": "12.5", "top": "700"]))
+        // 停止盯盘不开给网页：只能由用户在弹出的原生菜单里点
+        #expect(NativeBridge.parse(["id": "x", "action": "stop"]) == nil)
     }
 
     @Test func rejectsMalformedBodies() {
@@ -390,5 +396,22 @@ struct ServiceWebHoldTests {
         h.cancel()
         #expect(!h.isActive)
         #expect(h == ServiceWebHold())
+    }
+}
+
+@Suite struct WindowChromeTests {
+    @Test func scriptSetsVariables() {
+        let s = WindowChrome(height: 27.5, width: 78).script
+        #expect(s.contains(#"h.dataset.chrome = "inline""#))
+        #expect(s.contains(#""--titlebar-h", "28px""#))
+        #expect(s.contains(#""--titlebar-w", "78px""#))
+    }
+
+    @Test func noTitlebarNeedsNoRoom() {
+        // 全屏、或者上面有原生提示条：高度 0，宽度也不用让
+        #expect(WindowChrome(height: 0, width: 78) == WindowChrome())
+        #expect(WindowChrome(height: -3, width: 78) == WindowChrome())
+        #expect(WindowChrome(height: .nan, width: .infinity) == WindowChrome())
+        #expect(WindowChrome(height: 28, width: -1).width == 0)
     }
 }

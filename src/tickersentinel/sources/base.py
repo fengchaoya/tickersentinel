@@ -25,6 +25,11 @@ class SourceError(RuntimeError):
         self.status = status
 
 
+class SourceUnavailable(SourceError):
+    """连不上数据源：网络层面的错误（DNS 解析、连接、超时……）或重试完仍是 429 / 5xx。同一个数据源接下来的请求多半也一样，
+    调用方可以据此暂停一会儿再试（Hyperliquid 的熔断，sources/prices_overnight.py）。是 SourceError 的子类，原来的处理不受影响。"""
+
+
 class NoDataError(SourceError):
     """请求本身没出错，但这段时间一根 K 线都没有（休市、周末）——也可能是 Yahoo 静默失败，分不出来。
     是 SourceError 的子类：原来按 SourceError 处理的地方不受影响；分钟线采集（jobs/collect.py）据此不算失败。"""
@@ -101,6 +106,11 @@ class EventSource(ABC):
     scope_from: str | None = None
     # 每次成功都返回窗口内的完整清单（宏观官方日程、按规则推算）：本轮没报告的未来宏观事件由 EventHub 从库里删掉（对账）
     authoritative: bool = False
+    # 日期要跟着财报算的来源（招股书里“财报后第 N 天”解禁）：EventHub 等其余来源入库之后再收集它，
+    # 并把这些代码在库里的财报放进 earnings（代码 → 财报事件）
+    after_earnings: bool = False
+    sparse: bool = False  # 平时一条都没有才是常态（解禁、指数调整）：体检时 0 条不算警告
+    earnings: dict[str, list[Event]] = {}
 
     def complete(self) -> bool:
         """上一次 collect 返回的是不是完整清单；部分失败（例如美联储 calendar.json 没取到）时为 False，这一轮不对账。"""

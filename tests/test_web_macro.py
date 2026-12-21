@@ -15,6 +15,7 @@ from tickersentinel.market_calendar import MarketCalendar  # noqa: E402
 from tickersentinel.models import Alert, Trigger  # noqa: E402
 from tickersentinel.storage import Storage  # noqa: E402
 from tickersentinel.timeutil import UTC  # noqa: E402
+from tickersentinel.web import i18n  # noqa: E402
 from tickersentinel.web import macro_data as md  # noqa: E402
 from tickersentinel.web.alerts_chart import shift  # noqa: E402
 
@@ -95,7 +96,7 @@ def test_series_payload_changes_relative_to_window_start(settings):
     assert pts[0][0] == shift(start, settings.tz) and pts[0][1] == pytest.approx(102.0)  # 小图画实际值
     assert items["wti"]["base"] == pytest.approx(100.0) and items["us10y"]["base"] == pytest.approx(4.0)
     assert p["step_minutes"] == 1 and p["data_until"].startswith("2026-10-28T17:59")
-    assert [g["name"] for g in p["groups"]][:2] == ["利率", "大宗商品"]
+    assert [g["name"] for g in p["groups"]][:3] == ["持仓", "大宗商品", "利率"]
 
 
 def test_downsample_keeps_last_in_bucket_and_skips_gaps():
@@ -194,17 +195,13 @@ def test_movers_without_history_have_no_z_and_sort_last(settings):
     assert [i["key"] for i in items] == ["wti", "gold"]  # 没有 z 时按变化的绝对值
 
 
-def test_curve_payload_and_sparkline():
+def test_curve_payload():
     st = BarStore(":memory:")
     st.upsert_curve([(date(2026, 10, 27), {"2Y": 3.6, "10Y": 4.1}), (date(2026, 10, 28), {"2Y": 3.5, "10Y": 4.1})])
     c = md.curve_payload(st, date(2026, 10, 1))
     assert c["days"] == ["2026-10-27", "2026-10-28"]
     assert c["series"]["2s10s"] == [["2026-10-27", 50.0], ["2026-10-28", 60.0]]
     assert md.curve_payload(BarStore(":memory:"), date(2026, 1, 1)) == {"days": [], "series": {}}
-    seeded = seeded_store()
-    sp = md.sparkline(seeded, "CL=F", NOW)
-    assert sp is not None and len(sp["points"].split()) <= 66 and sp["width"] == 64
-    assert md.sparkline(seeded, "NOPE", NOW) is None
 
 
 def _alert(ts):
@@ -256,7 +253,11 @@ async def test_api_refresh_requires_token_and_collector(settings):
     ctx = make_ctx(settings, now=NOW, bars=BarStore(":memory:"), collector=FakeCollector())
     async with client(ctx) as c:
         r = await c.post("/api/bars/refresh", headers=write_headers(ctx))
-        assert r.status_code == 200 and r.json()["rows"] == 42 and FakeCollector.calls == 1
+        assert r.status_code == 200 and r.json()["rows"] == 42 and FakeCollector.calls == 1 and r.json()["error"] == ""
+        # 这一轮有没取到的（collect 不抛、只记进状态）：带给页面（原来只说“补抓完成”，2026-12-17 夜盘连不上时看不出来）
+        FakeCollector.status_json = lambda self: {"failures": 1, "backfilling": 0, "last_error": "夜盘取数失败（MU）：连不上"}
+        r = await c.post("/api/bars/refresh", headers=write_headers(ctx))
+        assert r.json()["error"] == "夜盘取数失败（MU）：连不上"
     ctx = make_ctx(settings, now=NOW, bars=BarStore(":memory:"), collector=FakeCollector(), mode="preview")
     async with client(ctx) as c:
         assert (await c.post("/api/bars/refresh", headers=write_headers(ctx))).status_code == 409
@@ -290,6 +291,8 @@ async def test_macro_page_renders_skeleton_and_nav(settings):
         # 自定义起止（本地时间，不带时区）
         r = await c.get("/macro", params={"start": "2026-10-28T09:00", "end": "2026-10-28T12:00"})
         assert r.status_code == 200 and "start=2026-10-28T09%3A00" in r.text
+        # “自定义”按钮高亮、弹出框默认收起（不盖住“谁动了”），点外面 / Esc 由 app.js 收起
+        assert '<details class="mc-cus on" data-pop>' in r.text and 'data-no-drag' in r.text
 
 
 async def test_macro_page_bad_params_do_not_500(settings):
@@ -389,6 +392,69 @@ async def test_api_series_on_weekend_shows_friday_and_live_shows_now(settings):
     assert "回到最近收盘" in live_page and "window=1m&amp;live=1" in live_page  # 切窗口时保留“截到现在”
 
 
+# 周日晚开盘以后：按交易时间往回数（2026-12-20 作者：周末那段不算，接上周五收盘前的）
+FRI2 = datetime(2026, 10, 23, 21, 0, tzinfo=UTC)  # 周五 16:00 CDT：期货最后一根 20:59
+SUN2 = datetime(2026, 10, 25, 22, 0, tzinfo=UTC)  # 周日 17:00 CDT：期货开盘
+SUN2_NOW = datetime(2026, 10, 26, 0, 10, tzinfo=UTC)  # 周日 19:10 CDT
+
+
+def reopened_store() -> BarStore:
+    st = BarStore(":memory:")
+    for i, (sym, base) in enumerate((("ES=F", 7600.0), ("CL=F", 100.0))):
+        st.upsert(sym, walk(FRI2 - timedelta(days=8), FRI2, base, 0.0003, 30 + i))
+        st.upsert(sym, walk(SUN2, SUN2_NOW, base, 0.0003, 40 + i))
+    st.upsert("BTC-USD", walk(FRI2 - timedelta(days=8), SUN2_NOW, 77000.0, 0.0004, 50))
+    return st
+
+
+def test_count_back_skips_closures():
+    h = timedelta(hours=1)
+    closed = [(FRI2, SUN2)]
+    assert md.count_back(SUN2_NOW, 24 * h, closed) == FRI2 - (24 * h - (SUN2_NOW - SUN2))  # 周日这 2 小时 10 分 + 周五往前
+    assert md.count_back(SUN2_NOW, 24 * h, []) == SUN2_NOW - 24 * h
+    assert md.count_back(SUN2_NOW, timedelta(minutes=30), closed) == SUN2_NOW - timedelta(minutes=30)  # 没跨到休市
+    assert md.count_back(SUN2 + h, 24 * h, closed) == FRI2 - 23 * h
+    assert md.count_back(SUN2 - h, 24 * h, closed) == FRI2 - 24 * h  # 终点落在休市里：从休市开始前数
+    two = [(FRI2 - timedelta(days=7), SUN2 - timedelta(days=7)), (FRI2, SUN2)]
+    assert md.count_back(SUN2_NOW, timedelta(days=6), two) == md.count_back(SUN2_NOW, timedelta(days=6), two[1:]) - (SUN2 - FRI2)
+    assert md.count_back(SUN2_NOW, timedelta(days=5), two) == md.count_back(SUN2_NOW, timedelta(days=5), two[1:])  # 没数到上个周末
+
+
+def test_closed_spans_ignore_bitcoin_and_the_edges(settings):
+    st = reopened_store()
+    spans = md.closed_spans(st, settings, FRI2 - timedelta(days=10), SUN2_NOW)
+    assert spans == [(FRI2, SUN2)]  # 比特币周末照常交易，不算开盘；库里最早一根之前不算休市
+    assert md.closed_spans(BarStore(":memory:"), settings, FRI2, SUN2_NOW) == []
+
+
+async def test_sunday_evening_window_continues_friday(settings):
+    ctx = make_ctx(settings, now=SUN2_NOW, bars=reopened_store())
+    want = FRI2 - (timedelta(hours=24) - (SUN2_NOW - SUN2))
+    async with client(ctx) as c:
+        d = (await c.get("/api/macro/series?window=24h")).json()
+        mv = (await c.get("/api/macro/movers?window=24h")).json()
+        five = (await c.get("/api/macro/series?window=5d")).json()
+        live = (await c.get("/api/macro/series?window=24h&live=1")).json()
+        today = (await c.get("/api/macro/series?window=today")).json()
+        page = (await c.get("/macro?window=24h")).text
+        live_page = (await c.get("/macro?window=24h&live=1")).text
+    assert (d["start"], d["end"], d["anchored"]) == (want.isoformat(), SUN2_NOW.isoformat(), None)
+    assert mv["start"] == want.isoformat()
+    assert d["step_minutes"] == md.step_minutes(SUN2_NOW - timedelta(hours=24), SUN2_NOW) == 5  # 点距和平日的 24 小时一样
+    items = {i["key"]: i for g in d["groups"] for i in g["items"]}
+    pts = items["wti"]["points"]
+    assert pts and pts[0][0] < shift(FRI2, settings.tz) < shift(SUN2, settings.tz) <= pts[-1][0]  # 周五那截 + 周日这截
+    assert five["start"] == (FRI2 - (timedelta(days=5) - (SUN2_NOW - SUN2))).isoformat()
+    assert live["start"] == (SUN2_NOW - timedelta(hours=24)).isoformat()  # 截到现在：照钟表，看周末里比特币怎么动
+    assert today["start"] > FRI2.isoformat()  # “今天”按日历
+    assert "跳过了休市" in page and "10-23 16:00 – 10-25 17:00" in page and "不算除比特币外都没有行情" in page
+    assert "跳过了休市" not in live_page
+
+
+def test_holdings_carry_their_currency(settings):
+    assert (md.currency("000660.KS"), md.currency("7203.T"), md.currency("MU")) == ("₩", "¥", "$")
+
+
 def tsy_store(*, days: int = 4) -> tuple[BarStore, datetime]:
     """ZN=F 全天都有；^TNX 只有美东 08:20–15:00，按 −0.14 × Δln 期货价（%）走（≈ −14bp / 1%）。"""
     end = datetime(2026, 10, 30, 21, 0, tzinfo=UTC)
@@ -456,15 +522,6 @@ def test_series_payload_fill_and_movers_with_proxy(settings):
     assert mv["us10y"]["proxy"] == "ZN=F" and mv["us10y"]["z"] is not None
 
 
-def test_sparkline_ends_at_symbols_last_bar_and_uses_proxy():
-    st = weekend_store()
-    assert md.sparkline(st, "CL=F", SAT) is not None  # 周六：画周五收盘前 24 小时，不是空的
-    assert md.sparkline(st, "CL=F", SAT + timedelta(days=8)) is None  # 太旧不画
-    ts, end = tsy_store()
-    assert md.sparkline(ts, "^TNX", end) is not None
-    assert md.sparkline(ts, "^TNX", end, proxy="ZN=F") is not None
-
-
 def test_session_only_series_are_marked_compress(settings):
     """VIX（美东 03:15–16:15）只在交易时段有数据 → compress；期货几乎 24 小时 → 不拼接；收益率有期货补夜间 → 不拼接。"""
     end = datetime(2026, 10, 30, 20, 0, tzinfo=UTC)
@@ -515,7 +572,14 @@ def test_holdings_group_in_series_and_movers(settings):
     assert mu["holding"] and mu["group"] == "持仓" and mu["points"] and mu["sigma_day"] and mu["sigma_day"] > 0
     assert items["hold.SNDK"]["points"] == []  # 库里没有：照样列出来
     assert items["wti"]["sigma_day"] > 0 and items["us10y"]["sigma_day"] > 0  # 对比图“几倍日波动”的分母
-    assert [g["name"] for g in d["groups"]][-1] == "持仓"
+    names = [g["name"] for g in d["groups"]]
+    assert names[:2] == ["持仓", "大宗商品"] and names[2:] == [g for g in dict.fromkeys(i.group for i in inds) if g not in names[:2]]
+    tok = i18n.set_lang("en")  # 分组名翻译后照样认得
+    try:
+        en = md.series_payload(st, settings, None, NOW - timedelta(hours=24), NOW)
+    finally:
+        i18n.reset_lang(tok)
+    assert [g["name"] for g in en["groups"]][:2] == ["Holding", "Commodities"]
     mv = {i["key"]: i for i in md.movers(st, settings, None, NOW - timedelta(hours=1), NOW)["items"]}
     assert mv["hold.MU"]["holding"] and not mv["wti"]["holding"]
 

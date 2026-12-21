@@ -26,8 +26,9 @@
 
 顺带：财政部收益率曲线每 12 小时刷新一次（全年逐日，画日线）；设了 keep_minute_days 时，超过它的 1 分钟线每天压一次成 5 分钟线（默认不压）；
 每 30 分钟查一次最近几个美股交易日有没有还没用 Alpaca SIP 修过成交量的（jobs/sip_repair.py，要 Alpaca key）。
-失败记日志和状态（App 写进心跳，网页顶栏小标悬停能看到）；连续失败 bars.alert_after_failures 轮推一条提醒（App.collect_bars），
-每段连续失败只推一次。分钟线库只服务网页，盯盘自己取数，不受影响。
+失败记日志和状态（App 写进心跳，网页导航栏里的小标悬停能看到）；连续失败 bars.alert_after_failures 轮推一条提醒（App.collect_bars），
+每段连续失败只推一次。分钟线库只服务网页；盯盘自己取数，但数据源是共用的（夜盘的 Hyperliquid 是同一个实例，
+熔断也共用），数据源本身连不上时两边都受影响，盘中检测另有自己的提醒。
 """
 
 from __future__ import annotations

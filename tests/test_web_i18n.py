@@ -22,7 +22,7 @@ from tickersentinel.events.hub import LAST_REFRESH_KEY, EventHub  # noqa: E402
 from tickersentinel.models import Event, Message, Trigger, earnings_key  # noqa: E402
 from tickersentinel.storage import Storage  # noqa: E402
 from tickersentinel.web import alert_text, i18n  # noqa: E402
-from tickersentinel.web.i18n_en import EN  # noqa: E402
+from tickersentinel.web.i18n_en import EN, EN_MANY, EN_ONE  # noqa: E402
 
 from conftest import TARGET_DAY, at, utc  # noqa: E402
 from test_web_alerts import MACRO, _alert, _rapid  # noqa: E402
@@ -100,15 +100,26 @@ def test_templates_route_all_chinese_through_the_catalog():
     for p in sorted((WEB / "templates").rglob("*.html")):
         text = re.sub(r"\{#.*?#\}", "", p.read_text(encoding="utf-8"), flags=re.S)
         text = re.sub(r"^\s*//.*$", "", text, flags=re.M)  # 内联脚本里的注释
-        keys = _literals(text, r"(?<![\w.])_h?")
+        keys = _literals(text, r"(?<![\w.])_(?:h|many)?")
         missing += [f"{p.name}: {k}" for k in keys if CJK.search(k) and k not in EN]
-        rest = re.sub(r"(?<![\w.])_h?\(\s*(['\"])(?:(?!\1)[^\\]|\\.)*\1", "", text)
+        rest = re.sub(r"(?<![\w.])_(?:h|many)?\(\s*(['\"])(?:(?!\1)[^\\]|\\.)*\1", "", text)
         for k in LANG_BUTTON:
             rest = rest.replace(f"'{k}'", "")
         loose += [f"{p.relative_to(WEB)}:{i}: {ln.strip()[:120]}" for i, ln in enumerate(rest.splitlines(), 1)
                   if CJK.search(ln)]
     assert not missing, "词表里没有：\n" + "\n".join(missing)
     assert not loose, "模板里没包 _() 的中文：\n" + "\n".join(loose)
+
+
+def test_plural_headings_are_separate_from_badges():
+    """导航、标题上的“持仓”指整页（Holdings），徽标上的指一只（Holding）。"""
+    assert set(EN_MANY) <= set(EN)
+    assert i18n.many("持仓") == "持仓"
+    tok = i18n.set_lang("en")
+    try:
+        assert (i18n.many("持仓"), i18n.t("持仓"), i18n.many("设置")) == ("Holdings", "Holding", "Settings")
+    finally:
+        i18n.reset_lang(tok)
 
 
 def test_python_ui_strings_are_in_the_catalog():
@@ -140,7 +151,7 @@ def test_scripts_wrap_all_chinese_and_the_catalog_has_it():
     assert not missing, "i18n.en.js 里没有：\n" + "\n".join(missing)
 
 
-@pytest.mark.parametrize("name, cat", [("i18n_en.py", EN), ("i18n.en.js", None)])
+@pytest.mark.parametrize("name, cat", [("i18n_en.py", EN), ("i18n_en.py EN_ONE", EN_ONE), ("i18n.en.js", None)])
 def test_translations_are_english_and_keep_placeholders(name, cat):
     cat = cat if cat is not None else _js_catalog()
     bad = []
@@ -175,7 +186,8 @@ def test_t_formats_and_falls_back_to_the_original():
     tok = i18n.set_lang("en")
     try:
         assert i18n.t("总览") == "Overview"
-        assert i18n.t("{n} 条", n=3) == "3 alerts"
+        assert i18n.t("{n} 条", n=3) == "3 alerts" and i18n.t("{n} 条", n=1) == "1 alert"
+        assert i18n.t("{n} 条异动", n=0) == "0 alerts" and i18n.t("{n} 条异动", n=1) == "1 alert"
         assert i18n.t("配置里自己写的名字") == "配置里自己写的名字"  # 词表里没有：原样
         assert i18n.t(None) == ""
     finally:
@@ -261,7 +273,7 @@ def _visible(html: str) -> str:
 async def test_english_pages_have_no_chinese(settings, calendar):
     st, ids = _english_only_data(calendar)
     ctx = make_ctx(settings, storage=st, calendar=calendar, events=EventHub(settings, [], st), now=NOW)
-    pages = ["/", "/partials/overview/feed", "/partials/overview/events", "/partials/overview/alerts",
+    pages = ["/", "/partials/overview/feed", "/partials/overview/events", "/partials/overview/holdings",
              "/partials/overview/macro", "/partials/chat", "/partials/status-dot",
              "/alerts", "/alerts?range=all", f"/alerts/{ids['mu']}", f"/alerts/{ids['sndk']}", "/alerts/99999",
              "/briefs", "/calendar", "/calendar?view=list&days=30", "/calendar?month=2026-11",
@@ -280,9 +292,9 @@ async def test_english_pages_have_no_chinese(settings, calendar):
             for m in CJK.finditer(text):
                 bad.append(f"{url} [{r.status_code}]: …{text[max(0, m.start() - 60):m.end() + 40]!r}…")
                 break
-        for url in [f"/api/alerts/{ids['mu']}/bars", "/api/events"]:
+        for url in [f"/api/alerts/{ids['mu']}/bars", "/api/overview/chart?symbol=MU", "/api/events"]:
             r = await c.get(url, headers={"Cookie": "tsen_lang=en"})
-            if url.startswith("/api/alerts"):
+            if url.startswith(("/api/alerts", "/api/overview")):
                 assert CJK.search(r.json()["reason"]) is None, r.json()["reason"]
     assert not bad, "英文页面上还有中文：\n" + "\n".join(bad)
 
@@ -292,11 +304,11 @@ async def test_chinese_stays_the_default(settings, calendar):
     ctx = make_ctx(settings, storage=st, calendar=calendar, events=EventHub(settings, [], st), now=NOW)
     async with client(ctx) as c:
         r = await c.get(f"/alerts/{ids['mu']}")
-        assert "归因" in r.text and "主导：板块" in r.text and "分钟内从高点回落" in r.text
+        assert "归因" in r.text and "主导 <b>板块</b>" in r.text and "分钟内从高点回落" in r.text
         r = await c.get("/briefs")
         assert "盘前简报 · " in r.text and "周五" in r.text
         r = await c.get(f"/alerts/{ids['mu']}", headers={"Cookie": "tsen_lang=en"})
-        assert "Driver: Sector" in r.text and "Pullback of 3.2 pts from the high in 20 min" in r.text
+        assert "Driver <b>Sector</b>" in r.text and "Pullback of 3.2 pts from the high in 20 min" in r.text
         r = await c.get("/briefs", headers={"Cookie": "tsen_lang=en"})
         assert "Pre-market brief · " in r.text and " Fri" in r.text
 
@@ -377,6 +389,9 @@ def test_month_and_relative_labels(settings):
      "Micron insider planned sale: Sumit Sadana (officer) 14,000 shares (~$11.4M)"),
     ("美光 内部人拟减持：Deboer Scott J（高管）约 2.9 万股（约 $2,605 万）",
      "Micron insider planned sale: Deboer Scott J (officer) ~29,000 shares (~$26.1M)"),
+    ("美光 内部人拟减持：Deboer Scott J（董事兼高管）约 5.7 万股（约 $4,605 万）",
+     "Micron insider planned sale: Deboer Scott J (director, officer) ~57,000 shares (~$46.0M)"),
+    ("美光 内部人拟减持：Doe J（持股 10% 以上股东、其他关联人）3,500 股", "Micron insider planned sale: Doe J (10% owner, other affiliate) 3,500 shares"),
     ("美国 CPI（11 月）", "US CPI (Nov)"),
     ("美国非农就业与失业率（11 月）", "US Nonfarm payrolls & unemployment (Nov)"),
     ("美国 GDP（2026 年三季度修正值）", "US GDP (Q3 2026, second estimate)"),
@@ -390,6 +405,19 @@ def test_month_and_relative_labels(settings):
     ("美股休市（圣诞节）", "US market closed (Christmas)"),
     ("美股提前收盘（美东 13:00 收盘，盘后交易也提前结束）", "US early close (13:00 ET; after-hours also ends early)"),
     ("韩国 12 月前 20 天出口（关税厅）", "Korea exports, first 20 days of Dec (KCS)"),
+    ("美光 解禁：最多约 3.03 亿股", "Micron lock-up release: up to ~303M shares"),
+    ("美光 解禁（有条件）：最多约 96.31 万股", "Micron lock-up release (conditional): up to ~963,100 shares"),
+    ("美光 解禁：其余全部锁定股份", "Micron lock-up release: all remaining locked-up shares"),
+    ("美光 锁定期到期（180 天）", "Micron lock-up expires (180 days)"),
+    ("美光 解禁安排：共 23 批，16 批要等财报日确定", "Micron lock-up schedule: 23 tranches, 16 awaiting earnings dates"),
+    ("美光 解禁安排：招股书里没有解析出来，请打开原文核对",
+     "Micron lock-up schedule: could not be parsed, please check the prospectus"),
+    ("美光 从标普中盘 400 调入标普 500", "Micron moves from the S&P MidCap 400 to the S&P 500"),
+    ("美光 纳入纳斯达克 100", "Micron joins the Nasdaq-100"),
+    ("美光 被移出罗素 1000", "Micron removed from the Russell 1000"),
+    ("标普指数季度调仓、纳斯达克 100 年度调整", "S&P quarterly rebalance & Nasdaq-100 annual reconstitution"),
+    ("罗素指数半年度重组", "Russell semi-annual reconstitution"),
+    ("MSCI 指数季度调整", "MSCI quarterly index review"),
     ("<script>alert(1)</script>发布会", "<script>alert(1)</script>发布会"),  # 认不出：原样
 ])
 def test_event_titles_in_english(zh, en):
@@ -399,5 +427,28 @@ def test_event_titles_in_english(zh, en):
     tok = i18n.set_lang("en")
     try:
         assert event_title(zh) == en
+    finally:
+        i18n.reset_lang(tok)
+
+
+def test_lockup_details_have_no_chinese_left_in_english():
+    import re
+
+    from tickersentinel.sources.events_lockup import Batch, amount_cn, rule_cn
+    from tickersentinel.web.event_text import lockup_text
+
+    batches = [Batch("date", day="2027-01-05", shares=3.03e8), Batch("days", n=180, maybe_earlier=True, remaining=True),
+               Batch("listing", n=2, conditional=True, shares=2.5e6), Batch("release", n=13, period_end="2026-12-31"),
+               Batch("release", n=2, sessions=True, nth=1, limit_op="later", limit_days=180),
+               Batch("release", n=2, sessions=True, period_end="2027-03-31", limit_op="earlier", limit_days=180)]
+    texts = [f"2027-01-05（预计）：{amount_cn(b)}（有条件）；{rule_cn(b)}" for b in batches]
+    texts += ["招股书没有列出分批时间，只写了锁定期长度，并且可能提前解除（例如财报发布后）", "没解析出日期：x",
+              "招股书有分批解禁的表，但一行日期都没认出来；这里只按正文里的锁定期长度推算",
+              "3 家媒体的标题提到；日期按指数的定期调仓规则推算，以指数公司公告为准"]
+    assert lockup_text(texts[0]) == texts[0]
+    tok = i18n.set_lang("en")
+    try:
+        for t in texts:
+            assert not re.search(r"[\u4e00-\u9fff（）：；，]", lockup_text(t)), lockup_text(t)
     finally:
         i18n.reset_lang(tok)

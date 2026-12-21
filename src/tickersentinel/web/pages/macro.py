@@ -6,7 +6,7 @@
 - GET  /api/macro/movers?（同上）    “谁动了”：变化 ÷ 平常的波动（z 值），从大到小
 - GET  /api/macro/pair?a=&b=&（同上） 双轴对比图：两个变量 5 分钟变化的同期相关、领先滞后
 - GET  /api/macro/curve?days=180     财政部收益率曲线（日线）
-- POST /api/bars/refresh             现在补抓一轮（写请求：要带 token；预览模式下 409）
+- POST /api/bars/refresh             现在补抓一轮（写请求：要带 token；预览模式下 409）；这一轮有没取到的放在 error
 start / end：ISO 时间；不带时区的按本地时区（settings.timezone）理解（页面上的日期时间输入框就是本地时间）。
 数据整理在 web/macro_data.py。
 """
@@ -51,10 +51,11 @@ _UNSET: Any = object()
 
 
 def window_of(ctx, window: str | None, start: str | None, end: str | None, alert: str | None,
-              live: bool = False, *, anchor: Any = _UNSET) -> dict[str, Any]:
-    """解析时间窗口：{start, end, name, window, alert, anchored}。参数写错返回 400（不认识的预设窗口退回 24 小时）。
-    预设窗口在休市时截到最近收盘（anchored = 截到的时刻），live 时截到现在。
-    anchor：调用方已在线程里算好的 market_end（window_async）；不传时这里现算（要拿 BarStore 的线程锁，路由里别直接用）。"""
+              live: bool = False, *, anchor: Any = _UNSET, closed_in: list | None = None) -> dict[str, Any]:
+    """解析时间窗口：{start, end, name, window, alert, anchored, skipped}。参数写错返回 400（不认识的预设窗口退回 24 小时）。
+    预设窗口在休市时截到最近收盘（anchored = 截到的时刻），live 时截到现在；“24 小时 / 5 天”按交易时间往回数，
+    skipped = 窗口里跳过的休市（live 时不跳：截到现在就是要看周末里比特币怎么动）。
+    anchor / closed_in：调用方已在线程里算好的 preset_state（window_async）；不传时这里现算（要拿 BarStore 的线程锁，路由里别直接用）。"""
     tz = ctx.settings.tz
     now = ctx.clock()
     alert_row = None
@@ -68,18 +69,33 @@ def window_of(ctx, window: str | None, start: str | None, end: str | None, alert
             raise HTTPException(404, t("没有这条异动：{a}", a=alert))
         alert_ts = _from_iso(alert_row["ts"])
     s, e = parse_time(start, tz), parse_time(end, tz)
+    closed: list = []
     if alert_ts is not None or s is not None or live or ctx.bars is None:
         anchor = None
     elif anchor is _UNSET:
-        anchor = md.market_end(ctx.bars, ctx.settings, now)
+        anchor, closed = preset_state(ctx, window, now)
+    elif closed_in is not None:
+        closed = closed_in
     try:
-        a, b, name = md.resolve_window(window, now, tz, start=s, end=e, alert_ts=alert_ts, anchor=anchor)
+        a, b, name = md.resolve_window(window, now, tz, start=s, end=e, alert_ts=alert_ts, anchor=anchor, closed=closed)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     if b - a > MAX_CUSTOM_SPAN:
         a = b - MAX_CUSTOM_SPAN
+    skipped = [(max(x, a), min(y, b)) for x, y in closed if x < b and y > a]
     return {"start": a, "end": b, "name": name, "window": window if window in md.WINDOWS else None,
-            "alert": alert_row, "anchored": anchor}
+            "alert": alert_row, "anchored": anchor, "skipped": skipped}
+
+
+def preset_state(ctx, window: str | None, now: datetime) -> tuple[datetime | None, list]:
+    """预设窗口要的两样：截到哪（market_end）、往回数时跳过哪些休市（closed_spans，只有 TRADING_WINDOWS）。
+    要拿 BarStore 的线程锁：路由里放进线程（window_async）。"""
+    anchor = md.market_end(ctx.bars, ctx.settings, now)
+    w = window if window in md.WINDOWS else "24h"
+    if w not in md.TRADING_WINDOWS:
+        return anchor, []
+    end = anchor if anchor is not None and anchor < now else now
+    return anchor, md.closed_spans(ctx.bars, ctx.settings, end - md.WINDOW_SPANS[w] - md.CLOSED_LOOKBACK, end)
 
 
 async def market_end_async(ctx) -> datetime | None:
@@ -92,9 +108,11 @@ async def market_end_async(ctx) -> datetime | None:
 
 async def window_async(ctx, window: str | None, start: str | None, end: str | None, alert: str | None,
                        live: bool = False) -> dict[str, Any]:
-    """路由里用的 window_of：要截到最近收盘时，market_end 在线程里算（见 market_end_async）。"""
-    anchor = await market_end_async(ctx) if not alert and not start and not live else None
-    return window_of(ctx, window, start, end, alert, live, anchor=anchor)
+    """路由里用的 window_of：预设窗口的 market_end、休市在线程里算（见 market_end_async）。"""
+    if alert or start or live or ctx.bars is None:
+        return window_of(ctx, window, start, end, alert, live, anchor=None)
+    anchor, closed = await asyncio.to_thread(preset_state, ctx, window, ctx.clock())
+    return window_of(ctx, window, start, end, alert, live, anchor=anchor, closed_in=closed)
 
 
 def anchored_info(ctx, anchor: datetime | None, live: bool) -> dict[str, Any] | None:
@@ -182,7 +200,8 @@ async def page(request: Request, window: str | None = None, start: str | None = 
         win_name=w["name"], win_start=w["start"], win_end=w["end"], warnings=warnings, query=urlencode(params),
         start_input=fmt_local(w["start"], tz, fmt), end_input=fmt_local(w["end"], tz, fmt),
         tzname=str(tz), has_store=ctx.bars is not None, has_fed=getattr(ctx, "fed", None) is not None,
-        anchored=anchored_info(ctx, cand, live) if not alert and not start else None,
+        anchored=anchored_info(ctx, cand, live) if not alert and not start else None, skipped=w["skipped"],
+        crypto=t("、").join(md.crypto_names(ctx.settings)),
         can_refresh=ctx.collector is not None and not ctx.readonly,
     )
 
@@ -193,7 +212,7 @@ async def api_series(request: Request, window: str | None = None, start: str | N
     ctx = request.app.state.ctx
     w = await window_async(ctx, window, start, end, alert, live)
     store = _store(ctx)
-    payload = await asyncio.to_thread(md.series_payload, store, ctx.settings, ctx.calendar, w["start"], w["end"])
+    payload = await asyncio.to_thread(md.series_payload, store, ctx.settings, ctx.calendar, w["start"], w["end"], w["skipped"])
     payload.update(name=w["name"], window=w["window"], alerts=alert_marks(ctx, w["start"], w["end"]),
                    anchored=w["anchored"].isoformat() if w["anchored"] else None,
                    alert_id=w["alert"]["id"] if w["alert"] else None, freshness=freshness(ctx))
@@ -245,4 +264,6 @@ async def api_refresh(request: Request):
     except asyncio.TimeoutError as exc:
         raise HTTPException(504, t("补抓超时：数据源响应太慢，稍后再试")) from exc
     st = ctx.collector.status_json()
-    return {"rows": rows, "status": st, "backfilling": st.get("backfilling", 0)}
+    # 这一轮有的没取到（collect 不抛、只记进状态）：原样带给页面，别只说“补抓完成”（2026-12-17 夜盘连不上时看不出来）
+    error = (st.get("last_error") or "") if st.get("failures") else ""
+    return {"rows": rows, "status": st, "backfilling": st.get("backfilling", 0), "error": error}

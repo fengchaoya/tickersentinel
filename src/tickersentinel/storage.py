@@ -499,6 +499,19 @@ class Storage:
             ).fetchall()
         return [self._row_to_event(r) for r in rows]
 
+    def events_for(self, symbols: list[str], *, kind: str | None = None, source: str | None = None) -> list[Event]:
+        """这些代码在库里的全部事件（含过去的），按日期排序；可只要某一类 / 某个来源的。"""
+        if not symbols:
+            return []
+        sql, args = f"SELECT * FROM events WHERE symbol IN ({','.join('?' * len(symbols))})", list(symbols)
+        for col, val in (("kind", kind), ("source", source)):
+            if val is not None:
+                sql += f" AND {col} = ?"
+                args.append(val)
+        with self._lock:
+            rows = self.conn.execute(sql + " ORDER BY day, at", args).fetchall()
+        return [self._row_to_event(r) for r in rows]
+
     def events_changed_since(self, ts: datetime) -> list[tuple[Event, str, date | None]]:
         """(事件, 变化类型, 改期前日期)，按事件日期排序。对账删掉的事件（reconcile_events）变化类型为 removed。"""
         with self._lock:

@@ -804,6 +804,8 @@ class EventSourcesCfg(_Base):
     sec_144: bool = True  # 持仓（watchlist）的内部人拟减持通知 Form 144；相关公司不看
     dart_ir: bool = True  # 首尔代码（.KS / .KQ）在 DART 申报的业绩说明会时间（已确认）；要 OPENDART_API_KEY
     dart_insider: bool = True  # 首尔持仓的内部人交易计划（D005）里的卖出；相关公司不看；要 OPENDART_API_KEY
+    sec_lockup: bool = True  # 刚上市的持仓：招股书（424B4）里的解禁安排（sources/events_lockup.py）
+    index_changes: bool = True  # 持仓被纳入 / 移出标普、纳斯达克 100、罗素 1000（sources/events_index.py）
 
 
 class EventDigestCfg(_Base):
@@ -823,7 +825,7 @@ class ManualEvent(_Base):
     symbol: str
     day: date
     title: str
-    kind: Literal["lockup_expiry", "custom", "earnings"] = "custom"
+    kind: Literal["lockup_expiry", "index_change", "custom", "earnings"] = "custom"
     id: str | None = None  # 可选：以后要改这条的日期时保持同一个 id，就会按“改期”提醒，而不是删旧增新
     time_hint: str = ""
     url: str = ""
@@ -843,6 +845,7 @@ class MacroEventsCfg(_Base):
     korea_exports: bool = True
     opex: bool = True
     us_market: bool = True  # 美股休市与提前收盘
+    index_rebalance: bool = True  # 标普 / 纳斯达克 100 / 罗素 / MSCI 的定期调仓日
 
     @field_validator("treasury_auctions")
     @classmethod
@@ -1111,7 +1114,7 @@ class WebCfg(_Base):
     enabled: bool = True
     host: str = "127.0.0.1"
     port: int = Field(default=8765, ge=1024, le=65535)
-    up_color: Literal["red", "green"] = "red"  # red：红涨绿跌；green：绿涨红跌（页面右上角也能临时切换）
+    up_color: Literal["red", "green"] = "red"  # red：红涨绿跌；green：绿涨红跌（网页导航栏里也能临时切换）
 
     @field_validator("host")
     @classmethod

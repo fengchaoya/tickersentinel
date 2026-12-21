@@ -409,6 +409,21 @@ class BarStore:
                 out[sym] = df
         return out
 
+    def active_slots(self, symbols: Iterable[str], start: datetime, end: datetime, *, seconds: int = 300) -> list[datetime]:
+        """[start, end] 里这几个代码合起来有 K 线的时间格（每 seconds 秒一格，返回格子的开始，升序）。宏观页按交易时间往回数窗口用：
+        只走 (symbol, ts) 主键，不读价格列。"""
+        syms = list(dict.fromkeys(symbols))
+        if not syms:
+            return []
+        marks = ",".join("?" * len(syms))
+        lo, hi = _ts(start), _ts(end)
+        with self._lock:
+            rows = self.conn.execute(
+                f"SELECT DISTINCT ts / ? FROM bars WHERE symbol IN ({marks}) AND ts BETWEEN ? AND ? UNION "
+                f"SELECT DISTINCT ts / ? FROM bars_5m WHERE symbol IN ({marks}) AND ts BETWEEN ? AND ? ORDER BY 1",
+                (seconds, *syms, lo, hi, seconds, *syms, lo, hi)).fetchall()
+        return [_dt(r[0] * seconds) for r in rows]
+
     def last_ts(self, symbol: str, *, source: str | None = None) -> datetime | None:
         """库里这个代码最后一根 K 线的时刻（1 分钟线、5 分钟线都算）。source 只看这个来源的（夜盘游标重启后从库里最后一根
         hyperliquid 接上，jobs/collect._night_start）：从最新往回找到第一根就停，不扫全表。"""

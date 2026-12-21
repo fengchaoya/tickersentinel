@@ -87,6 +87,10 @@ POST_REF_WAIT = timedelta(minutes=30)  # 首尔盘后：等收盘竞价 K 线当
 DEGRADED_RETRY = timedelta(minutes=5)
 DEGRADED_RETRY_MAX = timedelta(minutes=60)
 DEGRADED_TRIES = 6
+# 每一组（每个钟）一次检测最多用多久：一组的数据源挂住（2026-12-17 夜盘的 Hyperliquid 连不上）时只放弃这一组，
+# 别的市场照常检测。段开始要估基线（日线 + 前几段分钟线）的给得宽一些；超时的组下一次排到最后（App.job_timeout 是整轮的兜底）
+GROUP_TIMEOUT = 90.0
+GROUP_PREPARE_TIMEOUT = 180.0
 
 
 @dataclass
@@ -488,6 +492,7 @@ class IntradayMonitor:
         self._tail_new: dict[str, tuple] = {}  # 组 → (段尾补检的那一段, 上一次看到新 K 线的时刻)
         self._no_bars: dict[str, tuple] = {}  # 组 → 已经记过“整段没有 K 线（休市？）”的那一段（kind, open）
         self._expired: dict[str, CalendarExpired] = {}
+        self._slow: set[str] = set()  # 上一次检测超时的组：下一次排到最后，别的组先做
         self._now: datetime | None = None  # 这一次检测的时刻  # 组 → 交易日历已到期（升级 exchange_calendars 重启前不再检测）
         self._tasks: set[asyncio.Task] = set()
         self._partial_errors: list[SourceError] = []  # 这一次检测里要检测的持仓取数失败的组（tick 最后抛出）
@@ -592,7 +597,8 @@ class IntradayMonitor:
             self._now = now  # 入库时记下检出的时刻（补发窗口按它算）
             gen = self._gen
             await self._resend_undelivered(now)
-            for group in self.groups:  # 这是开始时的分组列表：中途热更新了，下面就停
+            # 这是开始时的分组列表：中途热更新了，下面就停。上一次超时的组排到最后（稳定排序，其余照原来的顺序）
+            for group in sorted(self.groups, key=lambda g: g.key in self._slow):
                 if gen != self._gen:
                     # 监控范围在这一轮中间热更新了（飞书 /scope、网页 /tune 确认，App.apply_scope 不等这把锁）：
                     # 剩下的组按旧分组估出来的上下文不能写回（新加的标的整段不检测），下一轮按新分组做（审查 monitor-2）
@@ -600,16 +606,26 @@ class IntradayMonitor:
                     break
                 if group.key in self._expired:
                     continue
-                try:  # 切段、段尾补检、检测都算这一组自己的事：一组出错（含交易日历到期）不影响其他组，也不耽误推送
-                    detected += await self._tail_pass(group, now)
-                    seg = group.clock.segment_at(now)
-                    if seg is None or not group.active(seg):
-                        continue
-                    detected += await self._tick_group(group, seg, now, gen=gen)
+                budget, timer = GROUP_TIMEOUT, None
+                try:  # 切段、段尾补检、检测都算这一组自己的事：一组出错（含交易日历到期、超时）不影响其他组，也不耽误推送
+                    budget = self._group_budget(group, now)
+                    timer = asyncio.timeout(budget)
+                    async with timer:
+                        await self._run_group(group, now, gen, detected)
+                    self._slow.discard(group.key)
                 except CalendarExpired as exc:
                     self._expired[group.key] = exc
                     log.error("%s 组停止检测：%s", group.key, exc)
                     await self._notify_expired(group, exc)
+                except TimeoutError as exc:
+                    if timer is None or not timer.expired():  # 不是这一组的限时到了（数据源自己抛的超时）：按一般的失败
+                        log.warning("%s 组检测失败：%s: %s", group.key, type(exc).__name__, exc)
+                        errors.append(exc)
+                        continue
+                    self._slow.add(group.key)
+                    msg = f"{group.key} 组检测超过 {budget:g} 秒没完成，放弃了这一组这一次（其余市场照常检测）"
+                    log.warning("%s", msg)
+                    errors.append(TimeoutError(msg))
                 except Exception as exc:
                     log.warning("%s 组检测失败：%s: %s", group.key, type(exc).__name__, exc)
                     errors.append(exc)
@@ -621,6 +637,23 @@ class IntradayMonitor:
         if errors:
             raise errors[0]
         return detected
+
+    async def _run_group(self, group: MonitorGroup, now: datetime, gen: int, out: list[Alert]) -> None:
+        """一组的一次检测：上一段的段尾补检，再检测当前段（不在交易时段就只做补检）。检出的随时加进 out：
+        后面一步出错或超时，前面检出的照样在这一轮推送。"""
+        out += await self._tail_pass(group, now)
+        seg = group.clock.segment_at(now)
+        if seg is None or not group.active(seg):
+            return
+        out += await self._tick_group(group, seg, now, gen=gen)
+
+    def _group_budget(self, group: MonitorGroup, now: datetime) -> float:
+        """这一组这一次检测的限时：要估基线（新的一段、降级后到了重估的时候）的给 GROUP_PREPARE_TIMEOUT，其余 GROUP_TIMEOUT。"""
+        seg = group.clock.segment_at(now)
+        ctx = self.ctx.get(group.key)
+        if seg is not None and (ctx is None or ctx.session != seg or self._retry_due(ctx, now)):
+            return GROUP_PREPARE_TIMEOUT
+        return GROUP_TIMEOUT
 
     async def _notify_expired(self, group: MonitorGroup, exc: CalendarExpired) -> None:
         """交易日历到期：这一组停止检测，推一条提醒（只推一次；重启前不再重试，免得每分钟记一次失败、盖住别的错误）。"""

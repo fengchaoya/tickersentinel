@@ -1,6 +1,9 @@
 {% extends "base.html" %}
+{# 事件日历（2026-12-20 重排，和总览、异动 / 简报页同一套“安静”样式：没有卡片边框，靠留白和细线分区）。
+   月历：细线格子，每条事件是“色点 + 时刻 + 标题”；列表：按天分组、日期吸顶。点一条事件弹出详情（calendar.js + htmx 片段）。 #}
 {% block title %}{{ _('事件日历') }} · tickersentinel{% endblock %}
-{% block head %}<link rel="stylesheet" href="{{ static('css/calendar.css') }}">{% endblock %}
+{% block head %}<link rel="stylesheet" href="{{ static('css/detail.css') }}"><link rel="stylesheet" href="{{ static('css/list.css') }}"><link rel="stylesheet" href="{{ static('css/calendar.css') }}">{% endblock %}
+{% block body_class %} is-detail{% endblock %}
 
 {% macro q(view_=None, month_=None, days_=None, cat_=None) -%}
 /calendar?view={{ view_ or view }}
@@ -11,131 +14,124 @@
 {% macro chip(c) -%}
 <button type="button" class="chip tone-{{ c.tone }}{% if c.holding %} is-hold{% endif %}{% if not c.confirmed %} is-est{% endif %}"
         data-ev-key="{{ c.key }}" title="{{ c.tooltip }}" aria-haspopup="dialog">
+  <i class="cal-dot" aria-hidden="true"></i>
   {%- if c.time_label %}<span class="chip-t">{{ c.time_label }}</span>{% endif -%}
   <span class="chip-x">{{ c.title }}</span>
 </button>
 {%- endmacro %}
 
 {% block content %}
-<div class="page-head">
-  <div>
-    <h1>{{ _('事件日历') }}</h1>
-    <div class="sub">
-      {% if refreshed %}
-        {{ _('日历更新于') }} <span title="{{ refreshed|local('%Y-%m-%d %H:%M') }} {{ refreshed|tzabbr }}">{{ refreshed|local }} {{ refreshed|tzabbr }}</span>{{ _('（{x}）', x=refreshed|ago) }}
-      {% else %}
-        {{ _('日历还没有刷新过') }}
-      {% endif %}
-      · {{ _('收集未来 {n} 天', n=lookahead) }} · {{ _('时间按 {tz} 本地时间', tz=tzname) }}{% if tz_label %}{{ _('（{x}）', x=tz_label) }}{% endif %}
+<div class="dt cal cal-v-{{ view }}">
+  <header class="dt-head" data-drag>
+    <div class="dt-ht dt-line">
+      <h1>{{ _('日历') }}</h1>
+      <div class="dt-sub">
+        {% if refreshed %}
+        <span title="{{ refreshed|local('%Y-%m-%d %H:%M') }} {{ refreshed|tzabbr }}"{% if stale %} class="is-bad"{% endif %}>{{ _('更新于 {t}', t=refreshed|ago) }}</span>
+        {% else %}
+        <span>{{ _('日历还没有刷新过') }}</span>
+        {% endif %}
+        <span>{{ _('收集未来 {n} 天', n=lookahead) }}</span>
+        <span title="{{ tzname }}">{{ _('时间为 {tz}', tz=tz_text) }}</span>
+      </div>
     </div>
-  </div>
-  <div class="cal-toolbar row">
-    <nav class="seg-ctl" aria-label="{{ _('视图') }}">
-      {% for k, name in views.items() %}
-      <a href="{{ q(view_=k) }}" class="{% if view == k %}on{% endif %}"{% if view == k %} aria-current="page"{% endif %}>{{ _(name) }}</a>
-      {% endfor %}
-    </nav>
-    <nav class="seg-ctl" aria-label="{{ _('分类') }}">
-      {% for k, name in categories.items() %}
-      <a href="{{ q(cat_=k) }}" class="{% if cat == k %}on{% endif %}"{% if cat == k %} aria-current="page"{% endif %}>{{ _(name) }}</a>
-      {% endfor %}
-    </nav>
-  </div>
-</div>
+    <div class="dt-acts">
+      <nav class="ls-seg" aria-label="{{ _('分类') }}">
+        {% for k, name in categories.items() %}
+        <a href="{{ q(cat_=k) }}"{% if cat == k %} class="on" aria-current="page"{% endif %}>{{ _(name) }}</a>
+        {% endfor %}
+      </nav>
+      <nav class="ls-seg" aria-label="{{ _('视图') }}">
+        {% for k, name in views.items() %}
+        <a href="{{ q(view_=k) }}"{% if view == k %} class="on" aria-current="page"{% endif %}>{{ _(name) }}</a>
+        {% endfor %}
+      </nav>
+    </div>
+  </header>
 
-{% if stale %}
-<div class="cal-alert">{{ _('日历超过 1 天没有刷新：tsen run 可能没在运行（它每天刷新两次），也可以手动跑一次 tsen events。') }}</div>
-{% endif %}
-{% if view == 'month' and not month_ok %}
-<div class="cal-alert">{{ _('月份参数格式不对（应为 YYYY-MM），已显示本月。') }}</div>
-{% endif %}
+  <div class="cal-body">
+  {% if stale %}
+  <p class="cal-alert">{{ _('日历超过 1 天没有刷新：tsen run 可能没在运行（它每天刷新两次），也可以手动跑一次 tsen events。') }}</p>
+  {% endif %}
+  {% if view == 'month' and not month_ok %}
+  <p class="cal-alert">{{ _('月份参数格式不对（应为 YYYY-MM），已显示本月。') }}</p>
+  {% endif %}
 
-<div class="card cal-card">
-  <div class="card-h cal-head">
+  <div class="cal-bar">
     {% if view == 'month' %}
-      <div class="row cal-nav">
-        <a class="btn btn-sm" href="{{ q(month_=prev_month) }}" aria-label="{{ _('上个月') }}" title="{{ _('上个月') }}">‹</a>
-        <h2 class="cal-title">{{ month_title }}</h2>
-        <a class="btn btn-sm" href="{{ q(month_=next_month) }}" aria-label="{{ _('下个月') }}" title="{{ _('下个月') }}">›</a>
-        {% if not is_this_month %}<a class="btn btn-sm" href="{{ q(month_=today) }}">{{ _('今天') }}</a>{% endif %}
-      </div>
-      <span class="muted small cal-count">
-        {% if counts.total %}{{ _('本月 {n} 个事件', n=counts.total) }}{% if cat == 'all' %}{{ _('：宏观 {m} · 公司 {c}', m=counts.macro, c=counts.company) }}{% endif %}{% else %}{{ _('本月没有事件') }}{% endif %}
-      </span>
+    <div class="cal-nav">
+      <a class="cal-arrow" href="{{ q(month_=prev_month) }}" aria-label="{{ _('上个月') }}" title="{{ _('上个月') }}"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M10 3 5 8l5 5"/></svg></a>
+      <h2 class="cal-title">{{ month_title }}</h2>
+      <a class="cal-arrow" href="{{ q(month_=next_month) }}" aria-label="{{ _('下个月') }}" title="{{ _('下个月') }}"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M6 3l5 5-5 5"/></svg></a>
+      {% if not is_this_month %}<a class="dt-pill cal-today-btn" href="{{ q(month_=today) }}">{{ _('今天') }}</a>{% endif %}
+    </div>
+    <span class="cal-count">
+      {% if counts.total %}{{ _('本月 {n} 个事件', n=counts.total) }}{% if cat == 'all' %}{{ _('：宏观 {m} · 公司 {c}', m=counts.macro, c=counts.company) }}{% endif %}{% else %}{{ _('本月没有事件') }}{% endif %}
+    </span>
     {% else %}
+    <div class="cal-nav">
       <h2 class="cal-title">{{ _('未来 {n} 天', n=days) }}</h2>
-      <span class="muted small cal-count">{{ today.strftime('%m-%d') }} – {{ list_end.strftime('%m-%d') }}{% if counts.total %} · {{ _('{n} 个事件', n=counts.total) }}{% endif %}</span>
-      <div class="actions">
-        <nav class="seg-ctl" aria-label="{{ _('天数') }}">
-          {% for n in list_days %}
-          <a href="{{ q(days_=n) }}" class="{% if days == n %}on{% endif %}"{% if days == n %} aria-current="page"{% endif %}>{{ _('{n} 天', n=n) }}</a>
-          {% endfor %}
-        </nav>
-      </div>
+      <span class="cal-count">{{ today.strftime('%m-%d') }} – {{ list_end.strftime('%m-%d') }}{% if counts.total %} · {{ _('{n} 个事件', n=counts.total) }}{% endif %}</span>
+    </div>
+    <nav class="ls-seg ls-seg-sm" aria-label="{{ _('天数') }}">
+      {% for n in list_days %}
+      <a href="{{ q(days_=n) }}"{% if days == n %} class="on" aria-current="page"{% endif %}>{{ _('{n} 天', n=n) }}</a>
+      {% endfor %}
+    </nav>
     {% endif %}
   </div>
 
   {% if not any_events %}
-  <div class="empty cal-empty">
-    <div class="cal-empty-t">{{ _('还没有事件') }}</div>
-    <div>{{ _('事件日历由 tsen run 每天刷新两次（财报日、内部人拟减持、宏观日程……）。') }}<br>
-      {{ _('现在就想看：在终端里运行 tsen events。') }}</div>
+  <div class="ls-empty">
+    <strong>{{ _('还没有事件') }}</strong>
+    <p>{{ _('事件日历由 tsen run 每天刷新两次（财报日、内部人拟减持、解禁、指数调整、宏观日程……）。') }}<br>
+      {{ _('现在就想看：在终端里运行 tsen events。') }}</p>
   </div>
   {% elif view == 'month' %}
-  <div class="card-b flush">
-    <div class="cal-grid" role="table" aria-label="{{ month_title }}">
-      <div class="cal-row cal-wd" role="row">
-        {% for w in weekdays %}<div class="cal-wd-c{% if loop.index > 5 %} is-weekend{% endif %}" role="columnheader">{{ wkday(loop.index0) }}</div>{% endfor %}
-      </div>
-      {% for week in weeks %}
-      <div class="cal-row" role="row">
-        {% for d in week %}
-        <div class="cal-cell{% if not d.in_month %} is-out{% endif %}{% if d.is_today %} is-today{% endif %}{% if d.is_past %} is-past{% endif %}{% if d.weekend %} is-weekend{% endif %}{% if d.holiday %} is-holiday{% endif %}"
-             role="cell" data-day="{{ d.day.isoformat() }}"{% if d.is_today %} aria-current="date"{% endif %}>
-          <div class="cal-dh">
-            <span class="cal-dn">{% if d.day.day == 1 and not d.in_month %}{{ d.day.month }}/{% endif %}{{ d.day.day }}</span>
-            {% if d.is_today %}<span class="cal-today">{{ _('今天') }}</span>{% endif %}
-            {% if d.holiday %}<span class="cal-hol">{{ _(d.holiday) }}</span>{% endif %}
-          </div>
-          {% if d.events %}
-          <div class="chips">
-            {% for c in d.events %}{{ chip(c) }}{% endfor %}
-          </div>
-          {% if d.hidden %}
-          <button type="button" class="cal-more" data-cal-more data-more-text="{{ _('+{n} 更多', n=d.hidden) }}">{{ _('+{n} 更多', n=d.hidden) }}</button>
-          {% endif %}
-          {% endif %}
+  <div class="cal-grid" role="table" aria-label="{{ month_title }}">
+    <div class="cal-row cal-wd" role="row">
+      {% for w in weekdays %}<div class="cal-wd-c{% if loop.index > 5 %} is-weekend{% endif %}" role="columnheader">{{ wkday(loop.index0) }}</div>{% endfor %}
+    </div>
+    {% for week in weeks %}
+    <div class="cal-row" role="row">
+      {% for d in week %}
+      <div class="cal-cell{% if not d.in_month %} is-out{% endif %}{% if d.is_today %} is-today{% endif %}{% if d.is_past %} is-past{% endif %}{% if d.weekend %} is-weekend{% endif %}{% if d.holiday %} is-holiday{% endif %}"
+           role="cell" data-day="{{ d.day.isoformat() }}"{% if d.is_today %} aria-current="date"{% endif %}>
+        <div class="cal-dh">
+          <span class="cal-dn"{% if d.is_today %} title="{{ _('今天') }}"{% endif %}>{% if d.day.day == 1 and not d.in_month %}{{ d.day.month }}/{% endif %}{{ d.day.day }}</span>
+          {% if d.holiday %}<span class="cal-hol" title="{{ _(d.holiday) }}">{{ _(d.holiday) }}</span>{% endif %}
         </div>
-        {% endfor %}
+        {% if d.events %}
+        <div class="chips">
+          {% for c in d.events %}{{ chip(c) }}{% endfor %}
+        </div>
+        {% if d.hidden %}
+        <button type="button" class="cal-more" data-cal-more aria-expanded="false" data-more-text="{{ _('+{n} 更多', n=d.hidden) }}">{{ _('+{n} 更多', n=d.hidden) }}</button>
+        {% endif %}
+        {% endif %}
       </div>
       {% endfor %}
     </div>
+    {% endfor %}
   </div>
   {% else %}
-  <div class="card-b flush">
     {% if groups %}
     <div class="cal-list">
       {% for g in groups %}
-      <section class="cal-day{% if g.day == today %} is-today{% endif %}">
-        <div class="cal-day-h">
-          <span class="cal-day-d">{{ g.day.strftime('%m-%d') }}</span>
-          <span class="cal-day-w">{{ g.weekday }}</span>
-          <span class="badge{% if g.day == today %} badge-accent{% endif %}">{{ g.label }}</span>
-          <span class="muted small">{{ _('{n} 个', n=g.events|length) }}</span>
-        </div>
+      <section class="cal-day{% if g.day == today %} is-today{% endif %}" aria-labelledby="cd-{{ g.day.isoformat() }}">
+        <h3 class="ls-dh" id="cd-{{ g.day.isoformat() }}"><span class="cal-day-d">{{ g.day.strftime('%m-%d') }}</span> <span>{{ g.weekday }}</span> <span class="cal-rel">{{ g.label }}</span><span class="n">{{ _('{n} 个', n=g.events|length) }}</span></h3>
         <ul class="cal-rows">
           {% for c in g.events %}
           <li>
             <button type="button" class="cal-item tone-{{ c.tone }}{% if c.holding %} is-hold{% endif %}{% if not c.confirmed %} is-est{% endif %}"
                     data-ev-key="{{ c.key }}" title="{{ c.tooltip }}" aria-haspopup="dialog">
-              <span class="cal-item-t num">{{ c.time_label or _('全天') }}</span>
-              <span class="cal-item-bar" aria-hidden="true"></span>
-              <span class="cal-item-tag">{{ c.tag }}</span>
+              <span class="cal-item-t">{{ c.time_label or _('全天') }}</span>
+              <span class="cal-item-tag"><i class="cal-dot" aria-hidden="true"></i><span>{{ c.tag }}</span></span>
               <span class="cal-item-x">{{ c.title }}</span>
               <span class="cal-item-meta">
-                {% if c.category == 'company' %}<span class="muted small mono">{{ c.event.symbol|display }}</span>{% endif %}
-                {% if c.holding %}<span class="badge badge-accent">{{ _('持仓') }}</span>{% endif %}
-                {% if not c.confirmed %}<span class="badge badge-outline">{{ _('预计') }}</span>{% endif %}
+                {% if c.category == 'company' %}<span class="mono">{{ c.event.symbol|display }}</span>{% endif %}
+                {% if c.holding %}<span class="cal-flag is-hold">{{ _('持仓') }}</span>{% endif %}
+                {% if not c.confirmed %}<span class="cal-flag is-est">{{ _('预计') }}</span>{% endif %}
               </span>
             </button>
           </li>
@@ -145,19 +141,19 @@
       {% endfor %}
     </div>
     {% else %}
-    <div class="empty">{% if cat != 'all' %}{{ _('未来 {n} 天没有「{c}」类的事件。', n=days, c=_(categories[cat])) }}{% else %}{{ _('未来 {n} 天没有事件。', n=days) }}{% endif %}</div>
+    <div class="ls-empty">{% if cat != 'all' %}{{ _('未来 {n} 天没有「{c}」类的事件。', n=days, c=_(categories[cat])) }}{% else %}{{ _('未来 {n} 天没有事件。', n=days) }}{% endif %}</div>
     {% endif %}
-  </div>
   {% endif %}
 
-  <div class="card-f cal-foot">
+  <div class="cal-foot">
     <div class="cal-legend" aria-label="{{ _('图例') }}">
-      {% for tone, name in legend %}<span class="lg tone-{{ tone }}"><i></i>{{ _(name) }}</span>{% endfor %}
-      <span class="lg lg-est"><i></i>{{ _('虚线 = 预计日期') }}</span>
+      {% for tone, name in legend %}<span class="lg tone-{{ tone }}"><i class="cal-dot" aria-hidden="true"></i>{{ _(name) }}</span>{% endfor %}
+      <span class="lg is-est"><i class="cal-dot" aria-hidden="true"></i>{{ _('空心 = 预计日期') }}</span>
     </div>
     {% if beyond %}
-    <div class="note">{{ _('只收集到 {d}（未来 {n} 天），之后的日期还没有数据。', d=horizon.strftime('%m-%d'), n=lookahead) }}</div>
+    <div class="cal-note">{{ _('只收集到 {d}（未来 {n} 天），之后的日期还没有数据。', d=horizon.strftime('%m-%d'), n=lookahead) }}</div>
     {% endif %}
+  </div>
   </div>
 </div>
 

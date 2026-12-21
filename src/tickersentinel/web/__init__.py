@@ -7,7 +7,7 @@
 - common.py    模板、过滤器（时间、涨跌、Markdown）、运行状态
 - server.py    嵌入 tsen run 的 uvicorn（不接管信号）、单独运行的 tsen web、探测已经在跑的网页
 - pages/       各页面的路由（overview 总览、alerts 异动、calendar 日历、macro 宏观、chat 网页提问），模板在 templates/<页面>/，
-               样式和脚本在 static/；各页的数据在 overview_feed / overview_panels / alerts_data / alerts_chart / calendar_view / macro_data
+               样式和脚本在 static/；各页的数据在 overview_feed / overview_holdings / overview_panels / alerts_data / alerts_chart / calendar_view / macro_data
 依赖是可选的（pip install -e ".[web]"）：没装时 available() 为 False，tsen run 跳过网页、照常运行。
 """
 

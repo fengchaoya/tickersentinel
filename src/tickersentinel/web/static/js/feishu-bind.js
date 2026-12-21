@@ -416,7 +416,7 @@
       var id = pending();
       if (id) api("POST", "/api/feishu/bind/" + encodeURIComponent(id) + "/cancel", {});  // 临时长连接随之关掉
     }
-    // 刷新、点顶栏跳走、关标签页：页面上已经没有人能点“确认”了，取消任务（keepalive：页面卸载后请求照样发完；
+    // 刷新、点导航跳走、关标签页：页面上已经没有人能点“确认”了，取消任务（keepalive：页面卸载后请求照样发完；
     // sendBeacon 带不了 X-Tsen-Token 头）。从往返缓存（bfcache）回来时任务已经没了，轮询拿到 404 会显示“重新开始”
     function onPageHide() {
       var id = pending();

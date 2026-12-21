@@ -307,9 +307,9 @@ class ChatTools:
         ))
         out.append(ToolSpec(
             "upcoming_events",
-            "查询事件日历：持仓及相关公司的财报发布、内部人拟减持（Form 144）、锁定期到期；以及宏观日程——"
+            "查询事件日历：持仓及相关公司的财报发布、内部人拟减持（Form 144）、解禁（锁定期到期）、被纳入 / 移出指数；以及宏观日程——"
             "美联储议息会议 / 纪要 / 主席讲话、美国 CPI / 非农 / PCE / GDP 等数据发布、长端国债拍卖、日本央行议息、"
-            "美股休市与期权到期等。标明是否为预计日期。读者问“什么时候发财报”“接下来有哪些事件 / 日程”"
+            "美股休市、期权到期与指数定期调仓等。标明是否为预计日期。读者问“什么时候发财报”“接下来有哪些事件 / 日程”"
             "“下次议息 / CPI 是哪天”时调用。",
             {"type": "object", "properties": {
                 "days": {"type": "integer", "description": f"看未来多少天，默认 14（14–{self.settings.events.lookahead_days}）；"
@@ -695,11 +695,19 @@ class ToolSession:
         scope = f"{sym} 的" if sym else {"macro": "宏观", "company": "公司"}.get(category, "")
         coverage = (f"日历只收集到 {today + timedelta(days=horizon):%m-%d}（未来 {horizon} 天），"
                     "更远的事件还没收集，不要推测日期")
+        from tickersentinel.events.hub import event_in_scope
+
+        plan: list[str] = []
+        if sym and t.storage is not None:  # 解禁常排到一年以后，超出日历的收集范围；招股书里的全部批次在“解禁安排”那条里
+            plans = [p for p in t.storage.events_for([sym], kind="custom", source="sec_424b")
+                     if p.details.get("schedule") and event_in_scope(t.settings, p)]
+            if plans:
+                plan = ["招股书里的全部解禁批次（股数是上限）：", *[f"- {x}" for x in plans[-1].details["schedule"]]]
         if not evs:
             more = (f"\n{coverage}。" if days >= horizon
                     else f"\n只查了 {days} 天；日历收集到 {today + timedelta(days=horizon):%m-%d}，需要时可把 days 调到 {horizon}。")
             return ("".join(notes) + f"未来 {days} 天没有已知的{scope}事件。" + (f"（{refreshed}）" if refreshed else "")
-                    + more)
+                    + more + "".join(f"\n{x}" for x in plan))
         shown = evs[:MAX_EVENTS]
         holdings = set(u.symbols)
         cut = f"，只列最早的 {len(shown)} 条" if len(evs) > len(shown) else ""
@@ -708,5 +716,5 @@ class ToolSession:
         # 每行带代码和持仓标记：只有标题时模型分不清谁是持仓（实测把 SK海力士当成同业）
         lines = [f"- {'宏观' if e.kind == 'macro' else e.symbol}{'（持仓）' if e.symbol in holdings and e.kind != 'macro' else ''}"
                  f" {line[2:]}" for e, line in zip(shown, events_prompt_lines(shown, tz))]
-        tail = [coverage + "。"] if days >= horizon else []
+        tail = ([coverage + "。"] if days >= horizon else []) + plan
         return "\n".join([head, *lines, *tail])
