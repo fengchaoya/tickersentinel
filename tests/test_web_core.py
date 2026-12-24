@@ -392,15 +392,6 @@ def test_small_text_colors_meet_wcag_aa():
     assert "color: #fff" not in cal
 
 
-def test_overview_clock_recomputes_tz_abbr_each_tick():
-    """frontother-5：时钟的时区缩写每次按当前时刻用 Intl 重算（跨过夏令时切换后 CDT → CST），取不到大写缩写时才沿用服务器给的。"""
-    js = _static("js/overview.js")
-    clock = js[js.index("// ── 时钟"):js.index("// ── 选项卡")]
-    assert 'timeZoneName: "short"' in clock
-    tick = clock[clock.index("var tick = function"):]
-    assert "abbrNow(now)" in tick and '(tzAbbr ? " " + tzAbbr' not in tick
-
-
 def test_selected_holding_row_keeps_contrast():
     """总览选中那一行的底色用 --panel-2：涨跌数字对它 ≥ 4.5:1（上一条测试量过 --red / --green 对 --panel-2），更深的底色达不到。"""
     css = _static("css/overview.css")

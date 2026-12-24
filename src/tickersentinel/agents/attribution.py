@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from dataclasses import dataclass, field
 from datetime import datetime, time, timedelta
@@ -29,14 +30,16 @@ from tickersentinel.agents.render import (
     sector_judgment,
     split_line,
 )
+from tickersentinel import __version__
 from tickersentinel.config import NIGHT_PREFIX, Settings, exchange_of
+from tickersentinel.llm.base import LLMResult
 from tickersentinel.llm.client import LLMClient, extract_json
 from tickersentinel.llm.prompts import ATTRIBUTION_SCHEMA, attribution_system
 from tickersentinel.market_calendar import MarketCalendar
 from tickersentinel.models import Alert, Event, NewsItem
 from tickersentinel.news.hub import NewsHub
 from tickersentinel.textutil import truncate
-from tickersentinel.timeutil import ET, fmt_local, tz_abbr, utcnow
+from tickersentinel.timeutil import ET, UTC, fmt_local, tz_abbr, utcnow
 
 if TYPE_CHECKING:
     from tickersentinel.events.hub import EventHub
@@ -51,6 +54,47 @@ class AttributionResult:
     data: dict | None
     candidates: list[NewsItem] = field(default_factory=list)
     searches: int = 0
+    # 以下是这次归因的输入和原始输出（Storage.save_attribution_run 存进 attribution_runs，研究用：当时看到了哪些新闻、问了什么、模型原样答了什么）
+    status: str = "ok"  # ok / not_json（模型没给出预期的 JSON）/ no_llm / llm_failed / prompt_error / render_error
+    error: str = ""
+    items: list[NewsItem] = field(default_factory=list)  # 取到的全部条目（候选是从这里挑的）
+    news_errors: dict[str, str] = field(default_factory=dict)
+    window: tuple[datetime, datetime] | None = None  # 取新闻的时间窗口
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+    system: str | None = None
+    prompt: str | None = None
+    llm: LLMResult | None = None
+
+    def run_record(self) -> dict:
+        """attribution_runs 一行的内容（不含 id、alert_ids）。news_json 里每条的 n 是提示词里的候选编号（#n），没进候选的为 null。"""
+        numbers = {id(it): i for i, it in enumerate(self.candidates, 1)}
+        pool = list(self.items) + [c for c in self.candidates if all(c is not it for it in self.items)]
+        news = [{
+            "n": numbers.get(id(it)), "key": it.key, "title": it.title, "url": it.url, "published_utc": _iso(it.published_at),
+            "time_precision": it.time_precision, "day_tz": it.day_tz or None, "source": it.source, "provider": it.provider,
+            "kind": it.kind, "lang": it.lang, "symbols": list(it.symbols), "summary": it.summary or None,
+        } for it in sorted(pool, key=lambda it: (numbers.get(id(it)) is None, numbers.get(id(it), 0), it.published_at))]
+        llm = self.llm
+        return {
+            "created_at": _iso(self.started_at), "finished_at": _iso(self.finished_at), "status": self.status,
+            "error": self.error or None, "app_version": __version__,
+            "news_start": _iso(self.window[0]) if self.window else None, "news_end": _iso(self.window[1]) if self.window else None,
+            "news_json": _dumps(news), "news_errors": _dumps(self.news_errors) if self.news_errors else None,
+            "provider": llm.provider if llm else None, "model": llm.model if llm else None,
+            "system_prompt": self.system, "prompt": self.prompt, "output": llm.text if llm else None,
+            "citations_json": _dumps(llm.citations) if llm and llm.citations else None,
+            "searches": llm.searches if llm else 0, "usage_json": _dumps(llm.usage) if llm and llm.usage else None,
+            "stop_reason": llm.stop_reason if llm else None,
+        }
+
+
+def _iso(ts: datetime | None) -> str | None:
+    return ts.astimezone(UTC).isoformat() if ts is not None else None
+
+
+def _dumps(obj) -> str:
+    return json.dumps(obj, ensure_ascii=False, default=str)
 
 
 # 只有日期的事件按时段（time_hint）最早可能发生的时刻（美东）：异动早于它时，当天的这个事件还没发生。
@@ -170,20 +214,33 @@ class Attributor:
     async def explain(self, alert: Alert, macro: "MacroSnapshot | None" = None,
                       others: list[Alert] | None = None) -> AttributionResult:
         """others：同一主题、同时同方向异动、合并在同一条推送里的其他几条（一起归因，见 jobs/merge.py）。"""
-        others = list(others or [])
-        spans = [self.window(a) for a in [alert, *others]]  # 合成一条的几只：新闻窗口取并集（有的要回看隔夜）
+        started = utcnow()
+        res = await self._explain(alert, macro, list(others or []), started)
+        res.started_at, res.finished_at = started, utcnow()
+        return res
+
+    async def _explain(self, alert: Alert, macro: "MacroSnapshot | None", others: list[Alert],
+                       started: datetime) -> AttributionResult:
+        spans = [self.window(a, now=started) for a in [alert, *others]]  # 合成一条的几只：新闻窗口取并集（有的要回看隔夜）
         start, end = min(s for s, _ in spans), max(e for _, e in spans)
+        news_errors: dict[str, str] = {}
         try:
             news_syms = list(dict.fromkeys(s for a in [alert, *others] for s in self._news_symbols(a)))
             # 板块新闻按这只股票所属的主题
-            items = await self.news.collect(news_syms, start, end, include_sector=True, sector_of=[alert.symbol])
+            items = await self.news.collect(news_syms, start, end, include_sector=True, sector_of=[alert.symbol],
+                                            errors=news_errors)
         except Exception as exc:  # 新闻源全部失败也要给出结果
             log.warning("归因时获取新闻失败：%s", exc)
             items = []
+            news_errors.setdefault("*", f"{type(exc).__name__}: {exc}")
         candidates = self.select_candidates(alert, items, others)
 
+        def result(text: str, data: dict | None, status: str, **kw) -> AttributionResult:
+            return AttributionResult(text, data, candidates, status=status, items=items, news_errors=news_errors,
+                                     window=(start, end), **kw)
+
         if not self.llm.available("attribution"):
-            return AttributionResult(render_attribution_fallback(alert, candidates, self.settings, "未配置大模型"), None, candidates)
+            return result(render_attribution_fallback(alert, candidates, self.settings, "未配置大模型"), None, "no_llm")
 
         cfg = self.settings.attribution
         # 提示词单独构造：这里出错是程序的问题（不是大模型调用失败），按程序错误记日志、降级文案也照实写
@@ -193,7 +250,7 @@ class Attributor:
         except Exception as exc:
             log.exception("构造归因提示词出错（程序错误，未调用大模型）")
             text = render_attribution_fallback(alert, candidates, self.settings, f"归因程序出错：{type(exc).__name__}")
-            return AttributionResult(text, None, candidates)
+            return result(text, None, "prompt_error", error=f"{type(exc).__name__}: {exc}")
         try:
             res = await self.llm.complete(
                 "attribution",
@@ -206,19 +263,21 @@ class Attributor:
         except Exception as exc:
             log.exception("归因调用大模型失败")
             text = render_attribution_fallback(alert, candidates, self.settings, f"大模型调用失败：{type(exc).__name__}")
-            return AttributionResult(text, None, candidates)
+            return result(text, None, "llm_failed", error=f"{type(exc).__name__}: {exc}", system=system, prompt=prompt)
 
+        io = {"system": system, "prompt": prompt, "llm": res, "searches": res.searches}
         data = extract_json(res.text, required_key="causes")
         if data is None:
             log.warning("归因结果不是预期的 JSON，直接转发原文")
-            return AttributionResult(res.text or "（模型未返回内容）", None, candidates, res.searches)
+            return result(res.text or "（模型未返回内容）", None, "not_json", **io)
         data = normalize_attribution(data)  # 字段类型不对（null、字符串 causes）时归一，排版和入库用同一份
         try:
             text = render_attribution(alert, data, candidates, res.citations, self.settings)
         except Exception as exc:  # 排版出错也要有回复，不能让快讯一直停在“正在检索”
             log.exception("归因结果排版出错")
             text = render_attribution_fallback(alert, candidates, self.settings, f"归因排版出错：{type(exc).__name__}")
-        return AttributionResult(text, data, candidates, res.searches)
+            return result(text, data, "render_error", error=f"{type(exc).__name__}: {exc}", **io)
+        return result(text, data, "ok", **io)
 
     def build_prompt(self, alert: Alert, candidates: list[NewsItem], macro: "MacroSnapshot | None" = None,
                      others: list[Alert] | None = None) -> str:

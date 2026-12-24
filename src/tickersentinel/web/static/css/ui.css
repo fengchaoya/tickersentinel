@@ -300,6 +300,7 @@
 }
 .ui-modal-f .ui-modal-note { margin-right: auto; font-size: var(--ui-font-sm); color: var(--muted); }
 .ui-modal-error { color: var(--red); font-size: var(--ui-font-sm); }
+.ui-modal-dialog > .ui-modal-error { padding: var(--ui-space-2) var(--ui-space-5); overflow-wrap: anywhere; }
 .ui-modal-error:empty { display: none; }
 @keyframes ui-fade { from { opacity: 0; } to { opacity: 1; } }
 @keyframes ui-rise { from { opacity: 0; transform: translateY(8px) scale(0.99); } to { opacity: 1; transform: none; } }

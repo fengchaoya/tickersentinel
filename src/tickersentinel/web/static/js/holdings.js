@@ -116,13 +116,15 @@
       btns[a.id || ("b" + i)] = b;
       foot.appendChild(b);
     });
-    var dialog = h("div", { class: "ui-modal-dialog" + (o.wide ? " ui-modal-wide" : "") }, [
+    var dialog = h("div", { class: "ui-modal-dialog" + (o.wide ? " ui-modal-wide" : "") + (o.cls ? " " + o.cls : "") }, [
       h("div", { class: "ui-modal-h" }, [h("h2", { class: "ui-modal-title", id: id, text: o.title }), o.sub ? h("div", { class: "ui-modal-sub", text: o.sub }) : null]),
-      h("div", { class: "ui-modal-b" }, [o.body, err]),
+      h("div", { class: "ui-modal-b" }, o.body),
+      err,  // 在滚动区外面：内容再长也看得见
       foot
     ]);
     var overlay = h("div", { class: "ui-modal", role: "dialog", "aria-modal": "true", "aria-labelledby": id }, dialog);
-    var closed = false;
+    var closed = false, working = false;  // working：请求还没回来，这时不让关（回来的结果要有地方说）
+    function mayClose() { return !working && (!o.canClose || o.canClose()); }
     function close(v) {
       if (closed) return;
       closed = true;
@@ -134,16 +136,17 @@
     }
     function onKey(e) {
       if (modalRoot.lastElementChild !== overlay) return;  // 叠了几个框时只有最上面那个处理按键
-      if (e.key === "Escape") { e.stopImmediatePropagation(); close(false); }
+      if (e.isComposing || e.keyCode === 229) return;  // 输入法选字时的 Esc 是取消候选词
+      if (e.key === "Escape") { e.stopImmediatePropagation(); if (mayClose()) close(false); }
       else if (e.key === "Tab") {  // 焦点留在对话框里
-        var f = dialog.querySelectorAll("button:not([disabled]), input:not([disabled]), select:not([disabled]), a[href]");
+        var f = dialog.querySelectorAll("button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href]");
         if (!f.length) return;
         var first = f[0], last = f[f.length - 1];
         if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
         else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
       }
     }
-    overlay.addEventListener("mousedown", function (e) { if (e.target === overlay) close(false); });
+    overlay.addEventListener("mousedown", function (e) { if (e.target === overlay && mayClose()) close(false); });
     document.addEventListener("keydown", onKey, true);
     modalRoot.appendChild(overlay);
     document.body.classList.add("ui-modal-open");
@@ -155,7 +158,7 @@
     return {
       close: close, el: overlay, buttons: btns,
       error: function (msg) { err.textContent = msg || ""; },
-      busy: function (on) { Object.keys(btns).forEach(function (k) { btns[k].disabled = !!on || !!btns[k].getAttribute("data-off"); }); }
+      busy: function (on) { working = !!on; Object.keys(btns).forEach(function (k) { btns[k].disabled = !!on || !!btns[k].getAttribute("data-off"); }); }
     };
   }
 
@@ -260,6 +263,8 @@
     ]);
     var more = moreDetails(r);
     var tune = h("a", { class: "ui-btn ui-btn-sm", href: "/tune?code=" + encodeURIComponent(r.symbol), text: L("调阈值") });
+    var edit = h("button", { type: "button", class: "ui-btn ui-btn-sm", text: L("编辑"), "data-edit": r.symbol, "aria-label": L("编辑 {s}", { s: r.symbol }),
+                             onclick: function () { editor.open(r.symbol); } });
     var del = h("button", { type: "button", class: "ui-btn ui-btn-sm ui-btn-ghost hd-del", text: L("删除"), "data-remove": r.symbol,
                             onclick: function () { openRemove(r); } });
     return h("article", { class: "ui-card hd-card", "data-symbol": r.symbol }, [
@@ -276,7 +281,7 @@
       ]),
       facts,
       more,
-      h("div", { class: "hd-card-f" }, [tune, h("span", { class: "hd-spacer" }), del])
+      h("div", { class: "hd-card-f" }, [edit, tune, h("span", { class: "hd-spacer" }), del])
     ]);
   }
 
@@ -308,10 +313,22 @@
         }))
       ]));
     }
+    function tags(label, items) {
+      if (!items || !items.length) return;
+      parts.push(h("div", { class: "hd-more-block" }, [
+        h("div", { class: "hd-more-k", text: label }),
+        h("div", { class: "ui-chips" }, items.map(function (p) {
+          return h("span", { class: "hd-tag" }, [p.label, p.label !== p.symbol ? h("code", { class: "hd-tag-code", text: p.symbol }) : null]);
+        }))
+      ]));
+    }
+    tags(L("相关公司（{n}）", { n: (r.catalysts || []).length }), r.catalysts);
+    tags(L("板块指标"), r.indicators);
     var q = fmtQueries(r.queries), sq = fmtQueries(r.sector_queries);
     if (q) parts.push(h("div", { class: "hd-more-block" }, [h("div", { class: "hd-more-k", text: L("公司新闻检索词") }), h("div", { class: "hd-more-v", text: q })]));
     if (sq) parts.push(h("div", { class: "hd-more-block" }, [h("div", { class: "hd-more-k", text: L("板块新闻检索词") }), h("div", { class: "hd-more-v", text: sq })]));
     if (r.underlying) parts.push(h("div", { class: "hd-more-block" }, [h("div", { class: "hd-more-k", text: L("对应的主上市") }), h("code", { text: r.underlying })]));
+    if (r.note) parts.push(h("div", { class: "hd-more-block" }, [h("div", { class: "hd-more-k", text: L("补充背景") }), h("div", { class: "hd-more-v hd-note", text: r.note })]));
     if (!parts.length) return null;
     return h("details", { class: "ui-details hd-more" }, [h("summary", { text: L("完整的同业、夜间信号、检索词") }), h("div", { class: "hd-more-b" }, parts)]);
   }
@@ -337,15 +354,18 @@
           meta.length ? h("div", { class: "ui-row-meta" }, meta) : null
         ]),
         h("div", { class: "ui-row-control" }, w.removable
-          ? h("button", { type: "button", class: "ui-btn ui-btn-sm ui-btn-ghost hd-del", text: L("删除"), "data-remove": w.symbol,
-                          onclick: function () { openRemove(w); } })
-          : null)
+          ? [h("button", { type: "button", class: "ui-btn ui-btn-sm", text: L("编辑"), "data-edit": w.symbol, "aria-label": L("编辑 {s}", { s: w.symbol }),
+                           onclick: function () { editor.open(w.symbol); } }),
+             h("button", { type: "button", class: "ui-btn ui-btn-sm ui-btn-ghost hd-del", text: L("删除"), "data-remove": w.symbol,
+                           onclick: function () { openRemove(w); } })]
+          : w.edit_in ? h("button", { type: "button", class: "ui-btn ui-btn-sm", text: L("在 {s} 里编辑", { s: w.edit_in }), "data-edit": w.symbol,
+                                      onclick: function () { editor.open(w.edit_in, { at: [w.edit_theme, "overnight"] }); } }) : null)
       ]);
     });
     return h("section", { class: "hd-section", "aria-labelledby": "hd-h-watch" }, [
       h("div", { class: "hd-section-head" }, [
         h("h2", { class: "hd-section-title", id: "hd-h-watch" }, [L("只盯盘"), h("span", { class: "hd-count", text: String(ws.length) })]),
-        h("div", { class: "hd-section-sub", text: L("不是持仓，替持仓盯着的：夜间信号、ADR、关注的期货等。来自主题的要在主题文件里改。") })
+        h("div", { class: "hd-section-sub", text: L("不是持仓，替持仓盯着的：夜间信号、ADR、关注的期货等。来自主题的在对应持仓的“编辑”里改。") })
       ]),
       h("div", { class: "ui-card" }, h("div", { class: "ui-rows" }, rows))
     ]);
@@ -765,7 +785,7 @@
       var id = "hd-pk-" + p.kind + "-" + p.symbol.replace(/[^\w-]/g, "_");
       var fixed = p.toggleable === false;  // 并入已有主题：主题里原有的，勾选不改要写的东西
       var cb = h("input", { type: "checkbox", id: id, checked: p.chosen, disabled: busy || fixed,
-                            title: fixed ? L("并入已有主题时不改主题文件：要改就直接编辑主题文件") : null,
+                            title: fixed ? L("并入已有主题时不改主题：要改，加好之后点持仓卡片上的“编辑”") : null,
                             onchange: function () { toggle(A, p.symbol, cb.checked); } });
       return h("li", { class: "hd-pick" + (p.chosen ? "" : " is-off"), "data-pick": p.symbol }, [
         cb,
@@ -836,7 +856,7 @@
     }
     if (p.catalysts && p.catalysts.length) {
       rows.push(planRow(L("相关公司"), pickList(p.catalysts, A, L("相关")),
-        { part: "catalysts", help: L("大客户、供应商等：它们的财报进事件日历，新闻进简报。") }));
+        { part: "catalysts", help: L("大客户、供应商等：它们的财报进事件日历，归因时对照。") }));
     }
     if (p.rejected && p.rejected.length) {
       rows.push(h("details", { class: "ui-details hd-rejected", "data-part": "rejected", open: !!A.showRejected,
@@ -951,6 +971,12 @@
   }
 
   // ───────── 入口 ─────────
+
+  var editor = window.tsenHoldingEdit({
+    h: h, api: api, errText: errText, openModal: openModal, changesBlock: changesBlock, effectsBlock: effectsBlock, wrote: wrote,
+    modalOpen: function () { return modalRoot.children.length > 0 || removePending; },
+    afterWrite: function () { return S.data ? S.data.after_write : null; }
+  });
 
   openBtn.addEventListener("click", function () { openAdd(); renderAll(); focusSymbol(); });
 

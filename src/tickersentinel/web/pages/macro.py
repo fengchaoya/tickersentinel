@@ -1,9 +1,11 @@
 """宏观页（决策 21）：宏观变量的趋势小图、“谁动了”排行、财政部收益率曲线，数据都来自本地分钟线库（barstore.py）。
 
-- GET  /macro?window=today|24h|5d|1m&start=&end=&alert=<id>&live=1   页面
-  休市（周末、节假日）时预设窗口截到最近收盘（macro_data.market_end），live=1 截到现在
+- GET  /macro?window=today|24h|5d|1m|weekend&start=&end=&alert=<id>&live=1   页面
+  休市（周末、节假日）时预设窗口截到最近收盘（macro_data.market_end），live=1 截到现在；
+  weekend = 最近一段美股休市（决策 27，周末合约折算），不带 window 时休市中、又有周末合约数据就默认它，否则 24 小时
 - GET  /api/macro/series?（同上）    趋势小图：每个变量“较窗口起点的变化”，附窗口里的异动（画竖线）
-- GET  /api/macro/movers?（同上）    “谁动了”：变化 ÷ 平常的波动（z 值），从大到小
+- GET  /api/macro/movers?（同上）    “谁动了”：变化 ÷ 平常的波动（z 值），从大到小；周末窗口里只排有周末数据的、按日波动算，
+  在周末窗口的图上拖一段时页面带 start / end + wk=1，照周末的口径算那一段
 - GET  /api/macro/pair?a=&b=&（同上） 双轴对比图：两个变量 5 分钟变化的同期相关、领先滞后
 - GET  /api/macro/curve?days=180     财政部收益率曲线（日线）
 - POST /api/bars/refresh             现在补抓一轮（写请求：要带 token；预览模式下 409）；这一轮有没取到的放在 error
@@ -29,6 +31,7 @@ from tickersentinel.web import macro_data as md
 from tickersentinel.web.alerts_chart import shift
 from tickersentinel.web.common import render
 from tickersentinel.web.i18n import t, ui_display, ui_label
+from tickersentinel.weekend import current_closure, last_closure
 
 router = APIRouter()
 log = logging.getLogger(__name__)
@@ -51,11 +54,14 @@ _UNSET: Any = object()
 
 
 def window_of(ctx, window: str | None, start: str | None, end: str | None, alert: str | None,
-              live: bool = False, *, anchor: Any = _UNSET, closed_in: list | None = None) -> dict[str, Any]:
-    """解析时间窗口：{start, end, name, window, alert, anchored, skipped}。参数写错返回 400（不认识的预设窗口退回 24 小时）。
+              live: bool = False, *, anchor: Any = _UNSET, closed_in: list | None = None,
+              closure: Any = _UNSET) -> dict[str, Any]:
+    """解析时间窗口：{start, end, name, window, alert, anchored, skipped, closure, notes}。参数写错返回 400（不认识的预设窗口退回 24 小时）。
     预设窗口在休市时截到最近收盘（anchored = 截到的时刻），live 时截到现在；“24 小时 / 5 天”按交易时间往回数，
     skipped = 窗口里跳过的休市（live 时不跳：截到现在就是要看周末里比特币怎么动）。
-    anchor / closed_in：调用方已在线程里算好的 preset_state（window_async）；不传时这里现算（要拿 BarStore 的线程锁，路由里别直接用）。"""
+    “周末”：closure = 最近一段美股休市（weekend.last_closure），不截、不跳；交易日历给不出时退回 24 小时。
+    notes：“24 小时 / 5 天”：跨过已经重开的休市时给每个变量写“周末合约 vs 实际跳空”（series_payload 在线程里找那段休市）。
+    anchor / closed_in / closure：调用方已在线程里算好的 preset_state（window_async）；不传时这里现算（要拿 BarStore 的线程锁，路由里别直接用）。"""
     tz = ctx.settings.tz
     now = ctx.clock()
     alert_row = None
@@ -69,6 +75,14 @@ def window_of(ctx, window: str | None, start: str | None, end: str | None, alert
             raise HTTPException(404, t("没有这条异动：{a}", a=alert))
         alert_ts = _from_iso(alert_row["ts"])
     s, e = parse_time(start, tz), parse_time(end, tz)
+    if window == md.WEEKEND and alert_ts is None and s is None:
+        if closure is _UNSET:
+            closure = weekend_closure(ctx, now)
+        if closure is not None:
+            a, b, name = md.resolve_window(window, now, tz, closure=closure)
+            return {"start": a, "end": b, "name": name, "window": md.WEEKEND, "alert": None, "anchored": None,
+                    "skipped": [], "closure": closure, "notes": False}
+        window = "24h"
     closed: list = []
     if alert_ts is not None or s is not None or live or ctx.bars is None:
         anchor = None
@@ -83,8 +97,33 @@ def window_of(ctx, window: str | None, start: str | None, end: str | None, alert
     if b - a > MAX_CUSTOM_SPAN:
         a = b - MAX_CUSTOM_SPAN
     skipped = [(max(x, a), min(y, b)) for x, y in closed if x < b and y > a]
-    return {"start": a, "end": b, "name": name, "window": window if window in md.WINDOWS else None,
-            "alert": alert_row, "anchored": anchor, "skipped": skipped}
+    preset = window if window in md.WINDOWS else None
+    notes = alert_ts is None and s is None and (preset or "24h") in md.TRADING_WINDOWS
+    return {"start": a, "end": b, "name": name, "window": preset,
+            "alert": alert_row, "anchored": anchor, "skipped": skipped, "closure": None, "notes": notes}
+
+
+def weekend_closure(ctx, now: datetime):
+    """“周末”窗口的那段休市：now 所在的或最近一段已经开始的（weekend.last_closure）；交易日历给不出时 None。"""
+    try:
+        return last_closure(ctx.calendar, now)
+    except Exception:  # 交易日历超出范围
+        log.debug("算不出最近的休市", exc_info=True)
+        return None
+
+
+def default_window(ctx, now: datetime) -> str:
+    """不带 window 时的预设窗口：美股休市中（weekend.current_closure）、库里又有这段休市的周末合约数据时是“周末”，否则 24 小时。
+    要拿 BarStore 的线程锁：路由里放进线程。"""
+    if ctx.bars is None:
+        return "24h"
+    try:
+        c = current_closure(ctx.calendar, now)
+    except Exception:  # 交易日历超出范围
+        c = None
+    if md.weekend_default(c, ctx.settings, now) and md.has_weekend_data(ctx.bars, ctx.settings, c):
+        return md.WEEKEND
+    return "24h"
 
 
 def preset_state(ctx, window: str | None, now: datetime) -> tuple[datetime | None, list]:
@@ -92,6 +131,8 @@ def preset_state(ctx, window: str | None, now: datetime) -> tuple[datetime | Non
     要拿 BarStore 的线程锁：路由里放进线程（window_async）。"""
     anchor = md.market_end(ctx.bars, ctx.settings, now)
     w = window if window in md.WINDOWS else "24h"
+    if w == md.WEEKEND:  # 周末窗口不截、不跳（window_async 另算 closure）
+        return None, []
     if w not in md.TRADING_WINDOWS:
         return anchor, []
     end = anchor if anchor is not None and anchor < now else now
@@ -108,11 +149,18 @@ async def market_end_async(ctx) -> datetime | None:
 
 async def window_async(ctx, window: str | None, start: str | None, end: str | None, alert: str | None,
                        live: bool = False) -> dict[str, Any]:
-    """路由里用的 window_of：预设窗口的 market_end、休市在线程里算（见 market_end_async）。"""
+    """路由里用的 window_of：预设窗口的 market_end、休市在线程里算（见 market_end_async）。
+    不带 window（也不是异动、自定义）时按 default_window 挑：休市中、有周末合约数据时是“周末”。"""
+    now = ctx.clock()
+    if window is None and not alert and not start and ctx.bars is not None:
+        window = await asyncio.to_thread(default_window, ctx, now)
+    closure = None
+    if window == md.WEEKEND and not alert and not start:
+        closure = await asyncio.to_thread(weekend_closure, ctx, now)
     if alert or start or live or ctx.bars is None:
-        return window_of(ctx, window, start, end, alert, live, anchor=None)
-    anchor, closed = await asyncio.to_thread(preset_state, ctx, window, ctx.clock())
-    return window_of(ctx, window, start, end, alert, live, anchor=anchor, closed_in=closed)
+        return window_of(ctx, window, start, end, alert, live, anchor=None, closure=closure)
+    anchor, closed = await asyncio.to_thread(preset_state, ctx, window, now)
+    return window_of(ctx, window, start, end, alert, live, anchor=anchor, closed_in=closed, closure=closure)
 
 
 def anchored_info(ctx, anchor: datetime | None, live: bool) -> dict[str, Any] | None:
@@ -192,15 +240,20 @@ async def page(request: Request, window: str | None = None, start: str | None = 
                       "direction": r.get("direction"), "move_pct": r.get("move_pct")}
     fmt = "%Y-%m-%dT%H:%M"
     cand = w["anchored"]  # 截到现在时也要知道“最近收盘”在哪，页面上才能给“回到最近收盘”
-    if live and ctx.bars is not None:
+    if live and ctx.bars is not None and not w["closure"]:
         cand = await market_end_async(ctx)
+    weekend = None
+    if w["closure"] is not None:  # 周末窗口：说明这段休市、合约折算的口径
+        c = w["closure"]
+        weekend = {"last_close": c.last_close, "reopen": c.reopen, "closed": ctx.clock() < c.reopen, "days": len(c.days)}
     return render(
         request, "macro/index.html", nav="macro",
         windows=md.WINDOWS, current=params.get("window"), live=bool(params.get("live")), custom="start" in params, alert_info=alert_info,
         win_name=w["name"], win_start=w["start"], win_end=w["end"], warnings=warnings, query=urlencode(params),
         start_input=fmt_local(w["start"], tz, fmt), end_input=fmt_local(w["end"], tz, fmt),
         tzname=str(tz), has_store=ctx.bars is not None, has_fed=getattr(ctx, "fed", None) is not None,
-        anchored=anchored_info(ctx, cand, live) if not alert and not start else None, skipped=w["skipped"],
+        anchored=anchored_info(ctx, cand, live) if not alert and not start and not weekend else None, skipped=w["skipped"],
+        weekend=weekend,
         crypto=t("、").join(md.crypto_names(ctx.settings)),
         can_refresh=ctx.collector is not None and not ctx.readonly,
     )
@@ -212,7 +265,8 @@ async def api_series(request: Request, window: str | None = None, start: str | N
     ctx = request.app.state.ctx
     w = await window_async(ctx, window, start, end, alert, live)
     store = _store(ctx)
-    payload = await asyncio.to_thread(md.series_payload, store, ctx.settings, ctx.calendar, w["start"], w["end"], w["skipped"])
+    payload = await asyncio.to_thread(md.series_payload, store, ctx.settings, ctx.calendar, w["start"], w["end"], w["skipped"],
+                                      weekend=w["closure"], notes=w["notes"], now=ctx.clock())
     payload.update(name=w["name"], window=w["window"], alerts=alert_marks(ctx, w["start"], w["end"]),
                    anchored=w["anchored"].isoformat() if w["anchored"] else None,
                    alert_id=w["alert"]["id"] if w["alert"] else None, freshness=freshness(ctx))
@@ -221,11 +275,22 @@ async def api_series(request: Request, window: str | None = None, start: str | N
 
 @router.get("/api/macro/movers")
 async def api_movers(request: Request, window: str | None = None, start: str | None = None, end: str | None = None,
-                     alert: str | None = None, live: bool = False):
+                     alert: str | None = None, live: bool = False, wk: bool = False):
+    """wk=1（周末窗口的图上拖了一段，带 start / end）：这一段落在最近一段休市的周末窗口里时，照周末的口径排（合约折算、按日波动）。"""
     ctx = request.app.state.ctx
     w = await window_async(ctx, window, start, end, alert, live)
     store = _store(ctx)
-    payload = await asyncio.to_thread(md.movers, store, ctx.settings, ctx.calendar, w["start"], w["end"])
+    closure = w["closure"]
+    if closure is None and wk and start and not alert:
+        c = await asyncio.to_thread(weekend_closure, ctx, ctx.clock())
+        if c is not None:
+            ws, we = md.weekend_window(c, ctx.clock())
+            closure = c if w["start"] < we and w["end"] > ws else None
+    if closure is not None:
+        payload = await asyncio.to_thread(md.movers_weekend, store, ctx.settings, ctx.calendar, closure, w["start"], w["end"],
+                                          ctx.clock())
+    else:
+        payload = await asyncio.to_thread(md.movers, store, ctx.settings, ctx.calendar, w["start"], w["end"])
     payload["name"] = w["name"]
     return payload
 

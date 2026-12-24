@@ -1,0 +1,17 @@
+{#- 预览：原来 → 改后（/api/tune/plan 的 html；依据写在输入框下面，写到哪写在“写入”框里） #}
+{% macro wins(d) %}<span class="tn-wins">{% for w, v in d.rapid_pct|dictsort %}<span><i>{{ w }}′</i>{{ '%g'|format(v) }}</span>{% else %}{{ _('不推') }}{% endfor %}</span>{% endmacro %}
+{% macro days(d) %}{% for x in d.day_pct %}{{ '%g'|format(x) }}{% if not loop.last %} / {% endif %}{% else %}{{ _('不推') }}{% endfor %}{% endmacro %}
+{% if plan.unchanged %}
+<p class="muted">{{ _('和现在的标准一样，不用改。') }}</p>
+{% else %}
+<table>
+  <thead><tr><td></td><th scope="col">{{ _('原来') }}</th><th scope="col">{{ _('改后') }}</th></tr></thead>
+  <tbody>
+  {% for name, old, new in [(_('全天累计'), days(plan.old), days(plan.new)), (_('急涨急跌'), wins(plan.old), wins(plan.new))] %}
+  <tr><th scope="row">{{ name }}</th><td>{{ old }}</td>{% if old == new %}<td class="muted">{{ _('（不变）') }}</td>{% else %}<td class="tn-new">{{ new }}</td>{% endif %}</tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% if plan.sigma_pct and plan.new.day_pct %}<p class="muted">{{ _('改后全天最低一档约 {x} 倍日波动（σ≈{s}%）。', x='%.1f'|format(plan.new.day_pct[0] / plan.sigma_pct), s='%.1f'|format(plan.sigma_pct)) }}</p>{% endif %}
+{% endif %}
+{% for n in plan.notes %}<p class="muted">{{ _('注意：') }}{{ _(n) }}</p>{% endfor %}

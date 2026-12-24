@@ -1,6 +1,6 @@
 /* 总览页：
    - 选中的持仓：走势图（/api/overview/chart → ov-chart.js）和“原因”块；列表是服务器渲染的片段，选中状态在这里标
-   - 右侧抽屉（对话 / 消息流）的开合、标题行的提问框、页脚的时钟
+   - 右侧抽屉（对话 / 消息流）的开合、标题行的提问框
    - 消息流的实时推送（SSE /api/stream），抽屉收着时照收
    新消息的 HTML 由服务器用同一个模板渲染（我们自己的模板，正文已转义），这里只负责放到合适的位置：
    归因 / 跟帖挂到页面上对应的那条异动下面，其余的放在最上面。 */
@@ -8,40 +8,6 @@
   "use strict";
   var feed = document.getElementById("ov-feed");
   var live = document.getElementById("ov-live");
-  var clock = document.getElementById("ov-clock");
-
-  // ── 时钟：每 20 秒按设置的时区刷新一次 ──
-  if (clock && window.Intl && Intl.DateTimeFormat) {
-    var tz = clock.getAttribute("data-tz") || undefined;
-    var fmt = null;
-    try {
-      fmt = new Intl.DateTimeFormat(window.tsen.lang === "en" ? "en-US" : "zh-CN", {
-        timeZone: tz, year: "numeric", month: "2-digit", day: "2-digit", weekday: "short",
-        hour: "2-digit", minute: "2-digit", hourCycle: "h23"
-      });
-    } catch (e) { fmt = null; }
-    // 时区缩写：每次按当前时刻重算（常开的页面跨过夏令时切换后 CDT → CST，审查 frontother-5）；浏览器给的不是
-    // 2–5 个大写字母（“GMT+9”这类）时沿用服务器渲染时给的
-    var tzAbbr = (clock.textContent.trim().split(/\s+/).pop() || "");
-    if (!/^[A-Z]{2,5}$/.test(tzAbbr)) tzAbbr = "";
-    var abbrFmt = null;
-    try { abbrFmt = new Intl.DateTimeFormat("en-US", { timeZone: tz, timeZoneName: "short" }); } catch (e) { abbrFmt = null; }
-    var abbrNow = function (d) {
-      if (!abbrFmt || !abbrFmt.formatToParts) return tzAbbr;
-      var name = "";
-      abbrFmt.formatToParts(d).forEach(function (x) { if (x.type === "timeZoneName") name = x.value; });
-      return /^[A-Z]{2,5}$/.test(name) ? name : tzAbbr;
-    };
-    var tick = function () {
-      if (!fmt || !fmt.formatToParts) return;
-      var now = new Date(), p = {};
-      fmt.formatToParts(now).forEach(function (x) { p[x.type] = x.value; });
-      var ab = abbrNow(now);
-      clock.textContent = p.year + "-" + p.month + "-" + p.day + " " + (p.weekday || "") + " " +
-        p.hour + ":" + p.minute + (ab ? " " + ab : "");
-    };
-    setInterval(tick, 20000);
-  }
 
   // ── 选项卡（在右侧抽屉里）：对话（默认）| 消息流，记住上次停在哪个；看不见消息流时新推送记成未读，
   //    显示在“消息流”选项卡和标题行的按钮上。窗口够宽时停靠，开合状态记住；窄窗口里抽屉会盖住走势，打开页面时不自动弹出 ──

@@ -115,6 +115,9 @@ class MacroIndicator(_Base):
     # 在哪个交易所交易（exchange_calendars 的代码，如 XKRX）：ref: close 时“昨收”按这个交易所的交易日取。
     # 不写时按代码推断（.KS / .SZ 这类后缀、^KS11 这类常见指数，见 INDEX_EXCHANGES）；推断不出的按美股
     exchange: str | None = None
+    # 美股休市（周末、节假日）时用哪个 Hyperliquid 合约的涨跌接着画（决策 27，weekend.py）：auto = 按 WEEKEND_PROXIES 选
+    # （标普 → SP500、原油 → CL……，表里没有的不补）；写合约名（SP500，或带 dex 的 xyz:SP500）指定；null 不补。只用于网页和周末简报
+    weekend_proxy: str | None = "auto"
 
     @property
     def exchange_code(self) -> str | None:
@@ -715,10 +718,20 @@ class WeeklyBrief(_Base):
         return _check_hhmm(v)
 
 
+class WeekendBrief(_Base):
+    """开盘前的周末简报（决策 27）：每段美股休市（周末、连着周末的节假日）结束前推一份，不按星期几。
+    发送时刻 = 休市后美股夜盘重开（最后一个休市日美东 20:00）往前 minutes_before_reopen 分钟：默认 150 → 美东 17:30，
+    早于外汇 17:00 之后的 CME 18:00、首尔周一 09:00（冬天 = 周日美东 19:00）。新闻从休市前最后一个交易日收盘起算。"""
+    enabled: bool = True
+    minutes_before_reopen: int = Field(default=150, ge=30, le=24 * 60)  # 至少 30：看门狗过了定时点 10 分钟才补发，补发截止是重开
+    min_days: int = Field(default=2, ge=1, le=10)  # 只给连续休市这么多天以上的发（默认 2：单独一天的节假日不发）
+
+
 class Briefs(_Base):
     premarket: PremarketBrief = Field(default_factory=PremarketBrief)
     close: CloseBrief = Field(default_factory=CloseBrief)
     weekly: WeeklyBrief = Field(default_factory=WeeklyBrief)
+    weekend: WeekendBrief = Field(default_factory=WeekendBrief)
     max_news_per_symbol: int = 8
     events_days_ahead: int = 7  # 盘前 / 收盘简报里列出未来几天的事件（周报用 events.digest.days_ahead）
 
@@ -1056,7 +1069,7 @@ class ChatCfg(_Base):
 
 
 class FeishuSyncCfg(_Base):
-    """把事件日历同步成飞书日程、把每条异动 + 归因写进飞书多维表格（见 README「飞书日历与多维表格」）。
+    """把事件日历同步成飞书日程、把每条异动 + 归因写进飞书多维表格（见 docs/zh/feishu.md「飞书日历与多维表格」）。
 
     只需要 FEISHU_APP_ID / FEISHU_APP_SECRET（与 notify.provider 无关）。默认关闭：先开通权限、运行
     tsen feishu calendar-setup / bitable-setup，确认没问题再打开，常驻运行（tsen run）时就会自动同步。
@@ -1086,6 +1099,14 @@ class StorageCfg(_Base):
     bars_path: str = "data/bars.sqlite3"  # 分钟线库（barstore.py）：单独一个文件，主库保持小巧
 
 
+class WeekendCfg(_Base):
+    """美股休市（周末、节假日）时采 Hyperliquid 合约的行情（决策 27，weekend.py、jobs/collect.py）：宏观变量的周末替代合约 + 持仓的同名合约，
+    存在合约自己的代码下（xyz:SP500、xyz:MU），网页宏观页的“周末”视图和周日的开盘前简报用。要 sources.night.provider: hyperliquid。"""
+
+    enabled: bool = True
+    aliases: dict[str, str] = Field(default_factory=dict)  # 持仓代码 → 合约名（不写按 sources.night.aliases，再不写用同名；海外持仓用它的 ADR）
+
+
 class BarsCfg(_Base):
     """本地分钟线库的采集（jobs/collect.py）：宏观变量 + 持仓、基准、同业、夜间信号，tsen run 每隔一段时间补一次。"""
 
@@ -1101,8 +1122,14 @@ class BarsCfg(_Base):
     # 美股收盘后用 Alpaca SIP 整天替换当天的分钟线（Yahoo 盘前盘后没有成交量、盘中也会缺；jobs/sip_repair.py）。要 Alpaca key
     sip_repair: bool = True
     sip_repair_days: int = Field(default=5, ge=1, le=30)  # tsen run 每次查最近几个美股交易日里还没修过的
+    # 美股夜盘的正股成交（Alpaca SIP 21:00–04:00 + Blue Ocean 20:00–21:00）另存进 night_bars，只给研究导出，
+    # 不覆盖库里的 Hyperliquid 夜盘（jobs/night_sip.py）。要 Alpaca key
+    night_sip: bool = True
+    # tsen run 每次查最近几个交易日的夜里还没取过的（只查库；取过的不再请求）。默认 30：新加的代码、刚上线时自动补齐最近一个多月
+    night_sip_days: int = Field(default=30, ge=1, le=60)
     # 额外要存的代码（不在监控范围、也不是宏观变量的；例如研究要用的指数 ETF：[QQQ]）。只存分钟线，不检测、不显示
     extra_symbols: list[str] = Field(default_factory=list)
+    weekend: WeekendCfg = Field(default_factory=WeekendCfg)
 
 
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")

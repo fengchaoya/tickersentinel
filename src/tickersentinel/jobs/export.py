@@ -3,11 +3,15 @@
 tsen 只管采集、检测、推送；研究在单独的项目里做（例如 tickersentinel-research），通过这里导出的文件拿数据，
 不 import 本包——两边的依赖版本互不牵制。文件格式、列的含义见 docs/data-interface.md（改列要同步改文档和 SCHEMA_VERSION）。
 
-五种数据：
+七种数据：
 - events：用本地分钟线库重跑检测（和实盘同一套规则、无前视，tests/test_export.py 核对过和直接回放一致），
   每次“会推送的异动”一行，只有当时就知道的特征，不含之后的走势（那是研究项目的事）。默认顺带导出这些事件用到的
   分钟线（bars）和日收盘（daily）。
-- bars：分钟线库里的 K 线（1 分钟；设了 bars.keep_minute_days 时，超过它的是 5 分钟），白天和夜盘（hyperliquid）用 session 列分开。
+- bars：分钟线库里的 K 线（1 分钟；设了 bars.keep_minute_days 时，超过它的是 5 分钟），白天、夜盘（hyperliquid）和美股休市时的合约
+  （xyz:SP500 这类代码，hyperliquid_perp，决策 27）用 session 列分开（day / night / perp）。
+- hourly：这些合约的 1 小时线（bars_1h，全部时段、约 208 天起），研究周末合约和周一跳空用。
+- night：美股夜盘的正股成交（night_bars：Alpaca SIP 21:00–04:00、Blue Ocean 20:00–21:00，jobs/night_sip.py），和 bars 里
+  Hyperliquid 的夜盘合约分开；附每一晚取没取过、各来源几根（manifest 的 nights）。
 - daily：日收盘（实盘行情源：Yahoo + Alpaca 官方收盘），附这一天在该交易所的收盘时刻（close_utc），研究项目不用交易日历。
 - alerts / messages：主库里实盘推过的异动（含当时的归因、事后标注 label / notes）和全部推送记录。
 
@@ -28,19 +32,21 @@ from typing import Callable
 import pandas as pd
 
 from tickersentinel import __version__, paths
-from tickersentinel.barstore import BarStore
+from tickersentinel.barstore import NIGHT_SOURCES, PERP_SOURCES, BarStore  # 夜盘合约、休市时合约的来源（含摊开的 5 分钟线）
 from tickersentinel.config import Settings, exchange_of, is_pseudo, is_us_symbol
 from tickersentinel.detect.clock import Segment
 from tickersentinel.jobs.replay import ReplayResult, run_replay
 from tickersentinel.market_calendar import MarketCalendar
 from tickersentinel.models import Alert
 from tickersentinel.sources.base import PriceSource
-from tickersentinel.timeutil import UTC, utcnow
+from tickersentinel.storage import Storage
+from tickersentinel.timeutil import ET, UTC, utcnow
 
-SCHEMA_VERSION = 1
-NIGHT_SOURCES = ("hyperliquid",)
+SCHEMA_VERSION = 2  # 2：bars 的 session 多了 perp（美股休市时的合约），新增 hourly（2026-12-23）
 WARMUP_SESSIONS = 6  # 库里最早的几天只用来估基线（σ 要前 5 个同类段），不出事件
-MAIN_TABLES = ("alerts", "messages")
+# 主库能导出的：导出名 → (表, 按哪一列过滤 --since)
+MAIN_TABLES = {"alerts": ("alerts", "created_at"), "messages": ("messages", "sent_at"), "briefs": ("briefs", "created_at"),
+               "attributions": ("attribution_runs", "created_at")}
 
 
 # ───────────────────────── 分钟线库当行情源 ─────────────────────────
@@ -60,7 +66,7 @@ class StoredPriceSource(PriceSource):
     async def intraday_bars(self, symbols, start, end=None, *, prepost: bool = False):
         # prepost=False 时库里的盘前盘后 K 线也照给：回放按段（session_frame）切，用不到的时段不会被看到
         syms = [s for s in symbols if not is_pseudo(s)]
-        return await asyncio.to_thread(self.store.series, syms, start, end, exclude=NIGHT_SOURCES)
+        return await asyncio.to_thread(self.store.series, syms, start, end, exclude=(*NIGHT_SOURCES, *PERP_SOURCES))
 
     async def overnight_bars(self, symbols, start, end=None):
         syms = [s for s in symbols if not is_pseudo(s)]
@@ -146,9 +152,10 @@ def event_symbols(events: pd.DataFrame) -> list[str]:
 # ───────────────────────── 分钟线、日收盘 ─────────────────────────
 
 def bars_frame(store: BarStore, symbols: list[str], start: datetime, end: datetime | None = None) -> pd.DataFrame:
-    """长表：symbol, ts_utc（K 线起点）, open, high, low, close, volume, session（day / night）, source（数据来源）。"""
+    """长表：symbol, ts_utc（K 线起点）, open, high, low, close, volume, session（day / night / perp）, source（数据来源）。"""
     parts = []
-    for session, kw in (("day", {"exclude": NIGHT_SOURCES}), ("night", {"sources": NIGHT_SOURCES})):
+    for session, kw in (("day", {"exclude": (*NIGHT_SOURCES, *PERP_SOURCES)}), ("night", {"sources": NIGHT_SOURCES}),
+                        ("perp", {"sources": PERP_SOURCES})):
         for sym, df in store.series([s for s in symbols if not is_pseudo(s)], start, end, with_source=True, **kw).items():
             if df.empty:
                 continue
@@ -161,6 +168,49 @@ def bars_frame(store: BarStore, symbols: list[str], start: datetime, end: dateti
     out = pd.concat(parts, ignore_index=True).sort_values(["symbol", "ts_utc"], kind="stable")
     out["ts_utc"] = out["ts_utc"].map(lambda t: t.isoformat())
     return out.reset_index(drop=True)
+
+
+HOURLY_COLUMNS = ["symbol", "ts_utc", "open", "high", "low", "close", "volume", "source"]
+
+
+def hourly_frame(store: BarStore, symbols: list[str], start: datetime, end: datetime | None = None) -> pd.DataFrame:
+    """合约 1 小时线的长表（HOURLY_COLUMNS）：ts_utc = 小时的开始；没有成交的小时没有行。"""
+    parts = []
+    for sym, df in store.hourly(symbols, start, end, with_source=True).items():
+        x = df.reset_index(names="ts_utc")
+        x.insert(0, "symbol", sym)
+        parts.append(x)
+    if not parts:
+        return pd.DataFrame(columns=HOURLY_COLUMNS)
+    out = pd.concat(parts, ignore_index=True)[HOURLY_COLUMNS].sort_values(["symbol", "ts_utc"], kind="stable")
+    out["ts_utc"] = out["ts_utc"].map(lambda t: t.isoformat())
+    return out.reset_index(drop=True)
+
+
+NIGHT_COLUMNS = ["symbol", "session_day", "ts_utc", "open", "high", "low", "close", "volume", "trades", "source"]
+
+
+def night_frame(store: BarStore, symbols: list[str], start: datetime, end: datetime | None = None) -> pd.DataFrame:
+    """夜盘正股的长表（NIGHT_COLUMNS）。session_day = 这一晚属于的交易日（美东 20:00 以后算第二天）。"""
+    parts = []
+    for sym, df in store.night_series(symbols, start, end).items():
+        x = df.reset_index(names="ts_utc")
+        x.insert(0, "symbol", sym)
+        x.insert(1, "session_day", [(t.tz_convert(ET) + pd.Timedelta(hours=4)).date().isoformat() for t in x["ts_utc"]])
+        parts.append(x)
+    if not parts:
+        return pd.DataFrame(columns=NIGHT_COLUMNS)
+    out = pd.concat(parts, ignore_index=True)[NIGHT_COLUMNS].sort_values(["symbol", "ts_utc"], kind="stable")
+    out["ts_utc"] = out["ts_utc"].map(lambda t: t.isoformat())
+    out["trades"] = out["trades"].astype("Int64")
+    return out.reset_index(drop=True)
+
+
+def night_nights(store: BarStore, symbols: list[str], since: date | None) -> list[dict]:
+    """manifest 的 nights：取过的每一晚（含一根都没有的），研究项目据此分清“没成交”和“没取过”。"""
+    log = store.night_log(symbols, since)
+    return [{"symbol": r.symbol, "session_day": r.day, "rows": int(r.rows), "sip_rows": int(r.sip_rows),
+             "boats_rows": int(r.boats_rows)} for r in log.itertuples()]
 
 
 def exchange_for(symbol: str) -> str | None:
@@ -210,21 +260,34 @@ async def daily_frame(prices: PriceSource, symbols: list[str], lookback_days: in
 
 # ───────────────────────── 主库（实盘推过的） ─────────────────────────
 
-def main_table(db_path: Path, table: str, since: datetime | None = None) -> pd.DataFrame:
-    """主库的 alerts / messages 整表（只读打开）。since：alerts 按 created_at、messages 按 sent_at 过滤。"""
-    if table not in MAIN_TABLES:
+def main_table(db_path: Path, kind: str, since: datetime | None = None) -> pd.DataFrame:
+    """主库的 alerts / messages / briefs / attributions（attribution_runs 表）整表（只读打开）。since：按 MAIN_TABLES 里那一列过滤。
+    库不存在、旧库还没有这张表（attribution_runs 2026-12-23 才有，tsen run 打开过一次才建）时返回带列名的空表：
+    写出的 CSV 有表头，研究项目 pd.read_csv 读得进来（没有列的空表写出来只有一个换行，读的时候报 EmptyDataError）。"""
+    if kind not in MAIN_TABLES:
         raise ValueError(f"只能导出 {', '.join(MAIN_TABLES)}")
+    table, col = MAIN_TABLES[kind]
     if not db_path.exists():
-        return pd.DataFrame()
-    col = "created_at" if table == "alerts" else "sent_at"
+        return _empty_main_table(table)
     conn = sqlite3.connect(f"file:{db_path.resolve()}?mode=ro", uri=True)
     try:
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)).fetchone() is None:
+            return _empty_main_table(table)
         sql, params = f"SELECT * FROM {table}", ()
         if since is not None:
             sql, params = sql + f" WHERE {col} >= ?", (_iso(since),)
         return pd.read_sql_query(sql + " ORDER BY id", conn, params=params)
     finally:
         conn.close()
+
+
+def _empty_main_table(table: str) -> pd.DataFrame:
+    """按现在的表结构（storage._SCHEMA）给一张只有列名的空表。"""
+    st = Storage(":memory:")
+    try:
+        return pd.DataFrame(columns=[r[1] for r in st.conn.execute(f"PRAGMA table_info({table})")])
+    finally:
+        st.close()
 
 
 # ───────────────────────── 写文件 ─────────────────────────
@@ -241,7 +304,8 @@ def _git_commit() -> str | None:
     return (out.stdout.strip() or None) if out.returncode == 0 else None
 
 
-def write_table(df: pd.DataFrame, path: Path, kind: str, settings: Settings, params: dict) -> Path:
+def write_table(df: pd.DataFrame, path: Path, kind: str, settings: Settings, params: dict,
+                extra: dict | None = None) -> Path:
     """写 CSV（.csv.gz 自动压缩）和旁边的 <文件名>.manifest.json（格式版本、导出时刻、代码版本、参数、行数）。"""
     path.parent.mkdir(parents=True, exist_ok=True)
     df.to_csv(path, index=False)
@@ -251,6 +315,7 @@ def write_table(df: pd.DataFrame, path: Path, kind: str, settings: Settings, par
         "timezone_note": "所有 *_utc 列是 ISO 8601 的 UTC 时刻；day / session_day 是当地交易日",
         "params": params,
     }
+    manifest.update(extra or {})
     if kind == "events":
         manifest["rules"] = {s: settings.rules_for(s).model_dump(mode="json")
                              for s in sorted(set(df["symbol"])) if not df.empty}

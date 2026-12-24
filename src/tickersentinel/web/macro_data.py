@@ -23,6 +23,15 @@
 - “谁动了”（movers）：一段时间内的变化 ÷ 这个变量平常的波动 = z 值。平常的波动用这段之前 SIGMA_DAYS 天里
   不重叠 5 分钟变化的 MAD（× 1.4826），按 √(这段里有成交的分钟数 / 5) 放大——和检测的 σ 同一思路（决策 3），
   利率、原油、VIX 的涨跌就能放在一起比。
+- “周末”窗口（决策 27，weekend.py）：最近一段美股休市（weekend.last_closure），从休市前收盘前 2 小时到重开后 3 小时（截到现在），
+  不跳过、不压缩；休市中、又有周末合约的数据时页面默认是它。三类变量：
+  有周末合约的（weekend.weekend_proxies；持仓也算）：真实的点照常画到休市前最后一根，之后接“锚点值 × 合约从锚点起的涨跌”
+  （splice 的 log 模式，只补超过 WEEKEND_GAP 的空档：CME 每天停 1 小时、KOSPI 平日的夜里都不补），单独返回（weekend，图上画点线、
+  标“合约折算”），较起点的变化按休市前最后一根（锚点，和 weekend_moves 同一规则）算；
+  没有周末来源的（VIX、美元指数、收益率、韩元……）标“周末无交易”、灰掉，不编线；24 小时交易的（比特币）照常。
+  “谁动了”只排有周末数据的，按“周末涨跌 ÷ 平常一天的波动（近 20 个交易日日收益的标准差，只用真实数据）”排，标“合约折算、仅供参考”；
+- “24 小时 / 5 天”里跨过一段已经重开的休市时，每个有周末合约的变量附一行“周末合约 +x% · 实际跳空 +y%”（weekend_note），
+  这两个视图里不接合约的点。
 返回的图表时间都加上了本地时区偏移（web/alerts_chart.shift），图表库按 UTC 显示时看到的就是本地墙上时间。
 """
 
@@ -37,7 +46,9 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import pandas as pd
 
+from tickersentinel import weekend as wk
 from tickersentinel.agents.render import fmt_price
+from tickersentinel.barstore import PERP_SOURCES
 from tickersentinel.config import _infer_class, is_pseudo
 from tickersentinel.timeutil import UTC
 from tickersentinel.web import i18n
@@ -47,13 +58,18 @@ if TYPE_CHECKING:
     from tickersentinel.barstore import BarStore
     from tickersentinel.config import MacroIndicator, Settings
     from tickersentinel.market_calendar import MarketCalendar
+    from tickersentinel.weekend import Closure, WeekendMove
 
 MAX_POINTS = 800
 STEPS = (1, 5, 15, 30, 60, 240)  # 分钟
 REF_LOOKBACK = timedelta(days=3)  # 起点往回找多久（周一早上的窗口找得到周五收盘）
 SIGMA_DAYS = 14  # 估计“平常的波动”用多少个自然日（约 10 个交易日）
 MAD_SCALE = 1.4826
-WINDOWS = {"today": "今天", "24h": "24 小时", "5d": "5 天", "1m": "1 个月"}
+WINDOWS = {"today": "今天", "24h": "24 小时", "5d": "5 天", "1m": "1 个月", "weekend": "周末"}
+WEEKEND = "weekend"  # 周末窗口的 key（决策 27）
+WEEKEND_BEFORE = timedelta(hours=2)  # 周末窗口从休市前收盘再往前多看这么久（看得到收盘前怎么走的）
+WEEKEND_AFTER = timedelta(hours=3)  # 到重开（周日 20:00 美东）后这么久：期货、首尔、美股夜盘都已开出来
+WEEKEND_GAP = timedelta(hours=20)  # 空档超过这么久才用周末合约补：CME 每天停 1 小时、KOSPI 平日夜里（约 17.5 小时）都不补
 WINDOW_SPANS = {"24h": timedelta(hours=24), "5d": timedelta(days=5), "1m": timedelta(days=30)}
 ALERT_BEFORE = timedelta(hours=3)
 ALERT_AFTER = timedelta(minutes=90)
@@ -180,10 +196,12 @@ def count_back(end: datetime, span: timedelta, closed: list[tuple[datetime, date
 
 def resolve_window(window: str | None, now: datetime, tz, *, start: datetime | None = None, end: datetime | None = None,
                    alert_ts: datetime | None = None, anchor: datetime | None = None,
-                   closed: list[tuple[datetime, datetime]] | None = None) -> tuple[datetime, datetime, str]:
+                   closed: list[tuple[datetime, datetime]] | None = None,
+                   closure: "Closure | None" = None) -> tuple[datetime, datetime, str]:
     """(start, end, 名称)。优先级：异动（前 3 小时、后 90 分钟）> 自定义起止 > 预设窗口（默认 24 小时）。
     anchor（market_end 的结果）：预设窗口截到这一刻，不截到现在（“今天”= anchor 那一天）。
-    closed（closed_spans 的结果）：TRADING_WINDOWS 往回数时跳过这些休市。"""
+    closed（closed_spans 的结果）：TRADING_WINDOWS 往回数时跳过这些休市。
+    closure（weekend.last_closure 的结果）：“周末”窗口用；没有（交易日历出问题）时“周末”退回 24 小时。"""
     if alert_ts is not None:
         return alert_ts - ALERT_BEFORE, min(alert_ts + ALERT_AFTER, now), i18n.t("异动前后")
     if start is not None:
@@ -192,6 +210,11 @@ def resolve_window(window: str | None, now: datetime, tz, *, start: datetime | N
             raise ValueError(i18n.t("结束时间要晚于开始时间"))
         return start, e, i18n.t("自定义")
     w = window if window in WINDOWS else "24h"
+    if w == WEEKEND:
+        if closure is not None:
+            a, b = weekend_window(closure, now)
+            return a, b, i18n.t(WINDOWS[w])
+        w = "24h"
     if anchor is not None and anchor < now:
         now = anchor
     if w == "today":
@@ -201,6 +224,32 @@ def resolve_window(window: str | None, now: datetime, tz, *, start: datetime | N
     if w in TRADING_WINDOWS and closed:
         return count_back(now, WINDOW_SPANS[w], closed), now, i18n.t(WINDOWS[w])
     return now - WINDOW_SPANS[w], now, i18n.t(WINDOWS[w])
+
+
+def weekend_window(closure: "Closure", now: datetime) -> tuple[datetime, datetime]:
+    """“周末”窗口：休市前收盘前 WEEKEND_BEFORE 到重开后 WEEKEND_AFTER（还没到就截到现在）。不跳过休市、不截到最近收盘。"""
+    start = closure.last_close - WEEKEND_BEFORE
+    end = min(now, closure.reopen + WEEKEND_AFTER)
+    return start, max(end, start + timedelta(minutes=1))
+
+
+def weekend_default(closure: "Closure | None", settings: "Settings", now: datetime) -> bool:
+    """休市中这一刻该不该默认“周末”视图：休市至少 briefs.weekend.min_days 天（周末、长假；单独一天的节假日不算，和周末简报一致），
+    而且已经过了休市第一天美东 00:00——周五收盘后到 20:00 美股盘后、CME 到 17:00 都还在交易，那几个小时照常看“24 小时”。"""
+    if closure is None or len(closure.days) < settings.briefs.weekend.min_days:
+        return False
+    return now >= datetime.combine(closure.first, datetime.min.time(), tzinfo=wk.ET)
+
+
+def has_weekend_data(store: "BarStore", settings: "Settings", closure: "Closure") -> bool:
+    """这段休市里库里有没有任何一个周末合约的数据（页面在休市中默认“周末”的条件之一）：休市第一天美东 00:00 以后有成交才算。
+    只看每个合约最后一根，不扫表。"""
+    first00 = datetime.combine(closure.first, datetime.min.time(), tzinfo=wk.ET)
+    for code in sorted(set(wk.weekend_proxies(settings).values())):
+        t = store.last_ts(code)
+        if t is not None and t >= first00:
+            return True
+    return False
 
 
 def currency(symbol: str) -> str:
@@ -293,12 +342,16 @@ def proxy_beta(y: pd.Series, p: pd.Series) -> float | None:
     return beta
 
 
-def splice(y: pd.Series, p: pd.Series, beta: float) -> tuple[pd.Series, pd.Series]:
-    """收益率 y 的空档用期货 p 折算补上，返回 (补好的序列, 是否折算的标记)。
-    空档：期货有数据、收益率没有，而且前后两根真实数据相隔超过 PROXY_GAP（最后一根之后、第一根之前的也算，
-    只要离那一根超过 PROXY_GAP——最新的几分钟收益率只是还没到）。
-    折算：y(t) = y(锚点) + β·(ln p(t) − ln p(锚点))；锚点 = 空档前最后一根真实数据（第一根之前的空档用之后第一根），
-    锚点时刻的期货价取它之前最近一根（PROXY_ANCHOR 内），取不到的那段不补。"""
+def splice(y: pd.Series, p: pd.Series, beta: float = 1.0, *, mode: str = "diff", min_gap: timedelta = PROXY_GAP,
+           until: datetime | None = None) -> tuple[pd.Series, pd.Series]:
+    """y 的空档用替代品 p 折算补上，返回 (补好的序列, 是否折算的标记)。两种用法：
+    - 收益率夜里用国债期货（mode = diff，默认）：y(t) = y(锚点) + β·(ln p(t) − ln p(锚点))；
+    - 美股休市时用周末合约（mode = log，决策 27）：y(t) = y(锚点) · exp(β·(ln p(t) − ln p(锚点)))，β = 1 就是“锚点值 × 合约的涨跌”。
+    空档：p 有数据、y 没有，而且前后两根真实数据相隔超过 min_gap（最后一根之后、第一根之前的也算，
+    只要离那一根超过 min_gap——最新的几分钟收益率只是还没到）。until：已知 y 到这一刻之前都不会有数据（休市的重开时刻）：
+    最后一根之后的空档按“到 until 为止”算长短——周六上午离周五收盘还不到 WEEKEND_GAP，但这段休市一定超过。
+    锚点 = 空档前最后一根真实数据（第一根之前的空档用之后第一根），锚点时刻的 p 取它之前最近一根（PROXY_ANCHOR 内），
+    取不到的那段不补。"""
     flag = pd.Series(False, index=y.index)
     p = p[p > 0]
     if y.empty or p.empty:
@@ -307,16 +360,17 @@ def splice(y: pd.Series, p: pd.Series, beta: float) -> tuple[pd.Series, pd.Serie
     yv = y.to_numpy(dtype=float)
     pt = p.index.as_unit("ns").asi8
     lp = np.log(p.to_numpy(dtype=float))
-    gap = pd.Timedelta(PROXY_GAP).value
+    gap = pd.Timedelta(min_gap).value
     n = len(yt)
     pos = np.searchsorted(yt, pt, side="left")  # 第一根 >= t 的真实数据
     exact = (pos < n) & (yt[np.minimum(pos, n - 1)] == pt)
     has_prev, has_next = pos > 0, pos < n
     prev_t = np.where(has_prev, yt[np.maximum(pos - 1, 0)], 0)
     next_t = np.where(has_next, yt[np.minimum(pos, n - 1)], 0)
+    tail_t = np.maximum(pt, pd.Timestamp(until).as_unit("ns").value) if until is not None else pt
     in_gap = ~exact & np.where(
         has_prev & has_next, (next_t - prev_t) > gap,
-        np.where(has_prev, (pt - prev_t) > gap, (next_t - pt) > gap))
+        np.where(has_prev, (tail_t - prev_t) > gap, (next_t - pt) > gap))
     if not in_gap.any():
         return y, flag
     anchor_i = np.where(has_prev, pos - 1, pos)[in_gap]
@@ -326,7 +380,8 @@ def splice(y: pd.Series, p: pd.Series, beta: float) -> tuple[pd.Series, pd.Serie
     if not ok.any():
         return y, flag
     t_fill = pt[in_gap][ok]
-    v_fill = yv[anchor_i[ok]] + beta * (lp[in_gap][ok] - lp[j[ok]])
+    dlp = lp[in_gap][ok] - lp[j[ok]]
+    v_fill = yv[anchor_i[ok]] * np.exp(beta * dlp) if mode == "log" else yv[anchor_i[ok]] + beta * dlp
     idx = pd.to_datetime(t_fill, unit="ns", utc=y.index.tz is not None)
     if y.index.tz is not None:
         idx = idx.tz_convert(y.index.tz)
@@ -355,19 +410,97 @@ def _closes(ind: Indicator, sym: str, data: dict[str, pd.DataFrame], *,
     return spliced, mark, beta
 
 
-def _fill_runs(pts: list[tuple[int, float, bool]]) -> tuple[list[list[float]], list[list[float]]]:
-    """降采样后的点（时间, 值, 是否折算）→ (真实点, 虚线点)。虚线的每一段带上前后相邻的真实点，和实线接得上。"""
-    real = [[t, v] for t, v, f in pts if not f]
-    fill: list[list[float]] = []
-    for i, (t, v, f) in enumerate(pts):
-        if not f:
+REAL, FILL, WEEKEND_FILL = 0, 1, 2  # 点的来源：真实成交 / 收益率夜里的期货折算（虚线）/ 周末合约折算（点线）
+
+
+def _runs(pts: list[tuple[int, float, int]], kind: int) -> list[list[float]]:
+    """降采样后的点（时间, 值, 来源）里来源为 kind 的几段。每一段带上前后相邻的别的点，和实线接得上。"""
+    out: list[list[float]] = []
+    for i, (t, v, k) in enumerate(pts):
+        if k != kind:
             continue
-        if (i == 0 or not pts[i - 1][2]) and i > 0:
-            fill.append([pts[i - 1][0], pts[i - 1][1]])
-        fill.append([t, v])
-        if i + 1 < len(pts) and not pts[i + 1][2]:
-            fill.append([pts[i + 1][0], pts[i + 1][1]])
-    return real, fill
+        if i > 0 and pts[i - 1][2] != kind:
+            out.append([pts[i - 1][0], pts[i - 1][1]])
+        out.append([t, v])
+        if i + 1 < len(pts) and pts[i + 1][2] != kind:
+            out.append([pts[i + 1][0], pts[i + 1][1]])
+    return out
+
+
+def _fill_runs(pts: list[tuple[int, float, int]]) -> tuple[list[list[float]], list[list[float]], list[list[float]]]:
+    """降采样后的点（时间, 值, 来源）→ (真实点, 期货折算的虚线点, 周末合约折算的点线点)。"""
+    return [[t, v] for t, v, k in pts if k == REAL], _runs(pts, FILL), _runs(pts, WEEKEND_FILL)
+
+
+def weekend_splice(close: pd.Series, perp: pd.Series, closure: "Closure") -> tuple[pd.Series, pd.Series]:
+    """原序列 close 在这段休市里的空档用周末合约 perp 接上（splice 的 log 模式，β = 1：锚点值 × 合约从锚点起的涨跌）。
+    只用这段休市采集时段里的合约（以前几个周末的不接），只补超过 WEEKEND_GAP 的空档，最后一根之后的空档按到重开为止算长短。
+    锚点 = 空档前最后一根真实数据、合约取它之前 PROXY_ANCHOR 内最近一根：和 weekend.weekend_moves 同一规则（ANCHOR_TOLERANCE）。"""
+    p = perp[(perp.index >= pd.Timestamp(closure.window[0])) & (perp.index <= pd.Timestamp(closure.window[1] + timedelta(days=1)))]
+    return splice(close, p, 1.0, mode="log", min_gap=WEEKEND_GAP, until=closure.reopen)
+
+
+@dataclass
+class WeekendInfo:
+    """“周末”窗口里一个变量的周末状态：contract = 有合约、接上了；missing = 有合约但这段休市没有可用的数据（没采到、锚点时刻没有成交）；
+    none = 没有周末来源（VIX、收益率……）；crypto = 本来就 24 小时交易。"""
+
+    status: str
+    proxy: str | None = None  # 合约（库里的代码，xyz:SP500）
+    move: "WeekendMove | None" = None
+
+
+def weekend_status(ind: Indicator, sym: str, mapping: dict[str, str], moves: dict[str, "WeekendMove"]) -> WeekendInfo:
+    if _infer_class(sym) == "crypto":
+        return WeekendInfo("crypto")
+    code = mapping.get(sym) or mapping.get(ind.symbol)
+    if not code:
+        return WeekendInfo("none")
+    mv = moves.get(sym)
+    return WeekendInfo("contract", code, mv) if mv is not None else WeekendInfo("missing", code)
+
+
+def _weekend_context(store: "BarStore", settings: "Settings", closure: "Closure", end: datetime,
+                     picks: dict[str, tuple[str, bool]], now: datetime | None = None
+                     ) -> tuple[dict[str, str], dict[str, "WeekendMove"], dict[str, pd.Series]]:
+    """(原代码 → 合约, weekend_moves 的结果, 合约的收盘序列)：只取这次图上画的代码。
+    周末涨跌和实际跳空按现在（now）算，不按窗口终点：窗口止于重开后 3 小时（周日 23:00 美东），美股持仓的重开却是周一 04:00 的盘前。"""
+    full = wk.weekend_proxies(settings)
+    syms = {s for s, _ in picks.values()}
+    mapping = {s: c for s, c in full.items() if s in syms}
+    moves = wk.weekend_moves(store, closure, max(end, now or end), mapping) if mapping else {}
+    perps: dict[str, pd.Series] = {}
+    if moves:
+        got = store.series(sorted({m.proxy for m in moves.values()}), closure.window[0] - timedelta(hours=1),
+                           min(end, closure.window[1] + timedelta(days=1)), sources=PERP_SOURCES)
+        perps = {k: df["close"].dropna() for k, df in got.items() if not df.empty}
+    return mapping, moves, perps
+
+
+def latest_reopened(calendar: "MarketCalendar | None", start: datetime, end: datetime, min_days: int = 1) -> "Closure | None":
+    """[start, end] 里最近一段已经重开的休市（收盘在窗口里、重开也在窗口里、至少 min_days 天）：“24 小时 / 5 天”的“周末合约 vs 实际跳空”用。"""
+    if calendar is None:
+        return None
+    try:
+        cs = wk.closures(calendar, start, end)
+    except Exception:  # 交易日历超出范围
+        return None
+    done = [c for c in cs if c.last_close >= start and c.reopen <= end and len(c.days) >= min_days]
+    return done[-1] if done else None
+
+
+def weekend_notes(store: "BarStore", settings: "Settings", closure: "Closure", end: datetime,
+                  syms: Iterable[str]) -> dict[str, dict[str, Any]]:
+    """代码 → {pct, reopen_pct, contract}：这段休市里合约折算的涨跌和重开时实际的跳空（都较休市前最后一根），只给已经重开的。"""
+    full = wk.weekend_proxies(settings)
+    mapping = {s: full[s] for s in set(syms) if s in full}
+    out: dict[str, dict[str, Any]] = {}
+    for sym, m in (wk.weekend_moves(store, closure, end, mapping) if mapping else {}).items():
+        if m.reopen_pct is None or m.reopen_ts is None or m.reopen_ts > end:
+            continue
+        out[sym] = {"pct": round(m.pct, 4), "reopen_pct": round(m.reopen_pct, 4), "contract": m.proxy,
+                    "anchor_ts": m.anchor_ts.isoformat(), "reopen_ts": m.reopen_ts.isoformat()}
+    return out
 
 
 def hours_per_day(close: pd.Series) -> float | None:
@@ -411,11 +544,16 @@ def has_gap(times: list[int], step: int) -> bool:
 
 
 def series_payload(store: "BarStore", settings: "Settings", calendar: "MarketCalendar | None",
-                   start: datetime, end: datetime, skipped: Iterable[tuple[datetime, datetime]] = ()) -> dict[str, Any]:
-    """趋势小图：每个变量的实际值（points / fill 是 [图表时间, 值]），附窗口起点的参照值 base 和较起点的变化 change（bp 或 %）。
+                   start: datetime, end: datetime, skipped: Iterable[tuple[datetime, datetime]] = (), *,
+                   weekend: "Closure | None" = None, notes: bool = False, now: datetime | None = None) -> dict[str, Any]:
+    """趋势小图：每个变量的实际值（points / fill / weekend 是 [图表时间, 值]），附窗口起点的参照值 base 和较起点的变化 change（bp 或 %）。
     按分组排好（TOP_GROUPS 在前）；库里没有数据的变量也列出来（items 里 points 为空）。
     收益率有期货折算的部分放在 fill（画虚线），proxy 写明用的哪个期货、beta_bp = 期货涨 1% 时收益率变几个 bp。
-    compress：只在交易时段有数据（hours_per_day < SESSION_HOURS），小图把各段拼起来。"""
+    compress：只在交易时段有数据（hours_per_day < SESSION_HOURS），小图把各段拼起来。
+    weekend（“周末”窗口的那段休市）：有周末合约的变量接上合约折算的点（weekend，画点线），base = 休市前最后一根（锚点），
+    weekend_status 写明是哪一类（contract / missing / none / crypto，见 WeekendInfo）；其余变量的 base 也取休市前最后一根。
+    notes（“24 小时 / 5 天”）：窗口里跨过一段已经重开的休市（latest_reopened）时，有周末合约的变量附 weekend_note
+    （合约折算的涨跌、实际跳空），不接点。"""
     tz = settings.tz
     inds = indicators(settings)
     step = step_minutes(start, end, skipped)
@@ -423,6 +561,16 @@ def series_payload(store: "BarStore", settings: "Settings", calendar: "MarketCal
     wanted = {s for s, _ in picks.values()} | {ind.proxy for ind in inds if ind.proxy}
     lookback = start - max(REF_LOOKBACK, timedelta(days=CLASSIFY_DAYS))
     data = store.series(wanted, lookback, end)
+    mapping: dict[str, str] = {}
+    moves: dict[str, WeekendMove] = {}
+    perps: dict[str, pd.Series] = {}
+    mid = None
+    if weekend is not None:
+        mapping, moves, perps = _weekend_context(store, settings, weekend, end, picks, now)
+        mid = pd.Timestamp(wk.pivot(weekend))
+    reopen = (latest_reopened(calendar, start, end, settings.briefs.weekend.min_days)
+              if notes and weekend is None else None)
+    note_of = weekend_notes(store, settings, reopen, end, {s for s, _ in picks.values()}) if reopen is not None else {}
     groups: dict[str, list[dict[str, Any]]] = {}
     last_ts: datetime | None = None
     for ind in inds:
@@ -431,9 +579,17 @@ def series_payload(store: "BarStore", settings: "Settings", calendar: "MarketCal
                                 "kind": ind.kind, "unit": ind.unit, "symbol": sym, "futures": fut,
                                 "sub_tag": sub_tag(sym) if fut else None, "holding": ind.holding, "group": ind.group,
                                 "prefix": currency(sym) if ind.holding else None, "sigma_day": None,
-                                "points": [], "fill": [], "proxy": None, "beta_bp": None,
+                                "points": [], "fill": [], "weekend": [], "proxy": None, "beta_bp": None,
                                 "change": None, "value": None, "base": None, "value_implied": False,
-                                "compress": False, "hours_per_day": None}
+                                "compress": False, "hours_per_day": None,
+                                "weekend_status": None, "weekend_proxy": None, "weekend_pct": None, "reopen_pct": None,
+                                "weekend_note": note_of.get(sym)}
+        winfo = weekend_status(ind, sym, mapping, moves) if weekend is not None else None
+        if winfo is not None:
+            item["weekend_status"], item["weekend_proxy"] = winfo.status, winfo.proxy
+            if winfo.move is not None:
+                item["weekend_pct"] = round(winfo.move.pct, 4)
+                item["reopen_pct"] = round(winfo.move.reopen_pct, 4) if winfo.move.reopen_pct is not None else None
         close, mark, beta = _closes(ind, sym, data)
         if close is not None and not close.empty:
             recent = close[close.index >= pd.Timestamp(end - timedelta(days=CLASSIFY_DAYS))]
@@ -443,24 +599,46 @@ def series_payload(store: "BarStore", settings: "Settings", calendar: "MarketCal
             item["sigma_day"] = sigma_day(real[real.index >= pd.Timestamp(end - timedelta(days=CLASSIFY_DAYS))],
                                           ind.kind, hpd)
             session_only = hpd is not None and hpd < SESSION_HOURS
+            kinds = mark.astype(int) if mark is not None else pd.Series(REAL, index=close.index)
             ref = base_value(close, start)
+            if winfo is not None and weekend is not None:
+                # 周末窗口：较起点 = 较休市前最后一根（有合约的就是锚点，和 weekend_moves 一致）；比特币较休市前的收盘
+                if winfo.status == "contract" and winfo.move is not None:
+                    perp = perps.get(winfo.move.proxy)
+                    if perp is not None:
+                        spliced, wmark = weekend_splice(close, perp, weekend)
+                        if wmark.any():
+                            kinds = kinds.reindex(spliced.index).fillna(WEEKEND_FILL).astype(int)
+                            close = spliced
+                    ref = winfo.move.anchor
+                elif winfo.status == "crypto":
+                    ref = base_value(close, weekend.last_close)
+                else:
+                    pre = real[(real.index < mid) & (real.index >= mid - pd.Timedelta(wk.STALE))]
+                    ref = float(pre.iloc[-1]) if len(pre) else ref
+                    if ((real.index >= mid) & (real.index <= pd.Timestamp(end))).any():
+                        # 已经重开（外汇周日 17:00、CME 18:00……）：不再是“周末无交易，只显示休市前的值”
+                        item["weekend_status"] = "reopened"
             inwin = (close.index >= pd.Timestamp(start)) & (close.index <= pd.Timestamp(end))
             win = close[inwin]
             if ref is not None and len(win):
-                frame = pd.DataFrame({"v": win, "f": (mark[inwin] if mark is not None else False)})
+                frame = pd.DataFrame({"v": win, "f": kinds[inwin]})
                 if step > 1:  # 桶内最后一根、画在它自己的时间（macro.js 的 moversQuery 按这个约定换算拖选的起止）
                     frame = last_in_bucket(frame.dropna(subset=["v"]), step)
-                pts = [(shift(t, tz), round(float(v), 6), bool(f))
+                pts = [(shift(t, tz), round(float(v), 6), int(f))
                        for t, v, f in zip(frame.index, frame["v"].to_numpy(dtype=float), frame["f"].to_numpy())
                        if math.isfinite(v)]
                 pts = drop_repeated_hour(pts)  # 冬令时切换那天本地 01:00–02:00 出现两遍：时间不能往回跳
-                item["points"], item["fill"] = _fill_runs(pts)
-                # 拼接只在窗口里真有空档时才做：窗口落在一个交易时段里（盘中的异动窗口、股指换成现货的窗口）照常和其他图对齐
-                item["compress"] = session_only and has_gap([p[0] for p in pts], step)
+                item["points"], item["fill"], item["weekend"] = _fill_runs(pts)
+                # 拼接只在窗口里真有空档时才做：窗口落在一个交易时段里（盘中的异动窗口、股指换成现货的窗口）照常和其他图对齐；
+                # 接了周末合约的不拼（周末那段已经连上了）
+                item["compress"] = session_only and not item["weekend"] and has_gap([p[0] for p in pts], step)
                 if item["fill"]:
                     item["proxy"], item["beta_bp"] = ind.proxy, round(beta, 1) if beta is not None else None
+                last_kind = int(kinds[inwin].iloc[-1])
                 item["value"] = float(win.iloc[-1])
-                item["value_implied"] = bool(mark[inwin].iloc[-1]) if mark is not None else False
+                item["value_implied"] = last_kind != REAL
+                item["value_weekend"] = last_kind == WEEKEND_FILL
                 item["base"] = ref
                 item["change"] = change(ind.kind, float(win.iloc[-1]), ref)
                 if not item["value_implied"]:
@@ -469,9 +647,21 @@ def series_payload(store: "BarStore", settings: "Settings", calendar: "MarketCal
         groups.setdefault(ind.group, []).append(item)
     top = [g for name in TOP_GROUPS if (g := i18n.t(name)) in groups]
     groups = {g: groups[g] for g in dict.fromkeys([*top, *groups])}
-    return {"start": start.isoformat(), "end": end.isoformat(), "start_local": shift(start, tz), "end_local": shift(end, tz),
-            "step_minutes": step, "data_until": last_ts.isoformat() if last_ts else None,
-            "groups": [{"name": g, "items": items} for g, items in groups.items()]}
+    out = {"start": start.isoformat(), "end": end.isoformat(), "start_local": shift(start, tz), "end_local": shift(end, tz),
+           "step_minutes": step, "data_until": last_ts.isoformat() if last_ts else None,
+           "groups": [{"name": g, "items": items} for g, items in groups.items()], "weekend": None, "reopen": None}
+    if weekend is not None:
+        out["weekend"] = closure_info(weekend, end, tz)
+    if reopen is not None and note_of:
+        out["reopen"] = closure_info(reopen, end, tz)
+    return out
+
+
+def closure_info(c: "Closure", end: datetime, tz) -> dict[str, Any]:
+    """页面上说明这段休市：休市前收盘、重开（美东周日 20:00 的美股夜盘）、是不是还在休市（窗口终点还没到重开）。"""
+    return {"first": c.first.isoformat(), "last": c.last.isoformat(), "days": len(c.days),
+            "last_close": c.last_close.isoformat(), "reopen": c.reopen.isoformat(),
+            "last_close_local": shift(c.last_close, tz), "reopen_local": shift(c.reopen, tz), "closed": end < c.reopen}
 
 
 # ───────── 谁动了 ─────────
@@ -613,6 +803,66 @@ def movers(store: "BarStore", settings: "Settings", calendar: "MarketCalendar | 
     # 按 |z| 排：涨得最明显和跌得最明显的都排在前面（方向看颜色）；截取前几条时不会把大跌的变量截掉
     items.sort(key=lambda x: (x["z"] is None, -abs(x["z"] if x["z"] is not None else x["change"])))
     return {"start": start.isoformat(), "end": end.isoformat(), "items": items}
+
+
+daily_sigma = wk.daily_sigma  # “平常一天的波动”：和开盘前简报同一个函数（weekend.py，按交易所当地日期切、只用真实成交）
+
+
+def movers_weekend(store: "BarStore", settings: "Settings", calendar: "MarketCalendar | None", closure: "Closure",
+                   start: datetime, end: datetime, now: datetime | None = None) -> dict[str, Any]:
+    """“周末”窗口的谁动了：只排有周末数据的变量（有周末合约、接上了的，和 24 小时交易的比特币）。
+    变化：整个窗口时 = 较休市前最后一根（合约的就是 weekend_moves 的周末涨跌，已经重开的只算到重开前）；拖选一段时 = 这一段
+    首尾（含合约折算的点）的变化。z = 变化 ÷ 平常一天的波动（weekend.sigmas：休市前 20 个日收益，按交易所当地日期切，只用真实成交），
+    标 basis = daily；合约的标 implied。"""
+    inds = indicators(settings)
+    wstart = closure.last_close - WEEKEND_BEFORE
+    whole = start <= wstart
+    picks = {ind.key: pick_symbol(ind, calendar, wstart, max(end, wstart + timedelta(minutes=1))) for ind in inds}
+    mapping, moves, perps = _weekend_context(store, settings, closure, end, picks, now)
+    # 只要窗口和它前面一点（休市前的参照值）；平常一天的波动由 weekend.sigmas 自己读
+    data = store.series({s for s, _ in picks.values()}, min(start, closure.last_close) - timedelta(days=1), end)
+    sig = wk.sigmas(store, [s for s, _ in picks.values()], closure, {picks[i.key][0]: i.kind for i in inds})
+    items: list[dict[str, Any]] = []
+    for ind in inds:
+        sym, fut = picks[ind.key]
+        info = weekend_status(ind, sym, mapping, moves)
+        df = data.get(sym)
+        if info.status not in ("contract", "crypto") or df is None or df.empty:
+            continue
+        real = df["close"].dropna()
+        if real.empty:
+            continue
+        close = real
+        if info.status == "contract":
+            perp = perps.get(info.proxy) if info.proxy else None
+            if perp is None or info.move is None:
+                continue
+            close, _ = weekend_splice(real, perp, closure)
+        if whole and info.move is not None:
+            a, b = info.move.anchor, info.move.implied
+            chg = info.move.pct if ind.kind != "yield" else change(ind.kind, b, a)
+        else:
+            a = base_value(close, closure.last_close if whole else start)
+            b = asof_value(close, end)
+            if a is None or b is None:
+                continue
+            chg = change(ind.kind, b, a)
+        if chg is None:
+            continue
+        sd = sig.get(sym)
+        z = chg / sd if sd else None
+        m = info.move
+        items.append({"key": ind.key, "name": (ind.off_hours_name or ind.name) if fut else ind.name, "group": ind.group,
+                      "kind": ind.kind, "unit": ind.unit, "symbol": sym, "futures": fut,
+                      "change": round(chg, 4), "z": round(z, 3) if z is not None else None, "basis": "daily",
+                      "sigma_daily": round(sd, 4) if sd else None,
+                      "from": a, "to": b, "minutes": None, "proxy": None,
+                      "weekend": info.status, "contract": info.proxy, "implied": info.status == "contract",
+                      "reopen_pct": round(m.reopen_pct, 4) if whole and m is not None and m.reopen_pct is not None else None,
+                      "holding": ind.holding, "sub_tag": sub_tag(sym) if fut else None,
+                      "prefix": currency(sym) if ind.holding else None})
+    items.sort(key=lambda x: (x["z"] is None, -abs(x["z"] if x["z"] is not None else x["change"])))
+    return {"start": start.isoformat(), "end": end.isoformat(), "items": items, "mode": WEEKEND}
 
 
 # ───────── 对比图（双轴）：两个变量的相关与领先滞后 ─────────

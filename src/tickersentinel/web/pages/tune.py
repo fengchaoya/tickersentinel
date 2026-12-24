@@ -1,6 +1,6 @@
 """灵敏度页（/tune）：在网页里做 tsen scope tune 做的事（决策 19「调阈值」）。
 
-- GET  /tune?code=MU              页面：全部盯盘资产的警报标准总表；带 code 时下面是这一只的调整面板
+- GET  /tune?code=MU              页面：全部盯盘资产的警报标准总表；带 code 时换成左边一列资产、右边这一只的调整面板
 - GET  /partials/tune/table       总表（带日波动与“几倍日波动”：要取日线，所以页面先出不带的，再用这个换上）
 - GET  /api/tune/plan?code=&day=&rapid=&suggest=1
                                   改成这样会怎样（scope/tune.propose_tune，不回放）：suggest=1 按日波动给建议；
@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 from pathlib import Path
 from typing import Any
@@ -33,7 +34,6 @@ from tickersentinel.scope.tune import (
     current_rules,
     parse_numbers,
     propose_tune,
-    render_tune,
     resolve_target,
     tune_expected,
     tune_intent,
@@ -42,8 +42,7 @@ from tickersentinel.web import i18n
 from tickersentinel.web.common import render
 from tickersentinel.web.i18n import t, ui_display
 from tickersentinel.web.context import WebContext
-from tickersentinel.web.markdown import md_to_html
-from tickersentinel.web.tune_data import COUNT_DAYS, build_rows, fetch_sigmas, rule_sources
+from tickersentinel.web.tune_data import COUNT_DAYS, build_rows, fetch_sigmas, group_rows, rule_sources
 from tickersentinel.web.tune_jobs import Busy, TuneJobs
 
 router = APIRouter()
@@ -176,12 +175,14 @@ def plan_json(ctx: WebContext, plan) -> dict[str, Any]:
         return {"rapid_sigma": {str(w): (v / sig if sig else None) for w, v in d["rapid_pct"].items()},
                 "day_sigma": [(x / sig if sig else None) for x in d["day_pct"]]}
 
+    src = rule_sources(ctx.settings, plan.target)
+    old = {"day": day_text(plan.old["day_pct"]), "rapid": rapid_text(plan.old["rapid_pct"])}
     return {
-        "target": plan.target, "label": plan.label, "where": plan.where, "destination": plan.destination,
+        "target": plan.target, "label": plan.label, "where": plan.where, "destination": destination_text(plan),
         "sigma": sig, "basis": basis_text(plan), "unchanged": plan.unchanged, "notes": [t(n) for n in plan.notes],
-        "old": {"day": day_text(plan.old["day_pct"]), "rapid": rapid_text(plan.old["rapid_pct"]), **mults(plan.old)},
+        "old": {**old, **mults(plan.old)},
+        "now": {k: now_text(v, src[k]) for k, v in old.items()},  # 输入框下面那句：别处改过标准后，页面照这个更新
         "new": {"day": day_text(plan.new["day_pct"]), "rapid": rapid_text(plan.new["rapid_pct"]), **mults(plan.new)},
-        "html": str(md_to_html(render_plan(plan))),
         "can_write": plan.change is not None and not ctx.readonly,
     }
 
@@ -193,32 +194,19 @@ def basis_text(plan) -> str:
     return t(plan.basis)
 
 
-def render_plan(plan) -> str:
-    """方案的说明（markdown）：中文时就是 tsen scope tune 的 render_tune；英文时同样的结构写英文
-    （basis、notes、replay 是 scope/ 里生成的中文，过一下词表，认不出的照原样）。"""
-    if not i18n.is_en():
-        return render_tune(plan)
-    def _fmt(d: dict[str, Any]) -> tuple[str, str]:
-        rapid = ", ".join(f"{w}-min {v:g}%" for w, v in sorted(d["rapid_pct"].items()))
-        return rapid, "/".join(f"{x:g}" for x in d["day_pct"]) + "%"
+def now_text(value: str, source: str) -> str:
+    """输入框下面那句：现在的标准和它从哪来。"""
+    return t("现在 {v} · {s}", v=value or "—", s=source)
 
-    basis = basis_text(plan)
-    sig = f", daily σ≈{plan.sigma_pct:.1f}%" if plan.sigma_pct and "σ" not in plan.basis else ""
-    lines = [f"**Adjust alert thresholds for {plan.label}** ({basis}{sig})"]
-    (orap, oday), (nrap, nday) = _fmt(plan.old), _fmt(plan.new)
-    if plan.unchanged:
-        lines.append(f"- The thresholds are already set this way (sharp move {orap}; day {oday}); nothing to change")
-    else:
-        lines.append(f"- Sharp move: {orap} → {nrap}" if orap != nrap else f"- Sharp move: {orap} (unchanged)")
-        lines.append(f"- Day: {oday} → {nday}" if oday != nday else f"- Day: {oday} (unchanged)")
-        if plan.sigma_pct:
-            lines.append(f"- Lowest day level after the change ≈ {plan.new['day_pct'][0] / plan.sigma_pct:.1f}σ")
-        if plan.replay:
-            lines.append(f"- {t(plan.replay)}")
-        if plan.destination:
-            lines.append(f"- Write to: {plan.destination}")
-    lines += [f"- Note: {t(n)}" for n in plan.notes]
-    return "\n".join(lines)
+
+def destination_text(plan) -> str:
+    """写到哪（scope/tune.py 的 plan_change 写的中文，三种）的界面版。"""
+    if i18n.is_en():
+        for pat, en in ((r"(\S+) 里 (.+) 那一项的 alert", r"alert of \2 in \1"), (r"(\S+) 里 overnight 的 (.+)", r"overnight entry \2 in \1"),
+                        (r"(\S+) 的 overnight_alert", r"overnight_alert in \1")):
+            if m := re.fullmatch(pat, plan.destination):
+                return m.expand(en)
+    return plan.destination
 
 
 def _rows(ctx: WebContext, sigmas=None):
@@ -238,20 +226,25 @@ async def page(request: Request, code: str | None = None):
             target, where, theme, notes = resolve_target(ctx.settings, code)
             rows = {r.code: r for r in _rows(ctx)}
             cur = current_rules(ctx.settings, target)
+            if notes and theme:  # 点的是篮子成分（resolve_target 的说明只有这一种）：用能翻译的写法
+                notes = [t("{c} 是「{b}」的成分：整体的涨跌由篮子触发，所以调的是篮子的阈值；成分单独大动的门槛是主题 {k} 的 overnight_single_pct（现在 {x}%）",
+                           c=code, b=ui_display(ctx.settings.universe, target), k=theme,
+                           x=f"{ctx.settings.universe.themes[theme].overnight_single_pct:g}")]
+            day, rapid, src = day_text(cur["day_pct"]), rapid_text(cur["rapid_pct"]), rule_sources(ctx.settings, target)
             detail = {"code": code, "target": target, "where": where, "theme": theme, "notes": notes,
                       "label": ui_display(ctx.settings.universe, target), "row": rows.get(target),
-                      "day": day_text(cur["day_pct"]), "rapid": rapid_text(cur["rapid_pct"]),
-                      "sources": rule_sources(ctx.settings, target)}
+                      "day": day, "rapid": rapid, "sources": src,
+                      "now": {"day": now_text(day, src["day"]), "rapid": now_text(rapid, src["rapid"])}}
         except ScopeError as exc:
             error = str(exc)
-    return render(request, "tune/index.html", nav="tune", rows=_rows(ctx), sigmas_loaded=False, count_days=COUNT_DAYS,
+    return render(request, "tune/index.html", nav="tune", groups=group_rows(_rows(ctx)), sigmas_loaded=False, count_days=COUNT_DAYS,
                   detail=detail, error=error, code=code or "", has_prices=ctx.prices is not None,
                   can_replay=ctx.prices is not None or ctx.replay_prices is not None,
                   replay_days=DEFAULT_REPLAY_DAYS, max_replay_days=MAX_REPLAY_DAYS)
 
 
 @router.get("/partials/tune/table")
-async def table(request: Request, code: str | None = None):
+async def table(request: Request):
     ctx = await _fresh_ctx(request)
     sigmas, warn = None, None
     cache = _daily(request)
@@ -262,15 +255,16 @@ async def table(request: Request, code: str | None = None):
             sigmas = await asyncio.wait_for(fetch_sigmas(ctx.settings, cache), SIGMA_TIMEOUT)
         except Exception as exc:  # 含超时：表照样出，只是没有日波动
             warn = t("日线取不到，日波动一列空着（{e}）", e=type(exc).__name__)
-    return render(request, "tune/_table.html", rows=_rows(ctx, sigmas), sigmas_loaded=sigmas is not None,
-                  count_days=COUNT_DAYS, code=code or "", warn=warn)
+    # sigmas_loaded：取不到也算取完了，显示“—”，不留着加载条
+    return render(request, "tune/_table.html", groups=group_rows(_rows(ctx, sigmas)), sigmas_loaded=True, count_days=COUNT_DAYS, warn=warn)
 
 
 @router.get("/api/tune/plan")
 async def api_plan(request: Request, code: str, day: str | None = None, rapid: str | None = None, suggest: bool = False):
     ctx = await _fresh_ctx(request)
     plan = await make_plan(ctx, code, day, rapid, suggest=suggest, prices=_daily(request))
-    return plan_json(ctx, plan)
+    html = render(request, "tune/_plan.html", plan=plan).body.decode("utf-8")
+    return {**plan_json(ctx, plan), "html": html}
 
 
 # ───────── 回放对比（后台任务） ─────────
@@ -319,7 +313,7 @@ async def api_replay(request: Request):
 async def api_job(request: Request, job_id: int):
     job = _jobs(request).get(job_id)
     if job is None:
-        raise HTTPException(404, t("没有这个回放任务（网页服务重启过？重新点一次回放对比）"))
+        raise HTTPException(404, t("没有这个回放任务（网页服务重启过？再点一次“开始回放”）"))
     out = job.to_json()
     if job.status == "done" and job.result is not None:
         resp = render(request, "tune/_replay.html", job=job, diff=job.result)
@@ -377,7 +371,7 @@ async def api_apply(request: Request):
         return {"ok": False, "message": done.summary}
     new = done.settings
     effects = await _after_write(ctx, new)
-    lines = [t("已写入：{s}（{d}）", s=plan.change.summary, d=plan.destination), *effects, _tail(ctx)]
+    lines = [t("已写入：{s}（{d}）", s=plan.change.summary, d=destination_text(plan)), *effects, _tail(ctx)]
     return {"ok": True, "message": lines[0], "lines": lines[1:], "target": plan.target}
 
 

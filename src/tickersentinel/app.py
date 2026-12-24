@@ -24,6 +24,7 @@ from tickersentinel.events.digest import EventDigest
 from tickersentinel.events.hub import EventHub
 from tickersentinel.jobs.collect import BarCollector
 from tickersentinel.jobs.monitor import IntradayMonitor
+from tickersentinel.jobs.night_sip import night_sources
 from tickersentinel.jobs.sip_repair import sip_source
 from tickersentinel.llm.client import LLMClient, provider_key_env
 from tickersentinel.market_calendar import MarketCalendar
@@ -73,7 +74,7 @@ def release_stop_signals(loop: asyncio.AbstractEventLoop, sigs: list[int]) -> No
             pass
 
 
-JOB_LABELS = {"brief:premarket": "盘前简报", "brief:close": "收盘简报", "brief:weekly": "周报",
+JOB_LABELS = {"brief:premarket": "盘前简报", "brief:close": "收盘简报", "brief:weekly": "周报", "brief:weekend": "周末简报",
               "events:refresh": "刷新事件日历", "events:digest": "事件汇总"}
 
 
@@ -182,7 +183,6 @@ class App:
         self.digest = EventDigest(settings, self.events, self.storage, self.llm)
         # 每条推送都记进 messages 表（网页的消息流从这里读），发送失败照样抛出、补发逻辑不变
         self.notifier = RecordingNotifier(build_notifier(settings, force_console=dry_run, log=not dry_run), self.storage)
-        self.briefs = BriefBuilder(settings, self.calendar, self.prices, self.news, self.events, self.storage, self.llm)
         self.attributor = Attributor(settings, self.news, self.llm, events=self.events)
         # 分钟线库（决策 21）：预览 / dry_run 只读打开正式库（还没有就是空的内存库），不采集
         bars_path = settings.resolve_path(settings.storage.bars_path)
@@ -191,8 +191,12 @@ class App:
         self.fed = (FedOddsSource(settings, storage=self.storage, bars=self.bars)
                     if settings.macro.enabled and settings.macro.fed_odds.enabled else None)
         self.macro = MacroSource(settings, self.calendar, fed=self.fed) if settings.macro.enabled else None
+        # 周末简报读分钟线库里的周末合约（决策 27）和议息概率
+        self.briefs = BriefBuilder(settings, self.calendar, self.prices, self.news, self.events, self.storage, self.llm,
+                                   bars=self.bars, fed=self.fed)
         self.collector = (BarCollector(settings, self.calendar, self.bars, night=self.prices, macro=self.macro,
-                                       korea=korea_source(self.prices), sip=sip_source(settings))
+                                       korea=korea_source(self.prices), sip=sip_source(settings),
+                                       night_sip=night_sources(settings))
                           if settings.bars.enabled and not dry_run else None)
         self.monitor = IntradayMonitor(settings, self.calendar, self.prices, self.storage, self.notifier, self.attributor,
                                        macro=self.macro)
@@ -282,7 +286,10 @@ class App:
         await self.sync_feishu_alerts(now)  # 收盘后完成的归因、之前失败的写入在这里补上；顺便拉回标注
 
     def brief_windows(self, now: datetime) -> list[tuple[str, datetime, datetime]]:
-        """今天每种简报的（定时点，补发截止时间）：盘前简报只在开盘前补，收盘简报收盘后 6 小时内，周报当天 12 小时内。"""
+        """今天每种简报的（定时点，补发截止时间）：盘前简报只在开盘前补，收盘简报收盘后 6 小时内，周报当天 12 小时内，
+        周末简报在 now 所在的那段休市里、美股夜盘重开之前（jobs/scheduler.weekend_window）。"""
+        from tickersentinel.jobs.scheduler import weekend_window
+
         b, tz = self.settings.briefs, self.settings.tz
         local = now.astimezone(tz)
         today = local.date()
@@ -297,6 +304,8 @@ class App:
         if b.weekly.enabled and _WEEKDAYS[local.weekday()] == b.weekly.day_of_week:
             due = datetime.combine(today, time(*parse_hhmm(b.weekly.time)), tzinfo=tz)
             out.append(("weekly", due, due + timedelta(hours=12)))
+        if (wk := weekend_window(self.settings, self.calendar, now)) is not None:
+            out.append(("weekend", *wk))
         return out
 
     async def catch_up_briefs(self, now: datetime | None = None) -> None:
@@ -588,7 +597,7 @@ class App:
         """这几种定时任务今天（按改之前的设置）是不是已经做过了。"""
         out: set[str] = set()
         now = utcnow()
-        for kind in kinds & {"premarket", "close", "weekly"}:
+        for kind in kinds & {"premarket", "close", "weekly", "weekend"}:
             if self.brief_sent_today(kind, now):
                 out.add(kind)
         if "digest" in kinds and self._digest_done_today(now):

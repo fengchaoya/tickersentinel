@@ -23,7 +23,7 @@
   都在这里），`tsen run` 由 launchd 托管（决策 25）。项目文件夹（主检出，`dev` 分支）只放代码，它的 `data/` 停在 2026-12-12、只当备份。
   开发、看运行状况、导数据、上线的做法见「开发约定」的「正式运行与上线」。
 - 功能：
-  1. **定时简报**：盘前 / 收盘 / 周报。
+  1. **定时简报**：盘前 / 收盘 / 周报，周末和长假另有新一周夜盘开盘前的周末简报（决策 27）。
   2. **全天候异动监控**（默认每 60 秒；美股最多盯到 24x5——示例配置打开了夜盘，代码默认 `extended`，决策 16）：**只在急涨急跌时推送**，
      随后检索新闻与讨论，给出最可能的原因，附宏观快照（含市场隐含的议息概率，决策 23）；每个资产的灵敏度不同（以后可能纳入黄金、白银），在 `assets.yaml` 里增删资产、调灵敏度。
   3. **事件日历**（用户要求“提前收集，总结起来推送”）：持仓及相关公司（云厂商、英伟达 / AMD / 台积电……）的财报、大股东 / 内部人
@@ -59,8 +59,9 @@ src/tickersentinel/
 ├── production_guard.py    在项目文件夹里启动 tsen run / web、app 的正式服务又在跑时：run 拒绝、web 提醒
 ├── latency_probe.py       行情延迟探针（tsen probe，开发用）：Yahoo 1 分钟线 / 推流、Alpaca IEX 最新成交 / 推流、Naver 首尔，按成交时间戳量延迟
 ├── market_calendar.py     NYSE 交易日历（exchange_calendars：节假日、提前收盘、夜盘窗口）
-├── storage.py             主库 SQLite：已读新闻、alerts、简报、events、chat_messages、messages、飞书同步映射、kv
-├── barstore.py            分钟线库（单独的 data/bars.sqlite3）：1 分钟线、5 分钟线、财政部收益率曲线
+├── storage.py             主库 SQLite：已读新闻、alerts、attribution_runs（归因的输入）、简报、events、chat_messages、messages、飞书同步映射、kv
+├── barstore.py            分钟线库（单独的 data/bars.sqlite3）：1 分钟线、5 分钟线、周末合约的 1 小时线（bars_1h）、财政部收益率曲线
+├── weekend.py             美股休市（周末、节假日）的合约行情（决策 27）：休市时段、代码 → 周末合约的映射、合约折算的涨跌与实际跳空、平常一天的波动
 ├── fedwatch.py            议息概率的纯函数：ZQ 合约代码、按 CME FedWatch 的方法算每次会议的会前 / 会后利率（决策 23）
 ├── sources/               所有网络调用，失败抛 SourceError（base.py 接口、http.py 共享客户端）
 │   ├── prices_yfinance.py     行情主源（零配置；海外代码默认走它）
@@ -80,7 +81,7 @@ src/tickersentinel/
 ├── events/                hub.py 收集 → 归并到监控标的 → 取最可靠来源 → 入库；digest.py 每晚汇总
 ├── news/                  hub.py 并发聚合；dedupe.py 去重（URL + 标题相似度；公告只按 URL）
 ├── scope/                 监控范围：view 文字视图、discover 找候选打分、edit 写入 / 备份 / 撤销、health 联动体检、
-│                          tune 调阈值、chat 飞书 /scope
+│                          tune 调阈值、chat 飞书 /scope、details 网页上编辑每只的详细信息、yamltext 按位置改 yaml（注释不丢）
 ├── detect/                clock.py 切段（含首尔盘前盘后 EXTENDED_HOURS）、basket.py 同业篮子、baseline.py β / σ / 成交量画像、price.py 异动规则（纯函数）、
 │                          cooldown.py 冷却与去重（有状态，可从库恢复）、splits.py 现取分钟线按拆股换算、options.py（占位）
 ├── llm/                   base.py 供应商接口与工具执行、client.py 按任务路由、openai_compat / anthropic_api / lmstudio、prompts.py
@@ -120,6 +121,8 @@ setup.py / MANIFEST.in     打 wheel 时把 config/ 和 .env.example 拷成包�
   体检是 `checks.run_checks`（`tsen check` 只负责打印）。
 - **分钟线库**：`bars:collect` 每 2 分钟增量采集（`korea: naver` 时首尔股票用 Naver 采；顺带采本月起 9 个月的 ZQ 合约）；
   网页的宏观页、总览小走势线、异动走势图、议息概率读库。
+- **周末合约**（决策 27）：`bars:collect` 每轮另起后台任务，在每段美股休市的采集时段取 Hyperliquid 周末合约（存在 `xyz:SP500` 这类自己的代码下，来源 `hyperliquid_perp`）、
+  每天补一次 1 小时线 → 宏观页“周末”视图（接在原序列后面画点线）、周末简报（`weekend.weekend_moves`）、`tsen export hourly`；检测、回放不读。
 - **议息概率**：`MacroSource.snapshot` → `FedOddsSource.snapshot`（60 秒缓存）→ 异动推送一行、`/macro`、`tsen macro`、对话工具 `get_macro`、
   归因提示词（`macro_prompt_lines`）、总览底部一行；宏观页卡片直接用 `WebContext.fed`。
 - **macOS app**（决策 25）：外壳调 `appinfo` 看状态 → 首次设置（`tsen init` / `tsen migrate`）→ “启动盯盘”写 LaunchAgent plist、`launchctl bootstrap`
@@ -154,6 +157,8 @@ setup.py / MANIFEST.in     打 wheel 时把 config/ 和 .env.example 拷成包�
 6. **归因原则**（`llm/prompts.py`）：讲时间先后；先拆分板块与个股；找不到明确催化剂就直说；输出 JSON。候选新闻由程序编号，
    模型只引用编号，链接由程序替换（防编造网址）。
 7. **alerts 表是一个事件研究数据集**：存每次异动的特征和当时的归因，`label` / `notes` 留给事后标注、评估归因、校准阈值。
+   每次归因的输入和原始输出另存 `attribution_runs`（2026-12-23 起：当时取到的全部新闻带候选编号、新闻源报错、提示词、模型、原样输出；`alert_ids` 关联），
+   `tsen export attributions` 导出。
 8. **推送渠道开关** `notify.provider: console | telegram | feishu`：用户优先飞书（Telegram 暂缓），都不需要公网地址。缺密钥或没装 SDK 时
    警告并退回 console，不崩溃。飞书用 lark-oapi 的 `FeishuChannel`，不要直接用底层 `lark_oapi.ws.Client`（和运行中的事件循环冲突）。
    `FEISHU_CHAT_ID` 是群聊时只回答主人（`FEISHU_OWNER_OPEN_ID`，须 `ou_` 开头 > kv `feishu:user_open_id`，单聊自动记下）；不知道主人时群里的消息一律忽略（决策 14）。
@@ -191,6 +196,8 @@ setup.py / MANIFEST.in     打 wheel 时把 config/ 和 .env.example 拷成包�
     `tsen scope` 发现 → 打分 → 确认 → 写入（只经 `ScopeEditor.commit`：预览模式拒绝、按磁盘重算并核对预览的改前 / 改后与文件指纹、flock；
     可撤销、热更新；撤销只认属于现在这份配置的文件，`foreign_paths`；只盯盘的资产加成持仓时改原来那一项，assets.yaml 同一代码写两项报错）；提名候选由 Claude Code
     写 `data/scope_candidates/`（项目技能 add-holding），程序不调 API。网页灵敏度页和 `tsen scope tune` 用同一套函数（`scope/tune.py`）。
+    持仓页“编辑”改每只的名称、检索词、备注、主题和主题里的同业、夜间信号等（`scope/details.py`，commit kind `edit`）：只写变了的几行（`scope/yamltext.py`，改完核对，拿不准就拒绝），
+    共用的主题写明会影响谁；新字段要能在页面上改就加进 `ASSET_FIELDS` / `THEME_FIELDS`。
 20. **本机网页**（`web/`）：FastAPI + Jinja2 + htmx + Lightweight Charts（宏观页的趋势、对比图是 ECharts 6，断轴压掉没交易的时段），都在 `static/vendor/`，不需要 Node 构建。`tsen run` 内嵌；`tsen web` 可单独运行
     （不检测、不跑定时任务，但写同一个正式库；灵敏度页每个接口先重读别处改过的配置）。只限本机：回环地址、Host 校验、写请求带 token（重启后旧页面从 `/api/token` 换新的）。推送记进 messages 表，网页用 SSE 读；
     静态文件带版本号；用飞书推送时网页提问和飞书同一个会话（否则单独一个 web 会话）。导航八页：总览、异动、简报、日历、宏观、持仓、灵敏度、设置
@@ -205,15 +212,20 @@ setup.py / MANIFEST.in     打 wheel 时把 config/ 和 .env.example 拷成包�
     **异动列表、简报列表**（2026-12-20）按天分组，右栏是带条数的筛选项（`list.css`、`partials/facets.html`、`common.facet`；条数按其他几组筛选之后算，不管自己这一组）；
     整行可点但文字仍选得中；跟帖的源头是另一只时写出代码。**日历、宏观**（2026-12-20）同样去掉卡片：月历细线 + 色点（空心 = 预计），宏观页右栏吸顶的“谁动了”、
     小图按主栏宽度排列；弹出框用 `<details data-pop>`（点外面、Esc 收起在 app.js）。
+    **灵敏度**（2026-12-23，作者选的“分组框”）：灰底，一个板块一个白框，标题和说明在框外，框内用缩进的细线分行；总表按持仓 / 只盯盘 / 夜间篮子 / 夜间信号分框，选中一只时左边列表、右边三个框。
+    要逐项操作的设置类页面必须有看得见的分块边界（去掉卡片的版本作者退回过）；持仓、设置页保持旧样式，等作者定。
     **中英文界面**（2026-12-11）：侧栏“中 / EN”切换（cookie `tsen_lang`；`?lang=en` 也行；没选过按浏览器语言），只换网页上的文字，推送正文、简报、
     归因、对话回答是内容，照生成时的中文显示；异动触发说明、事件标题、篮子名在网页层另有英文版（不改底层文案）。
 21. **本地分钟线库与宏观页**（`barstore.py`、`jobs/collect.py`、`web/macro_data.py`）：单独的 `data/bars.sqlite3`，每 2 分钟增量采集，
-    新代码补 29 天，1 分钟线默认一直保留（`bars.keep_minute_days` 设了才压成 5 分钟线；2026-12-11 作者定：过后补不回来、研究要用）；**取数失败和休市分开**（yfinance 默认吞掉请求异常；夜盘有自己的游标，失败不推进，重启后从库里最后一根 hyperliquid 接上）；**拆股后换算库里的旧价格**
+    新代码补 29 天，1 分钟线默认一直保留（`bars.keep_minute_days` 设了才压成 5 分钟线；2026-12-11 作者定：过后补不回来、研究要用）；**取数失败和休市分开**（yfinance 默认吞掉请求异常；夜盘有自己的游标，失败不推进，重启后从库里最后一根 hyperliquid 接上；Hyperliquid 没成交的占位 K 线不入库，1 分钟线已取不到时摊开的 5 分钟线记 `hyperliquid_5m`、
+    不覆盖也不插进库里已有 K 线的 5 分钟桶，2026-12-23）；**拆股后换算库里的旧价格**
     （每 6 小时查 Yahoo 的拆股，`BarStore.apply_split` 按 Yahoo 换算过的日收盘逐根判断新旧，40 天内的拆股每次重扫）；回放、段开始估基线、走势图现取的分钟线也按日线的拆股换算（`detect/splits.py`，同一套判断；Yahoo 除权日那一行收盘为空时拆股记在 `attrs["splits"]`，官方日线补上主源缺的交易日，都没有时 `repair_daily` 用分钟价补）；宏观页的分组持仓在最上面、大宗商品第二
     （`TOP_GROUPS`），按较窗口起点的变化和 z 值排“谁动了”，收益率夜里用国债期货折算。“24 小时 / 5 天”按交易时间往回数（2026-12-20：除加密货币外都没有数据、超过 2 小时的空档算休市，跳过；`closed_spans` / `count_back`）。图上不画异动箭头（趋势小图和对比图都不画，异动看右侧列表）。对比视图默认双轴（左右各一个变量画实际值、可反转，图下是 5 分钟变化的相关与领先滞后，`/api/macro/pair`），原来的多变量较起点 % 是第二种方式；
     对比图的横轴只取图上变量的点（都不交易的周末、夜里省掉）。**美股的成交量用 Alpaca SIP 修补**（`jobs/sip_repair.py`）：Yahoo 盘前盘后没有成交量、
     盘中会缺了再攒到后面一分钟报；每个交易日盘后结束 20 分钟后用 SIP 整天替换 04:00–20:00 的 K 线（来源 alpaca_sip，upsert 不让别的来源覆盖），
-    历史用 `tsen bars --repair-volume`；`bars.extra_symbols` 额外存研究用的代码（如 QQQ）。
+    历史用 `tsen bars --repair-volume`；`bars.extra_symbols` 额外存研究用的代码（如 QQQ）。**夜盘的正股成交另存、不覆盖**（`jobs/night_sip.py`，2026-12-23）：
+    2026-12-06 起 23 小时交易，SIP 有了 21:00–04:00；单独的 `night_bars` 表（20:00–21:00 Blue Ocean、21:00 起 SIP、21:00–21:06 用逐笔重建去掉 FINRA 场外补报批次），
+    D 当天美东 08:30 后取；只给 `tsen export night`，网页、回放、检测照旧用 Hyperliquid 的夜盘。
 22. **首尔股票当持仓 + Naver 实时行情**（`sources/prices_naver_kr.py`、`detect/clock.py` 的 `EXTENDED_HOURS`、`Universe.underlying_map`）：
     Yahoo 的首尔分钟线延迟 20 分钟、每天止于 14:59（缺连续竞价尾段和收盘竞价）、没有 NXT，所以 `sources.prices.korea: naver`（默认 yfinance；
     非官方接口）时首尔分钟线 / 报价走 Naver：正规时段只用 KRX（收盘竞价那根记到 15:29），以外只用 NXT；取不到时整段退回 yfinance，
@@ -252,10 +264,20 @@ setup.py / MANIFEST.in     打 wheel 时把 config/ 和 .env.example 拷成包�
     2026-12-12 作者定）：设置、持仓、首次向导、配置修复都做在内核网页里（**API 优先**：页面只渲染 JSON 接口），外壳只留欢迎页的新建 / 导入；盯盘没跑时用
     **设置模式网页**（`tsen web --setup`：不建 App、内存库、随机端口、配置读不通也能起来、只开设置 / 持仓 / 向导和修复页）。能热应用的立即生效，其余横幅 + 一键重启。
     向导：基本 → 我的股票（可选找联动）→ 大模型 → 推送（网页上绑定飞书，自动记 chat_id）→ 数据源 → 检查并启动（最后一步才启动盯盘）；进度在 `data/setup.json`，
-    appinfo 的 `setup` 字段只有 `tsen init` 拷出示例时是 pending。持仓页复用 ScopeEditor（决策 19）。
+    appinfo 的 `setup` 字段只有 `tsen init` 拷出示例时是 pending。持仓页复用 ScopeEditor（决策 19），
+    加、改、删都不用手改 yaml（2026-12-23）。
     刚上市、日线不到 60 天的美股打不了分：查代码时就说明并改选“直接添加”，`propose`（命令行、飞书也用它）退成归入默认主题的方案，不报错。
     **密钥留在 `.env`、不进钥匙串**（临时签名每次更新 cdhash 都变，
     launchd 的服务读钥匙串会反复弹框、无人值守时失败；命令行、export 也读 .env），页面只显示填没填 + 末 4 位。修复页直接编辑原文（整套验证、指纹、备份进 settings_history）。
+
+27. **美股休市的合约行情**（`weekend.py`、`jobs/collect.py` 的 `collect_perps` / `collect_hourly`、`web/macro_data.py`、`agents/brief.py` 的 weekend；2026-12-23 作者定）：
+    分钟线随时能从免费源补，有积累价值的是周末。周末唯一像样的来源是 Hyperliquid 上 trade.xyz 的传统资产永续合约（周末涨跌和实际重开跳空的相关：ES / NQ 0.71、原油 0.90、
+    美股持仓对周一盘前 0.96–0.99；Upbit 的 USDT/韩元、币安都不能用）。**合约存在自己的代码下**（`xyz:MU`，来源 `hyperliquid_perp` / `_5m`），原代码一根不变，显示时按
+    “原序列休市前最后一根 × 合约从那一刻起的涨跌”接上；映射 `weekend_proxies`（宏观变量 `weekend_proxy`、持仓 `bars.weekend.aliases` > 夜盘别名 > 同名 > ADR），没有替代的
+    （VIX、美元指数、美债、韩元……）不补。采集时段 = 每段休市前一天 00:00 到最后一天 22:00 ET；游标只在成功时推进、追补最多 16 天（周一美东 11:00 以前开过一次，整段都是 1 分钟线）；
+    失败不推提醒。**周末不推送、检测和回放不读合约**。锚点 / 重开按每个标的自己的成交找（`weekend.pivot`：周六中午所有市场都休，美国休、首尔开的周五首尔照常算）；美股持仓的“实际跳空”是周一 04:00 的盘前正股（周日 20:00 起的夜盘就是同一个合约，接在合约后面）；
+    “几倍日常波动”用 20 个日收益、按交易所当地日期切（`weekend.sigmas`）。宏观页加“周末”视图（休市中默认：点线 = 合约折算，没有替代的标“周末无交易”，“24 小时 / 5 天”跨过
+    已重开的休市时附“周末合约 x% · 实际跳空 y%”）；周末简报在重开前 150 分钟（美东 17:30）发，只在至少休市 2 天时（`briefs.weekend`）。
 
 ## 数据源
 
@@ -317,6 +339,17 @@ CME FedWatch 本身不能用（对脚本 403、条款禁止抓取）。每个来
 - 2026-12-20 晚：总览大字改成最新成交价（决策 20）、宏观页“24 小时 / 5 天”按交易时间往回数（决策 21），作者在周日晚开盘后发现；两路审查 9 处都已修；
   沙盒网页里用当晚的实盘快照看过。
 - 2026-12-20：版本号改为 1.1.0，准备发布（v1.0.0 以来：总览等五个页面重排、app 去标题栏、解禁与指数事件、夜盘熔断、新股加持仓）。
+- 2026-12-23：灵敏度页按“分组框”重排（决策 20）；两路审查 7 处都已修；1851 个离线测试，沙盒网页里用真实数据看过、写入和撤销各走过一次，没在 app 窗口里看过。持仓、设置页不动。
+- 2026-12-23：持仓页能直接编辑每只的详细信息和它的主题（决策 19、26），布局没动；两路审查 26 条修了 25 条；
+  1925 个离线测试，沙盒网页里写入、撤销各走过两次，没在 app 窗口里看过。
+- 2026-12-23：归因的输入另存 `attribution_runs`（决策 7）、`tsen export attributions / briefs`；沙盒里用真实异动跑过一次，没在 app 里跑过。
+- 2026-12-23：夜盘数据的三处质量修复（决策 16、21）：Hyperliquid 占位 K 线不算成交（LITE 夜盘 σ 原来低估约 11–14%）、兜底的 Alpaca SIP 夜盘 K 线不进检测、
+  摊开的 5 分钟线记 `hyperliquid_5m`；库里已有的打开时清理一次。回放推送数量不变，没在 app 里跑过。
+- 2026-12-23：夜盘正股另存（决策 21）：`night_bars` + `tsen bars --night` + `tsen export night`，沙盒里取了 12-07 起全部 13 晚；没在 app 里跑过。
+- 2026-12-23～24：美股休市的合约行情（决策 27）：周末合约采集与 1 小时线、宏观页“周末”视图、周末简报、`tsen export hourly`；沙盒里采了两个周末、
+  网页用真实数据看过、简报预览过；三路审查 20 条都已修，2000 多个离线测试。没在 app 里跑过，周末简报第一次正式发是 12-27。
+- 2026-12-24：README 拆分（细节在 docs/zh、docs/en）；版本号改为 1.2.0，发布（v1.1.0 以来：周末合约与周末简报、持仓页编辑、灵敏度页重排、夜盘质量修复、归因输入与新导出）。
+  上面 12-23～24 几条写的“没在 app 里跑过”是当时的情况：app 12-23 晚起已在跑这批代码，周末合约、夜盘正股都有数据，正式的周末简报还没发过。
 - 各模块验证到什么程度见 docs/decisions.md「开发进度记录」；下一步做什么从 TODO.md 里挑。
 
 ## 开发约定
@@ -421,11 +454,15 @@ CME FedWatch 本身不能用（对脚本 403、条款禁止抓取）。每个来
 - 以 `_pct` 结尾的字段都是百分数（-2.8 表示 -2.8%）。
 - 密钥只放项目根目录的 `.env`（不进 git；提交的是空白模板 `.env.example`，仓库是公开的，模板里绝不能出现真实值）；不要把用户邮箱等
   个人信息写进代码或提交到 git（SEC 的联系邮箱也放 `.env`：`SEC_EDGAR_USER_AGENT`）。新增密钥：在 `Secrets` 加字段，并在 `.env`、
-  `.env.example` 和 README 表格里各补一行；要在设置界面里填的，再加进 `secrets_store.ENV_KEYS`（`EnvFile` 只认这里列的键）。
+  `.env.example` 和 `docs/zh/configuration.md`、`docs/en/configuration.md` 的密钥表格里各补一行；要在设置界面里填的，再加进 `secrets_store.ENV_KEYS`（`EnvFile` 只认这里列的键）。
 - 设置界面（决策 26）：新字段进界面就加进 `settings_schema.FIELDS`（key 必须是 Settings 里真实的路径）；标 `hot` 之前要确认 `App.apply_settings` 真能让
   使用方读到新值并补测试（`tests/test_settings_apply.py`），拿不准标 `restart`。设置界面的新页面也遵守 API 优先（逻辑在 JSON 接口和 `*_data.py`，脚本只渲染），
   组件用 `static/css/ui.css`；只在 app 里能做的动作（启动 / 重启盯盘、打开文件夹）走 JS 桥 `tsen.native`，普通浏览器里退化成文字提示。
 - 注释和推送文案用中文，标识符用英文。
+- 用户文档（2026-12-24 从 README 拆出）：README 只放简介、功能要点、免责声明、快速开始和文档目录，**细节一律写进 `docs/zh/`、`docs/en/`**
+  （两边文件名、小节一一对应：macos-app、command-line、configuration、feishu、usage、monitoring、data、deployment），开发说明在 `CONTRIBUTING.md` / `CONTRIBUTING.en.md`。
+  改了命令、配置项、网页、推送行为，中英文同一篇一起改；每件事只在一篇里写全，别处用链接。`docs/` 根目录下的是开发者文档，不要混进去
+  （`docs/macos-app.md` 是外壳的设计规格，`docs/zh/macos-app.md` 是使用说明）。改小节标题前先 `git grep` 一下：代码注释、配置注释、体检提示里按标题引用。
 - 发布与 macOS app（决策 25、docs/macos-app.md、packaging/README.md）：
   - **版本号只在 `src/tickersentinel/__init__.py` 的 `__version__`**（pyproject 是 dynamic；build.py、Info.plist、DMG 名、release.yml 的标签核对都读它，
     `tests/test_version.py` 守着）。发布由作者推 main 和 `v*` 标签，Claude 不推、不打标签。
@@ -447,7 +484,7 @@ CME FedWatch 本身不能用（对脚本 403、条款禁止抓取）。每个来
 ```bash
 tsen check                 # 检查配置、密钥与各数据源
 tsen replay --days 5       # 回放最近 5 个交易日，评估阈值
-tsen brief premarket       # 生成一份盘前简报，只打印（加 --send 才推送）
+tsen brief premarket       # 生成一份盘前简报，只打印（加 --send 才推送）；tsen brief weekend 是周末简报
 tsen events                # 刷新事件日历并生成汇总，只打印（加 --send 才推送）
 tsen tick                  # 立即检测一次（各资产按自己的交易时段）
 tsen assets                # 盯盘资产与警报标准，换算成几倍 σ
@@ -465,6 +502,8 @@ tsen feishu sync           # 立即同步日历 / 表格，并拉回 label / not
 tsen web                   # 本机网页（tsen run 已在运行就打开浏览器；--preview 用正式库的内存副本）
 tsen web --setup           # 设置模式网页：不盯盘，只有设置 / 持仓 / 首次向导 / 配置修复（配置读不通也能开；随机端口）
 tsen bars                  # 本地分钟线库：每个代码存到了哪天；--backfill 补最近 29 天（不开 tsen run 也行）
+tsen bars --night          # 取美股夜盘的正股成交（Alpaca SIP + Blue Ocean），另存 night_bars、不动 Hyperliquid 夜盘（tsen run 每天自动取最近几晚）
+tsen bars --weekend        # 取美股休市时段的周末合约（Hyperliquid）和合约的 1 小时线（tsen run 每轮自动取）
 tsen bars --repair-volume  # 用 Alpaca SIP 整天替换美股分钟线，补上 Yahoo 缺的成交量（默认全部历史；tsen run 每天收盘后自动修最近几天）
 tsen sandbox               # 开发用：在 git worktree 里拷一份正式数据目录（app 的；没有主库时项目文件夹）的 .env、配置、data/（--refresh 重拷；--from DIR 从别处拷）
 tsen init                  # 建数据目录：config/（示例）、.env（权限 600）、data/、logs/，从不覆盖（--home DIR 指定）
@@ -472,7 +511,7 @@ tsen migrate --from DIR    # 把旧的源码目录（或别的数据目录）的
 python3 packaging/macos/build.py --smoke   # 打 dist/app.noindex/TickerSentinel.app 并冒烟（--dmg 另出 DMG；--clean 先清；--update-lock 重新生成依赖锁）
 python3 packaging/macos/build.py --install # 上线：打包、冒烟，再停正式盯盘 → 替换 /Applications 里的 app → 启动（失败换回旧版；只在项目文件夹里用）
 tsen probe --minutes 30    # 开发用：量各路行情的延迟（开盘时跑；明细和汇总写到 data/latency_probe/）
-tsen export events --out DIR  # 给研究项目导出：重跑检测的事件表 + 用到的分钟线和日收盘（bars / daily / alerts / messages 也可单独导；格式见 docs/data-interface.md；对着 app 数据目录跑，见开发约定「正式运行与上线」）
+tsen export events --out DIR  # 给研究项目导出：重跑检测的事件表 + 用到的分钟线和日收盘（bars / night / hourly / daily / alerts / messages / briefs / attributions 也可单独导；格式见 docs/data-interface.md；对着 app 数据目录跑，见开发约定「正式运行与上线」）
 tsen run                   # 常驻运行（作者的正式运行由 app 的 launchd 服务托管：不要在项目文件夹里另跑）
 pytest -q                  # 跑测试（CI：.github/workflows/ci.yml，3.11 / 3.12、TZ=UTC、有跳过就算失败；macos.yml 另跑 swift build / test 和打包冒烟）
 ruff check src tests       # 静态检查（配置在 pyproject 的 [tool.ruff]；没装时 uvx ruff@0.17.6 check src tests）

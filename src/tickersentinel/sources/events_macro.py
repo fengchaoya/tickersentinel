@@ -896,7 +896,7 @@ def build_macro_event_sources(settings) -> list[EventSource]:
         if ua:
             out.append(BLSEvents(bls, ua, timeout))
         else:
-            log.warning("未配置 BLS_USER_AGENT：跳过 CPI / PPI / 非农 / JOLTS 的发布日程（BLS 要求请求头带联系邮箱，见 README）")
+            log.warning("未配置 BLS_USER_AGENT：跳过 CPI / PPI / 非农 / JOLTS 的发布日程（BLS 要求请求头带联系邮箱，见 docs/zh/configuration.md「密钥」）")
     bea = [k for k in cfg.us_data if k in ("gdp", "pce")]
     if bea:
         out.append(BEAEvents(bea, timeout))

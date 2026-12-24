@@ -26,7 +26,7 @@
 每根 K 线带一列 venue（krx / nxt），分钟线采集按它记来源（naver_krx / naver_nxt）。
 
 礼貌：通用 User-Agent、请求串行且间隔 ≥ MIN_GAP、只请求这段时间需要的那个市场（正规时段只取 KRX，盘前盘后只取 NXT）。
-robots.txt 是 Disallow: /，所以默认关闭、README 写明“非官方接口，可能随时失效，可一键切回 yfinance”。
+robots.txt 是 Disallow: /，所以默认关闭、docs/zh/configuration.md 写明“非官方接口，可能随时失效，可一键切回 yfinance”。
 还没实测：NXT 盘前（08:00–08:50）和 KRX 正规时段报价的状态取值（TODO.md「待核实」）。
 """
 

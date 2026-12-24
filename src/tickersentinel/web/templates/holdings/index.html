@@ -10,7 +10,7 @@
   <div class="page-head hd-head">
     <div>
       <h1>{{ _many('持仓') }}</h1>
-      <div class="sub">{{ _('加持仓、删持仓：先出方案，确认后才写入配置；最近一次改动可以撤销。') }}</div>
+      <div class="sub">{{ _('加持仓、改持仓、删持仓：先看改动，确认后才写入配置；最近一次改动可以撤销。') }}</div>
     </div>
     <div class="hd-head-actions">
       <button type="button" class="ui-btn ui-btn-primary" id="hd-add-open" hidden>{{ _('＋ 添加持仓') }}</button>
@@ -36,4 +36,5 @@
 </div>
 <div id="hd-modal-root" class="ui-scope"></div>
 {% endblock %}
-{% block scripts %}<script src="{{ static('js/holdings.js') }}"></script>{% endblock %}
+{% block scripts %}<script src="{{ static('js/holding-edit.js') }}"></script>
+<script src="{{ static('js/holdings.js') }}"></script>{% endblock %}

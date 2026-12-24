@@ -78,6 +78,32 @@ CREATE TABLE IF NOT EXISTS alerts (
     settled_json        TEXT    -- 按正在形成的 K 线推的：这根 K 线后来的价和触发（冷却记录用它，见 detect/cooldown.AlertGate.settle）
 );
 CREATE INDEX IF NOT EXISTS idx_alerts_ts ON alerts (ts);
+-- 每次归因的输入和原始输出（2026-12-23 起；研究用，决策 7）：当时取到的全部新闻（n = 提示词里的候选编号 #n）、
+-- 新闻源报错、提示词、用的哪个模型、模型原样输出。alerts.attribution_* 是排版后的结果；合并推送的几只共用一次归因，
+-- alert_ids 是 JSON 数组，第一个是为主的那条。没有大模型时（降级）也记一行（status = no_llm）：当时看到的新闻同样有用
+CREATE TABLE IF NOT EXISTS attribution_runs (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at      TEXT NOT NULL,   -- 开始归因（取新闻）的时刻
+    finished_at     TEXT,
+    alert_ids       TEXT NOT NULL,
+    status          TEXT NOT NULL,   -- ok / not_json / no_llm / llm_failed / prompt_error / render_error
+    error           TEXT,
+    app_version     TEXT,
+    news_start      TEXT,            -- 取新闻的时间窗口
+    news_end        TEXT,
+    news_json       TEXT,
+    news_errors     TEXT,            -- JSON：{来源: 错误}
+    provider        TEXT,            -- settings.yaml 里的供应商档案名
+    model           TEXT,
+    system_prompt   TEXT,
+    prompt          TEXT,
+    output          TEXT,            -- 模型原样输出
+    citations_json  TEXT,            -- 联网检索的引用
+    searches        INTEGER NOT NULL DEFAULT 0,
+    usage_json      TEXT,
+    stop_reason     TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_attribution_runs_created ON attribution_runs (created_at);
 CREATE INDEX IF NOT EXISTS idx_alerts_day ON alerts (session_day, symbol);
 CREATE TABLE IF NOT EXISTS briefs (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -216,6 +242,11 @@ class Storage:
                 src.close()
             st.conn.executescript(_SCHEMA)  # 旧库可能缺新加的表 / 列
             st._migrate()
+            # 归因的输入（attribution_runs）一直在长、预览用不到：去掉再整理一下，内存副本不跟着它越来越大
+            if st.conn.execute("SELECT 1 FROM attribution_runs LIMIT 1").fetchone() is not None:
+                st.conn.execute("DELETE FROM attribution_runs")
+                st.conn.commit()
+                st.conn.execute("VACUUM")
             st.conn.commit()
         return st
 
@@ -314,6 +345,30 @@ class Storage:
 
     def set_alert_message_id(self, alert_id: int, message_id: str | None) -> None:
         self._exec("UPDATE alerts SET message_id = ? WHERE id = ?", (message_id, alert_id))
+
+    RUN_COLUMNS = ("created_at", "finished_at", "status", "error", "app_version", "news_start", "news_end", "news_json",
+                   "news_errors", "provider", "model", "system_prompt", "prompt", "output", "citations_json", "searches",
+                   "usage_json", "stop_reason")
+
+    def save_attribution_run(self, alert_ids: list[int], record: dict) -> int:
+        """存一次归因的输入和原始输出（agents/attribution.AttributionResult.run_record），返回 id。"""
+        record = {**record, "created_at": record.get("created_at") or _iso(utcnow()), "status": record.get("status") or "ok"}
+        cols = [c for c in self.RUN_COLUMNS if c in record]
+        values = [record[c] for c in cols]
+        with self._lock:
+            cur = self.conn.execute(
+                f"INSERT INTO attribution_runs (alert_ids, {', '.join(cols)}) VALUES (?, {', '.join('?' * len(cols))})",
+                (json.dumps([int(a) for a in alert_ids]), *values))
+            self.conn.commit()
+            return int(cur.lastrowid)
+
+    def attribution_runs_for(self, alert_id: int) -> list[dict]:
+        """这条异动的归因记录（合并推送的几只共用一行），新的在后。"""
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT r.* FROM attribution_runs r WHERE EXISTS "
+                "(SELECT 1 FROM json_each(r.alert_ids) j WHERE j.value = ?) ORDER BY r.id", (int(alert_id),)).fetchall()
+        return [dict(r) for r in rows]
 
     def save_attribution(self, alert_id: int, text: str, data: dict | None) -> None:
         self._exec(

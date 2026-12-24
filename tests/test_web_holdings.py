@@ -666,3 +666,166 @@ def test_script_cancels_jobs_checks_theme_and_guards_modals():
     assert "stopImmediatePropagation" in js and "modalRoot.lastElementChild !== overlay" in js
     assert 'focus: "cancel"' in js and "removePending" in js
     assert "p.toggleable === false" in js
+
+
+# ───────── 编辑详细信息 ─────────
+
+
+async def _form(c, sym):
+    r = await c.get("/api/holdings/edit", params={"symbol": sym})
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+@pytest.mark.usefixtures("yahoo")
+async def test_edit_form_preview_write_and_undo(cfg):
+    s, tmp = cfg
+    ctx = _ctx(s)
+    before = {p: p.read_bytes() for p in [tmp / "config/assets.yaml", tmp / "config/themes/memory.yaml"]}
+    async with client(ctx) as c:
+        f = await _form(c, "mu")
+        th = {t["key"]: t for t in f["themes"]}
+        assert f["asset"]["themes"] == ["memory"] and th["memory"]["editable"] and not th["default"]["editable"]
+        assert {"SNDK", "SKHY"} < set(th["memory"]["holdings"]) and [x["code"] for x in f["langs"]][:3] == ["en", "ko", "zh"]
+        vals = th["memory"]["values"]
+        vals["peers"].append({"symbol": "peer1", "name": ""})
+        body = {"symbol": "MU", "expect": f["expect"], "asset": {**f["asset"], "note": "背景"}, "themes": {"memory": vals}}
+        r = await c.post("/api/holdings/edit/plan", json=body, headers=write_headers(ctx))
+        assert r.status_code == 200, r.text
+        p = r.json()
+        assert p["changed"] and [d["field"] for d in p["diffs"]] == ["note", "peers"]
+        assert p["diffs"][1]["new"] == "Peer One PEER1" and p["diffs"][1]["old"] is None  # 没填名称的用 Yahoo 的补上
+        assert any("SNDK" in w for w in p["warnings"]) and {x["file"] for x in p["changes"]} == {"assets.yaml", "themes/memory.yaml"}
+        assert all(p_.read_bytes() == b for p_, b in before.items())  # 预览不写
+        r = await c.post("/api/holdings/edit", json={"symbol": "MU", "expect": p["expect"], **p["payload"]}, headers=write_headers(ctx))
+        assert r.status_code == 200 and r.json()["ok"], r.text
+        row = next(h for h in (await c.get("/api/holdings")).json()["holdings"] if h["symbol"] == "MU")
+        assert row["note"] == "背景" and "PEER1" in [x["symbol"] for x in row["peers_full"]]
+        # 拿旧表单再写：别处改过，拒绝
+        r = await c.post("/api/holdings/edit/plan", json=body, headers=write_headers(ctx))
+        assert r.status_code == 409
+        r = await c.post("/api/holdings/edit", json=body, headers=write_headers(ctx))
+        assert r.status_code == 409
+        r = await c.post("/api/holdings/undo", json={}, headers=write_headers(ctx))
+        assert r.status_code == 200, r.text
+    assert all(p_.read_bytes() == b for p_, b in before.items())
+
+
+@pytest.mark.usefixtures("yahoo")
+async def test_edit_checks_new_codes_with_yahoo(cfg, monkeypatch):
+    s, _ = cfg
+    ctx = _ctx(s)
+    async with client(ctx) as c:
+        f = await _form(c, "MU")
+        body = {"symbol": "MU", "expect": f["expect"], "asset": {}, "themes": {"memory": {"catalysts": [{"symbol": "NOPE", "name": "x"}]}}}
+        r = await c.post("/api/holdings/edit/plan", json=body, headers=write_headers(ctx))
+        assert r.status_code == 400 and "NOPE" in r.json()["detail"]
+        r = await c.post("/api/holdings/edit/plan", json=body, headers={**write_headers(ctx), "Cookie": "tsen_lang=en"})
+        assert not re.search("[\u4e00-\u9fff]", r.json()["detail"])
+
+        async def down(symbols, timeout=15.0):
+            raise SourceError("连不上")
+
+        monkeypatch.setattr(discover, "yahoo_names", down)
+        r = await c.post("/api/holdings/edit/plan", json=body, headers=write_headers(ctx))
+        assert r.status_code == 200 and any("NOPE" in w for w in r.json()["warnings"])  # 连不上不拦，但要说没核对
+
+
+async def test_edit_in_preview_mode_and_bad_requests(cfg):
+    s, tmp = cfg
+    ctx = _ctx(s, mode="preview")
+    before = (tmp / "config/assets.yaml").read_bytes()
+    async with client(ctx) as c:
+        f = await _form(c, "MU")
+        assert f["can_write"] is False
+        body = {"symbol": "MU", "expect": f["expect"], "asset": {"note": "x"}}
+        r = await c.post("/api/holdings/edit/plan", json=body, headers=write_headers(ctx))
+        assert r.status_code == 200 and r.json()["can_write"] is False
+        assert (await c.post("/api/holdings/edit", json=body, headers=write_headers(ctx))).status_code == 409
+        assert (await c.post("/api/holdings/edit", json=body)).status_code == 403
+        assert (await c.get("/api/holdings/edit", params={"symbol": "ZZZ"})).status_code == 400
+        for bad in ({"asset": []}, {"asset": "x"}, {"themes": {"memory": 1}}, {"asset": {"queries": 3}}, {"themes": {"memory": {"peers": [1]}}}):
+            r = await c.post("/api/holdings/edit/plan", json={**body, "asset": {}, **bad}, headers=write_headers(ctx))
+            assert r.status_code == (200 if bad == {"asset": []} else 400), bad
+    assert (tmp / "config/assets.yaml").read_bytes() == before
+
+
+async def test_cards_show_theme_details_and_not_the_adr_as_a_signal(cfg):
+    s, _ = cfg
+    async with client(_ctx(s)) as c:
+        d = (await c.get("/api/holdings")).json()
+    mu = next(h for h in d["holdings"] if h["symbol"] == "MU")
+    assert mu["catalysts"] and mu["indicators"] and "note" in mu
+    assert next(w for w in d["watch"] if w["symbol"] == "285A.T")["edit_in"] in ("MU", "SNDK")
+
+
+def test_every_edit_message_has_english():
+    """编辑表单的报错、字段名是动态翻译的（i18n.t(exc.template)），test_web_i18n 扫不到。"""
+    from tickersentinel.scope import details
+    from tickersentinel.web import holding_edit_data as he
+    from tickersentinel.web.i18n_en import EN
+
+    src = Path(details.__file__).read_text(encoding="utf-8") + Path(he.__file__).read_text(encoding="utf-8")
+    msgs = set(re.findall(r'(?:DetailError|Stale)\(\s*"([^"]+)"', src))
+    assert len(msgs) > 20
+    for m in msgs | set(details.FIELD_LABELS.values()) | set(he.LANG_NAMES.values()) | set(he.HOURS_NAMES.values()):
+        assert m in EN, m
+
+
+def test_edit_script_contract():
+    js = (WEB_DIR / "static/js/holding-edit.js").read_text(encoding="utf-8")
+    for url in ('"/api/holdings/edit?symbol="', '"/api/holdings/edit/plan"', '"/api/holdings/edit"'):
+        assert url in js, url
+    assert "innerHTML" not in js and not re.search(r"(?<![\w.])fetch\(", js) and "canClose: leave" in js
+    html = (WEB_DIR / "templates/holdings/index.html").read_text(encoding="utf-8")
+    assert html.index("static('js/holding-edit.js')") < html.index("static('js/holdings.js')")
+
+
+async def test_malformed_edit_requests_are_400_on_both_endpoints(cfg):
+    s, tmp = cfg
+    ctx = _ctx(s)
+    before = (tmp / "config/assets.yaml").read_bytes()
+    async with client(ctx) as c:
+        f = await _form(c, "MU")
+        bad = [{"asset": "x"}, {"asset": 5}, {"asset": ["themes"]}, {"themes": [1]}, {"themes": "ab"}, {"themes": {"memory": 1}},
+               {"asset": {"themes": 3}}, {"asset": {"themes": True}}, {"asset": {"name": {"a": 1}}}, {"asset": {"note": True}},
+               {"asset": {"name": "x\x90"}}, {"asset": {"\ud800": 1}}, {"themes": {"\ud800": {}}}, {"asset": {"queries": {"en": [1]}}},
+               {"themes": {"mu\n": {"new": True, "name": "x"}}, "asset": {"themes": ["mu\n"]}}, {"themes": {"memory": {"benchmark": []}}},
+               {"asset": {"themes": ["n"]}, "themes": {"n": {"new": True, "name": "\udc00"}}}]
+        for body in bad:
+            for url in ("/api/holdings/edit/plan", "/api/holdings/edit"):
+                r = await c.post(url, content=json.dumps({"symbol": "MU", "expect": f["expect"], **body}),
+                                 headers={**write_headers(ctx), "Content-Type": "application/json"})
+                assert r.status_code == 400, (url, body, r.status_code, r.text)
+    assert (tmp / "config/assets.yaml").read_bytes() == before
+
+
+async def test_edit_error_points_at_the_field_and_warnings_match_reality(cfg):
+    s, tmp = cfg
+    path = tmp / "config/themes/memory.yaml"
+    path.write_text(path.read_text(encoding="utf-8").replace("  WDC: 西部数据\n", "  WDC: 西部数据  # 0.72 实测\n", 1), encoding="utf-8")
+    ctx = _ctx(s)
+    async with client(ctx) as c:
+        f = await _form(c, "MU")
+
+        async def plan(**body):
+            return await c.post("/api/holdings/edit/plan", json={"symbol": "MU", "expect": f["expect"], **body}, headers=write_headers(ctx))
+
+        r = await plan(themes={"memory": {"benchmark": "^SOX"}})
+        assert r.status_code == 400 and r.json()["at"] == ["memory", "benchmark"]
+        w = " ".join((await plan(asset={"monitor": False})).json()["warnings"])
+        assert "不再推送" in w and "分钟线" not in w  # 同主题还有别的持仓：它是同期对比对象，照样采集
+        vals = next(t for t in f["themes"] if t["key"] == "memory")["values"]
+        r = (await plan(themes={"memory": {"peers": [x for x in vals["peers"] if x["symbol"] != "WDC"]}})).json()
+        assert "# 0.72 实测" in r["changes"][0]["text"]  # 跟着去掉的注释写出来
+
+
+def test_every_page_with_the_holdings_script_loads_the_editor_first():
+    """首次向导也用 holdings.js：少了 holding-edit.js 整段脚本就抛错，加不了股票。"""
+    n = 0
+    for p in (WEB_DIR / "templates").rglob("*.html"):
+        html = p.read_text(encoding="utf-8")
+        if "static('js/holdings.js')" in html:
+            n += 1
+            assert -1 < html.find("static('js/holding-edit.js')") < html.index("static('js/holdings.js')"), p.name
+    assert n == 2

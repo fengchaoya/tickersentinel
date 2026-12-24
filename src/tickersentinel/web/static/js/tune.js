@@ -40,6 +40,28 @@
     return h;
   }
 
+  // 左边的列表自己滚动：打开页面、被 htmx 换掉之后，把选中的那只滚进可见范围（只动这一列，不动整页）
+  function showCurrent() {
+    var side = document.getElementById("tn-side"), on = side && side.querySelector("a.on");
+    if (!on) return;
+    var a = side.getBoundingClientRect(), b = on.getBoundingClientRect();
+    if (b.top < a.top || b.bottom > a.bottom) side.scrollTop += b.top - a.top - (side.clientHeight - on.offsetHeight) / 2;
+  }
+  showCurrent();
+  document.body.addEventListener("htmx:afterSettle", function (e) { if (e.target && e.target.id === "tn-side") showCurrent(); });
+  // 刷新左列表时这一只已经不在监控范围里了：返回的页面没有列表，换进来会只剩右边半页。整页刷新（显示“不在监控范围里”和总表）
+  var refused = null;
+  document.body.addEventListener("htmx:beforeSwap", function (e) {
+    if (!e.target || e.target.id !== "tn-side" || /id="tn-side"/.test(e.detail.serverResponse || "")) return;
+    e.detail.shouldSwap = false;
+    if (e.detail.xhr && e.detail.xhr.status !== 200) return;
+    if (refused) ss(MSG_KEY, JSON.stringify({ msg: refused }));
+    window.location.reload();
+  });
+
+  // 发现配置在别处改过：总表、左列表、撤销卡片和右边“现在的标准”都换成现在的
+  function changed() { if (window.htmx) htmx.trigger(document.body, "tune:changed"); }
+
   // 总表：点一行打开它的调整面板（表格是 htmx 换进来的，用事件委托）
   document.addEventListener("click", function (e) {
     var tr = e.target.closest("tr.clickable[data-href]");
@@ -58,8 +80,9 @@
       window.location.reload();
     }).catch(function (err) {
       b.disabled = false;
-      tsen.toast(tsen.t("没有撤销：") + err.message);
-      if (err.status === 409 && window.htmx) htmx.trigger(document.body, "tune:changed");  // 撤销卡片和总表换成现在的
+      refused = tsen.t("没有撤销：") + err.message;
+      tsen.toast(refused);
+      if (err.status === 409) changed();
     });
   });
 
@@ -102,6 +125,20 @@
            rapidIn.value.trim() === (rapidIn.getAttribute("data-current") || "").trim();
   }
 
+  // “现在的标准”在别处改过：输入框下面那句和“恢复现在的”用的数跟着换；读者没动过的输入框也换成新的（返回 true，要重新预览）
+  function syncNow(p) {
+    if (p.old.day === dayIn.getAttribute("data-current") && p.old.rapid === rapidIn.getAttribute("data-current")) return false;
+    var clean = untouched();
+    dayIn.setAttribute("data-current", p.old.day);
+    rapidIn.setAttribute("data-current", p.old.rapid);
+    document.getElementById("tn-day-h").textContent = p.now.day;
+    document.getElementById("tn-rapid-h").textContent = p.now.rapid;
+    suggestion = null;
+    loadSuggestion(false);
+    if (clean) { dayIn.value = p.old.day; rapidIn.value = p.old.rapid; }
+    return clean;
+  }
+
   function preview() {
     var my = ++seq;
     var q = inputs();
@@ -111,15 +148,17 @@
     markReplay(null);
     return api(url).then(function (p) {
       if (my !== seq) return;
+      if (syncNow(p)) return preview();
       p.sent = { day: q.day, rapid: q.rapid };  // 这份预览是按哪两个数算的：确认写入时原样提交这两个（不读点击那一刻的输入框）
       lastPlan = p;
       planEl.innerHTML = p.html;
-      destEl.textContent = p.destination || "—";
+      destEl.textContent = p.unchanged ? tsen.t("没有要写的改动") : p.destination || "—";
       applyBtn.disabled = !p.can_write;
       markReplay(p);
     }).catch(function (err) {
       if (my !== seq) return;
       lastPlan = null;
+      destEl.textContent = "—";
       planEl.innerHTML = '<span class="tn-err">' + esc(err.message) + "</span>";
     });
   }
@@ -136,7 +175,7 @@
     if (!same) {
       var n = document.createElement("div");
       n.className = "note tn-stale-note";
-      n.textContent = tsen.t("输入已改：下面是按 全天 {d}；急涨急跌 {r} 回放的结果，不是现在这组数字。要看现在的，重新点回放对比。",
+      n.textContent = tsen.t("输入已改：下面是按 全天 {d}；急涨急跌 {r} 回放的结果，不是现在这组数字。要看现在的，重新点“开始回放”。",
                              { d: r.getAttribute("data-day"), r: r.getAttribute("data-rapid") });
       replayEl.insertBefore(n, replayEl.firstChild);
     }
@@ -152,6 +191,7 @@
     markReplay(null);
     timer = setTimeout(preview, 350);
   }
+  document.body.addEventListener("tune:changed", function () { clearTimeout(timer); preview(); });
   dayIn.addEventListener("input", schedule);
   rapidIn.addEventListener("input", schedule);
 
@@ -253,7 +293,7 @@
     }).catch(function (err) {
       applyBtn.disabled = false;
       resultEl.innerHTML = lines(tsen.t("没有写入：") + err.message, [], "err");
-      if (err.status === 409) preview();  // 预览之后标准变了：按现在的配置重新预览，读者再确认一次
+      if (err.status === 409) changed();  // 预览之后标准变了：按现在的配置重新预览，读者再确认一次
     });
   });
 

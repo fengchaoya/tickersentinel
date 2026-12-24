@@ -57,7 +57,7 @@ def when_fn(ctx: WebContext):
 def _base(ctx: WebContext) -> dict[str, Any]:
     return {"settings": ctx.settings, "u": ctx.settings.universe, "token": ctx.token, "mode": ctx.mode,
             "mode_name": MODE_NAMES.get(ctx.mode, ctx.mode), "readonly": ctx.readonly,
-            "up_color": ctx.settings.web.up_color, "nav": "overview", "now": ctx.clock(), "when": when_fn(ctx)}
+            "up_color": ctx.settings.web.up_color, "nav": "overview", "when": when_fn(ctx)}
 
 
 def fragment(app, name: str, **data: Any) -> str:

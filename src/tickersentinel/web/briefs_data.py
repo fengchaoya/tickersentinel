@@ -1,7 +1,7 @@
 """简报存档页的数据：briefs 表 + messages 表里的简报，合并去重、筛选、按日分组、分页、关键词搜索。
 
 两张表的关系：
-- briefs 表：App.run_brief 推送成功后才写（kind = premarket / close / weekly 明确），从第一份简报起就有；
+- briefs 表：App.run_brief 推送成功后才写（kind = premarket / close / weekly / weekend 明确），从第一份简报起就有；
 - messages 表（notify/recording.py）：之后才加的，每条推送都记，包括没送达的（ok = 0，briefs 表里没有）。
 同一份简报两边都有时合成一条：ok 的消息先按渠道消息 ID（飞书 om_xxx）对上，对不上再按“标题相同、正文长度相同”，
 都要求标题相同、时间相差不超过 MATCH_WINDOW（briefs.created_at 是定时点，消息是推送那一刻；本地模型写简报实测晚 1–31 分钟）。
@@ -27,11 +27,12 @@ from tickersentinel.web.markdown import strip_md
 
 log = logging.getLogger(__name__)
 
-KINDS = [("premarket", "盘前"), ("close", "收盘"), ("weekly", "周报")]
+KINDS = [("premarket", "盘前"), ("close", "收盘"), ("weekly", "周报"), ("weekend", "周末")]
 KIND_NAMES = dict(KINDS)
-FULL_NAMES = {"premarket": "盘前简报", "close": "收盘简报", "weekly": "周报"}
+FULL_NAMES = {"premarket": "盘前简报", "close": "收盘简报", "weekly": "周报", "weekend": "周末简报"}
 # agents/brief.TITLES 的开头：只在 messages 表里的那几条靠标题认出种类
-TITLE_MARKS = {"premarket": ("☀️ 盘前简报", "盘前简报"), "close": ("🌙 收盘简报", "收盘简报"), "weekly": ("📅 周报", "周报")}
+TITLE_MARKS = {"premarket": ("☀️ 盘前简报", "盘前简报"), "close": ("🌙 收盘简报", "收盘简报"), "weekly": ("📅 周报", "周报"),
+               "weekend": ("🧭 周末简报", "周末简报")}
 CHANNEL_NAMES = {"feishu": "飞书", "console": "终端", "telegram": "Telegram"}
 
 MATCH_WINDOW = timedelta(hours=2)
@@ -46,7 +47,7 @@ ASK_MAX = 6000  # 和 web/pages/chat.MAX_CONTEXT 一致：“问一下”带上�
 @dataclass
 class BriefEntry:
     key: str  # b<briefs.id> / m<messages.id>
-    kind: str  # premarket / close / weekly；认不出时为 ""
+    kind: str  # premarket / close / weekly / weekend；认不出时为 ""
     title: str
     at: datetime | None  # 简报的时刻：briefs.created_at（定时点），只有消息时为推送时刻
     brief_id: int | None = None

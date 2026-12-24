@@ -204,3 +204,13 @@ html[data-theme="dark"] .mc .ls-seg button.on { background: var(--border-strong)
 .cmp-sum { color: var(--text-2); margin-top: 6px; }
 .cmp-sum + .cmp-sum { margin-top: 2px; }
 .tag.tag-hold { background: var(--accent-soft); color: var(--accent); }
+
+/* ── 周末（决策 27）：合约折算的标签、周末无交易的灰掉、“周末合约 · 实际跳空”一行 ── */
+.tag.tag-wk { background: var(--purple-soft); color: var(--purple); }
+.tag.tag-closed { background: var(--panel-3); color: var(--muted); }
+.tr-card.tr-closed .tr-chart, .tr-card.tr-closed .tr-vals { opacity: 0.45; filter: grayscale(1); }
+.tr-card.tr-closed .tr-name { color: var(--muted); }
+.tr-val.tr-val-wk { font-style: italic; }
+.tr-wknote { display: flex; flex-wrap: wrap; gap: 4px; align-items: baseline; font-size: 11px; color: var(--muted); margin: 1px 0 0; }
+.tr-wknote .num { font-variant-numeric: tabular-nums; font-weight: 600; }
+.mv-sep.mv-wk { margin-top: 0; padding-top: 0; border-top: 0; }

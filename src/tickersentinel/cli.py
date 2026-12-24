@@ -6,8 +6,9 @@
   run [--log-file PATH]     常驻运行：定时简报 + 全天候异动监控 + 事件日历 + 飞书对话 + 本机网页 + 分钟线库采集
                             （--log-file 或环境变量 TICKERSENTINEL_LOG_FILE：另写一份滚动日志，5 MB × 5；
                             这时控制台不是终端的话只留 WARNING 以上）
-  brief premarket|close|weekly [--send]
-                            立即生成一份简报（默认只打印，加 --send 才走推送渠道）
+  brief premarket|close|weekly|weekend [--send]
+                            立即生成一份简报（默认只打印，加 --send 才走推送渠道；weekend = 开盘前的周末简报，
+                            讲现在所在的、或最近一段美股休市）
   tick [--send]             立即检测一次（各资产按自己的交易时段：美股盘前 / 盘中 / 盘后、海外交易所、期货）
   replay [--days 5] [--symbols MU,night:memory:XKRX]
                             用最近 N 个交易日的真实分钟数据回放检测，评估阈值会推送多少条（含合并后的条数）
@@ -33,11 +34,12 @@
                             （不检测、不跑定时任务，网页里的提问、标注、“现在补抓”照常写入正式库）；
                             --preview 用正式库的内存副本（网页里的改动不保存）；--setup 设置模式（不盯盘，只有设置 / 持仓 / 首次向导，
                             配置读不通也能打开；默认随机端口，见 setup_server.py）
-  bars [--backfill] [--days 29] [--symbols A,B] [--compact] [--repair-volume [--force]]
+  bars [--backfill] [--days 29] [--symbols A,B] [--compact] [--repair-volume] [--night] [--force]
                             本地分钟线库：每个代码存到了哪天；--backfill 补历史（不开 tsen run 也能补），--compact 压成 5 分钟线（要设 bars.keep_minute_days）；
-                            --repair-volume 用 Alpaca SIP 整天替换美股分钟线（补上 Yahoo 缺的成交量；默认库里全部历史，--days 只修最近几天）
+                            --repair-volume 用 Alpaca SIP 整天替换美股分钟线（补上 Yahoo 缺的成交量；默认库里全部历史，--days 只修最近几天）；
+                            --night 取美股夜盘的正股成交，另存 night_bars（不动 Hyperliquid 夜盘；只给 tsen export night）
   ask "问题"                在终端里向大模型提问（和在飞书里给机器人发消息是同一套逻辑），测试对话效果
-  export events|bars|daily|alerts|messages [--out DIR] [--days N] [--since YYYY-MM-DD] [--symbols A,B]
+  export events|bars|night|hourly|daily|alerts|messages|briefs|attributions [--out DIR] [--days N] [--since YYYY-MM-DD] [--symbols A,B]
                             给外部研究项目导出数据（CSV + manifest，格式见 docs/data-interface.md；只读，tsen run 开着也行）：
                             events 在分钟线库上重跑检测、每次会推送的异动一行（默认顺带导出用到的 bars 和 daily）
   probe [--minutes 30] [--every 10] [--symbols MU,SPY] [--no-ws]
@@ -171,6 +173,28 @@ def raise_open_file_limit(target: int = 10240) -> None:
         pass
 
 
+def _brief_at(args, settings: Settings):
+    """tsen brief weekend --at "2026-12-20 16:30"（开发用，不进帮助）：按这个本地时刻生成，只能预览、只给周末简报。"""
+    if not getattr(args, "at", None):
+        return None
+    from datetime import UTC, datetime
+
+    if args.send or args.kind != "weekend":
+        raise SystemExit("tsen：--at 只用于预览周末简报（tsen brief weekend --at …，不加 --send）")
+    try:
+        naive = datetime.strptime(args.at.strip(), "%Y-%m-%d %H:%M")
+    except ValueError:
+        raise SystemExit("tsen：--at 的格式是 YYYY-MM-DD HH:MM（本地时间）") from None
+    return naive.replace(tzinfo=settings.tz).astimezone(UTC)
+
+
+def export_symbols(text: str | None) -> list[str] | None:
+    """tsen export --symbols：普通代码转大写；伪代码和带 dex 的周末合约（xyz:SP500，库里的前缀是小写）原样。"""
+    if not text:
+        return None
+    return [x if is_pseudo(x) or ":" in x else x.upper() for x in (t.strip() for t in text.split(",")) if x]
+
+
 def main(argv: list[str] | None = None) -> None:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
@@ -190,8 +214,11 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--log-file", help="另写一份滚动日志（5 MB × 5，UTF-8；也可用环境变量 TICKERSENTINEL_LOG_FILE）；"
                         "控制台输出照旧（控制台不是终端时，例如 launchd 接住的 stderr，只留 WARNING 以上）")
     p = sub.add_parser("brief", help="立即生成一份简报")
-    p.add_argument("kind", choices=["premarket", "close", "weekly"])
+    p.add_argument("kind", choices=["premarket", "close", "weekly", "weekend"],
+                   help="weekend：开盘前的周末简报（周末合约折算的涨跌、周末新闻、议息概率、本周日程）")
     p.add_argument("--send", action="store_true", help="通过配置的推送渠道发送，并记录已读新闻")
+    # 开发用（不进帮助）：周末简报按这个本地时刻生成（YYYY-MM-DD HH:MM，settings 的时区），只能预览
+    p.add_argument("--at", help=argparse.SUPPRESS)
     p = sub.add_parser("tick", help="立即检测一次（各资产按自己的交易时段）")
     p.add_argument("--send", action="store_true", help="通过配置的推送渠道发送，并写入数据库")
     p = sub.add_parser("replay", help="用最近 N 个交易日的分钟数据回放异动检测")
@@ -224,7 +251,13 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--compact", action="store_true", help="把超过 bars.keep_minute_days 天的 1 分钟线压成 5 分钟线（没设时不压）")
     p.add_argument("--repair-volume", action="store_true",
                    help="用 Alpaca SIP 整天替换美股分钟线（Yahoo 盘前盘后没有成交量、盘中也会缺）；默认修库里全部历史，--days 只修最近几个交易日")
-    p.add_argument("--force", action="store_true", help="--repair-volume：已经修过的交易日也重修")
+    p.add_argument("--night", action="store_true",
+                   help="取美股夜盘的正股成交（Alpaca SIP + Blue Ocean），另存、不覆盖 Hyperliquid 夜盘；只给 tsen export night 用"
+                        "（默认 2026-12-07 起全部，--days 只取最近几晚）")
+    p.add_argument("--weekend", action="store_true",
+                   help="取美股休市（周末、节假日）时的 Hyperliquid 合约：最近 16 天里休市时段的分钟线 + 约 208 天的 1 小时线"
+                        "（tsen run 会自动取；网页宏观页的“周末”视图和周日的开盘前简报用）")
+    p.add_argument("--force", action="store_true", help="--repair-volume / --night：已经取过的也重取")
     p = sub.add_parser("web", help="打开本机网页（总览、异动、简报、日历、宏观）；tsen run 会顺带启动，这里也能单独运行"
                                    "（不检测、不跑定时任务）")
     p.add_argument("--preview", action="store_true", help="用正式库的内存副本：网页里的改动不保存（试用、调试用）")
@@ -240,13 +273,15 @@ def main(argv: list[str] | None = None) -> None:
                    help="setup：建立长连接，打印发给机器人的消息所在会话的 chat_id；test：向 FEISHU_CHAT_ID 发测试消息；"
                         "calendar-setup / bitable-setup：建好飞书日历 / 多维表格并共享给你；sync：立即同步一次")
     p.add_argument("--open-id", help="你的飞书 open_id（ou_ 开头）。一般不用填：会从和机器人的会话里自动找出来")
-    p = sub.add_parser("export", help="给外部研究项目导出数据（CSV + manifest；只读）：events / bars / daily / alerts / messages")
-    p.add_argument("kind", choices=["events", "bars", "daily", "alerts", "messages"])
-    p.add_argument("--out", help="输出目录（默认 data/export/）；文件名固定为 <kind>.csv（bars 是 .csv.gz），同名覆盖")
+    p = sub.add_parser("export", help="给外部研究项目导出数据（CSV + manifest；只读）："
+                                      "events / bars / night / hourly / daily / alerts / messages / briefs / attributions")
+    p.add_argument("kind", choices=["events", "bars", "night", "hourly", "daily", "alerts", "messages", "briefs", "attributions"])
+    p.add_argument("--out", help="输出目录（默认 data/export/）；文件名固定为 <kind>.csv（bars、night 是 .csv.gz），同名覆盖")
     p.add_argument("--days", type=int, default=None,
                    help="events：回放最近几个交易日（默认库里能覆盖的全部）；daily：取多少个交易日（默认 250）")
-    p.add_argument("--since", help="bars / alerts / messages：从这一天起（YYYY-MM-DD，UTC；bars 默认库里最早，alerts / messages 默认全部）")
-    p.add_argument("--symbols", help="events：只回放这些（默认所有盯盘资产，夜间篮子写伪代码）；bars / daily：要哪些代码（必填）")
+    p.add_argument("--since", help="bars / night / alerts / messages / briefs / attributions：从这一天起"
+                                   "（YYYY-MM-DD，UTC；bars 默认库里最早，其余默认全部）")
+    p.add_argument("--symbols", help="events：只回放这些（默认所有盯盘资产，夜间篮子写伪代码）；bars / daily：要哪些代码（必填）；night：默认取过的全部")
     p.add_argument("--no-prices", action="store_true", help="events：不顺带导出 bars 和 daily")
     p = sub.add_parser("probe", help="开发用：量各路行情的延迟（Yahoo 1 分钟线 / 推流、Alpaca IEX 最新成交 / 推流、Naver 首尔），开盘时跑")
     p.add_argument("--minutes", type=float, default=30, help="跑多久（分钟，默认 30）")
@@ -331,10 +366,11 @@ async def dispatch(args: argparse.Namespace, settings: Settings) -> None:
         except AlreadyRunning as e:
             raise SystemExit(f"tsen：{e}") from None
     elif args.cmd == "brief":
+        at = _brief_at(args, settings)
         async with App(settings, dry_run=not args.send) as app:
             if not args.send:  # 预览用内存数据库：先刷新事件日历，简报里才有“近期日程”
                 await app.refresh_events()
-            await app.run_brief(args.kind, force=True)  # 手动要求的简报：不受“每天一份”的限制
+            await app.run_brief(args.kind, force=True, now=at)  # 手动要求的简报：不受“每天一份”的限制
     elif args.cmd == "tick":
         await cmd_tick(settings, send=args.send)
     elif args.cmd == "replay":
@@ -347,7 +383,7 @@ async def dispatch(args: argparse.Namespace, settings: Settings) -> None:
         await cmd_macro(settings)
     elif args.cmd == "bars":
         await cmd_bars(settings, backfill=args.backfill, days=args.days, symbols=args.symbols, compact=args.compact,
-                       repair_volume=args.repair_volume, force=args.force)
+                       repair_volume=args.repair_volume, night=args.night, force=args.force, weekend=args.weekend)
     elif args.cmd == "scope":
         await cmd_scope(settings, args)
     elif args.cmd == "assets":
@@ -375,8 +411,7 @@ async def cmd_export(settings: Settings, args) -> None:
     from tickersentinel.sources.base import SourceError
 
     out = Path(args.out).expanduser() if args.out else settings.resolve_path("data/export")
-    syms = ([s.strip() if is_pseudo(s.strip()) else s.strip().upper() for s in args.symbols.split(",") if s.strip()]
-            if args.symbols else None)
+    syms = export_symbols(args.symbols)
     try:
         since = datetime.fromisoformat(args.since).replace(tzinfo=UTC) if args.since else None
     except ValueError:
@@ -385,7 +420,7 @@ async def cmd_export(settings: Settings, args) -> None:
         raise SystemExit("tsen export：--days 要大于 0")
     params = {k: v for k, v in {"days": args.days, "since": args.since, "symbols": syms}.items() if v is not None}
 
-    if args.kind in ("alerts", "messages"):
+    if args.kind in ex.MAIN_TABLES:
         df = ex.main_table(settings.resolve_path(settings.storage.sqlite_path), args.kind, since)
         path = ex.write_table(df, out / f"{args.kind}.csv", args.kind, settings, params)
         print(f"{args.kind}：{len(df)} 行 → {path}")
@@ -420,6 +455,19 @@ async def cmd_export(settings: Settings, args) -> None:
                 daily = await ex.daily_frame(prices, need, days + 40)
                 ex.write_table(daily, out / "daily.csv", "daily", settings, {"symbols": need, "days": days + 40})
                 written += [f"bars：{len(bars)} 根 K 线（{len(need)} 个代码）", f"daily：{len(daily)} 个日收盘"]
+        elif args.kind == "night":
+            want = syms or store.night_symbols()
+            df = await asyncio.to_thread(ex.night_frame, store, want, since or datetime(2000, 1, 1, tzinfo=UTC))
+            nights = ex.night_nights(store, want, since.date() if since else None)
+            ex.write_table(df, out / "night.csv.gz", "night", settings, {**params, "symbols": want}, {"nights": nights})
+            written.append(f"night：{len(df)} 根夜盘正股 K 线（{len(want)} 个代码、取过 {len(nights)} 个（代码 × 夜））"
+                           + ("" if want else "——库里还没有：tsen run 每天 08:30（美东）后自动取，或 tsen bars --night"))
+        elif args.kind == "hourly":
+            want = syms or store.hourly_symbols()
+            df = await asyncio.to_thread(ex.hourly_frame, store, want, since or datetime(2000, 1, 1, tzinfo=UTC))
+            ex.write_table(df, out / "hourly.csv", "hourly", settings, {**params, "symbols": want})
+            written.append(f"hourly：{len(df)} 根合约的 1 小时线（{len(want)} 个合约）"
+                           + ("" if want else "——库里还没有：tsen run 每天自动取，或 tsen bars --weekend"))
         elif args.kind == "bars":
             first = store.first_ts()
             start = since or first or datetime.now(UTC)
@@ -723,9 +771,10 @@ async def cmd_macro(settings: Settings) -> None:
 
 
 async def cmd_bars(settings: Settings, *, backfill: bool, days: int | None, symbols: str | None, compact: bool,
-                   repair_volume: bool = False, force: bool = False) -> None:
+                   repair_volume: bool = False, night: bool = False, force: bool = False, weekend: bool = False) -> None:
     from tickersentinel.barstore import BarStore
     from tickersentinel.jobs.collect import BarCollector
+    from tickersentinel.jobs.night_sip import FIRST_DAY, due_nights, night_sources
     from tickersentinel.jobs.sip_repair import due_days, sip_source
     from tickersentinel.market_calendar import MarketCalendar
     from tickersentinel.sources import build_price_source, korea_source
@@ -743,7 +792,16 @@ async def cmd_bars(settings: Settings, *, backfill: bool, days: int | None, symb
         await prices.aclose()
         raise SystemExit("tsen bars --repair-volume：要 Alpaca key（.env 的 ALPACA_API_KEY_ID / ALPACA_API_SECRET_KEY），"
                          "并且 settings.yaml 的 bars.sip_repair 没关")
-    collector = BarCollector(settings, calendar, store, night=prices, macro=macro, korea=korea_source(prices), sip=sip)
+    night_src = night_sources(settings) if night else None
+    if night and night_src is None:
+        store.close()
+        await prices.aclose()
+        if sip is not None:
+            await sip.aclose()
+        raise SystemExit("tsen bars --night：要 Alpaca key（.env 的 ALPACA_API_KEY_ID / ALPACA_API_SECRET_KEY），"
+                         "并且 settings.yaml 的 bars.night_sip 没关")
+    collector = BarCollector(settings, calendar, store, night=prices, macro=macro, korea=korea_source(prices), sip=sip,
+                             night_sip=night_src)
     try:
         targets = collector.targets()
         if backfill:
@@ -770,6 +828,29 @@ async def cmd_bars(settings: Settings, *, backfill: bool, days: int | None, symb
             print(f"修了 {res.pairs} 个（代码 × 交易日），写入 {res.rows} 行"
                   + (f"；SIP 没有数据的 {len(res.missing)} 个（{'、'.join(sorted({s for s, _ in res.missing}))}）" if res.missing else "")
                   + (f"；取数失败 {len(res.errors)} 处（再运行一次会补）：{res.errors[0]}" if res.errors else ""))
+        if night:
+            now = utcnow()
+            n_days = days if days is not None else len(calendar.sessions_between(FIRST_DAY, now.astimezone(calendar.tz).date()))
+            want_days = due_nights(calendar, now, n_days) if n_days else []
+            wanted = [s.strip().upper() for s in symbols.split(",") if s.strip()] if symbols else None
+            print(f"取美股夜盘的正股成交（另存 night_bars，不动 Hyperliquid 夜盘）：最近 {len(want_days)} 晚"
+                  + ("（已经取过的也重取）" if force else "（已经取过的跳过）") + "……")
+            res = await collector.collect_night(now, days=want_days, symbols=wanted, force=force)
+            print(f"取到 {res.pairs} 个（代码 × 夜），写入 {res.rows} 行"
+                  + (f"；一晚都没有成交的 {len(res.missing)} 个（{'、'.join(sorted({s for s, _ in res.missing}))}）" if res.missing else "")
+                  + (f"；取数失败 {len(res.errors)} 处（再运行一次会补）：{res.errors[0]}" if res.errors else ""))
+        if weekend:
+            if not collector.perp_codes():
+                print("周末合约：没有要取的（bars.weekend.enabled 关着，或 sources.night.provider 不是 hyperliquid）")
+            else:
+                print(f"取 {len(collector.perp_codes())} 个周末合约（Hyperliquid）：最近 16 天里休市时段的分钟线……")
+                res = await collector.collect_perps(utcnow())
+                failed = [s for s, v in res.items() if v < 0]
+                print(f"写入 {sum(v for v in res.values() if v > 0)} 行" + (f"；失败：{', '.join(failed)}" if failed else ""))
+                print("1 小时线（全部时段，约 208 天，只给研究导出）……")
+                res = await collector.collect_hourly(utcnow())
+                failed = [s for s, v in res.items() if v < 0]
+                print(f"写入 {sum(v for v in res.values() if v > 0)} 行" + (f"；失败：{', '.join(failed)}" if failed else ""))
         if compact:
             if (keep := settings.bars.keep_minute_days) is None:
                 print("压缩：bars.keep_minute_days 没设（默认不压缩），什么都不做")
@@ -779,14 +860,18 @@ async def cmd_bars(settings: Settings, *, backfill: bool, days: int | None, symb
         tz = settings.tz
         print(f"分钟线库：{path}")
         listed = list(dict.fromkeys([*targets, *store.symbols()]))
+        perps = set(collector.perp_codes())
         for sym in listed:
             cov = store.coverage(sym)
-            mark = "" if sym in targets else "（已不在监控范围）"
+            mark = "" if sym in targets else "（周末合约）" if sym in perps or ":" in sym else "（已不在监控范围）"
             if cov.first is None:
                 print(f"  {sym:<12} 还没有数据{mark}")
                 continue
             print(f"  {sym:<12} {fmt_local(cov.first, tz, '%m-%d %H:%M')} → {fmt_local(cov.last, tz, '%m-%d %H:%M')}"
                   f"  {cov.rows:>7} 行" + (f"（其中 5 分钟线 {cov.rows_5m}）" if cov.rows_5m else "") + mark)
+        if nights := store.night_coverage():
+            print("夜盘正股（night_bars，只给 tsen export night；取过的夜 / 其中有成交的）：")
+            print("  " + "  ".join(f"{s} {n}/{k}" for s, (n, k) in sorted(nights.items())))
         if not backfill and any(store.last_ts(s) is None for s in targets):
             print("有代码还没有数据：tsen run 运行时会自动补，或者现在运行 tsen bars --backfill")
     finally:
@@ -795,6 +880,8 @@ async def cmd_bars(settings: Settings, *, backfill: bool, days: int | None, symb
             await macro.aclose()
         if sip is not None:
             await sip.aclose()
+        if night_src is not None:
+            await night_src.aclose()
         store.close()
 
 

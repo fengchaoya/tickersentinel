@@ -106,7 +106,8 @@ HOT_TESTED = {
     "web.up_color", "llm.reader_profile", "llm.brief_max_chars", "attribution.enabled", "attribution.use_web_search",
     "chat.enabled", "macro.attach_to_alerts",
     "briefs.premarket.enabled", "briefs.premarket.time", "briefs.close.enabled", "briefs.close.minutes_after_close",
-    "briefs.weekly.enabled", "briefs.weekly.day_of_week", "briefs.weekly.time", "events.digest.enabled", "events.digest.time",
+    "briefs.weekly.enabled", "briefs.weekly.day_of_week", "briefs.weekly.time", "briefs.weekend.enabled",
+    "briefs.weekend.minutes_before_reopen", "briefs.weekend.min_days", "events.digest.enabled", "events.digest.time",
 }
 
 
@@ -313,6 +314,51 @@ async def test_digest_sent_today_moved_later_starts_tomorrow(sched_app, monkeypa
     app.digest.mark_sent(NOW.astimezone(UTC))
     await write(app, {"events.digest.time": "21:30"})
     assert jobs(app)["events:digest"].trigger.start_date == datetime(2026, 10, 10, 0, 0, tzinfo=CT)  # 明天起
+
+
+async def test_weekend_brief_job_follows_new_settings(sched_app):
+    app = sched_app  # NOW = 周五 10-09：下一段休市 10-10..10-11，夜盘周日美东 20:00（芝加哥 19:00）重开
+    assert jobs(app)["brief:weekend"].trigger.run_date == datetime(2026, 10, 11, 16, 30, tzinfo=CT)
+    res = await write(app, {"briefs.weekend.minutes_before_reopen": 60})
+    assert res.applied == ["briefs.weekend.minutes_before_reopen"] and not res.restart
+    assert jobs(app)["brief:weekend"].trigger.run_date == datetime(2026, 10, 11, 18, 0, tzinfo=CT)
+    await write(app, {"briefs.weekend.min_days": 3, "briefs.weekend.minutes_before_reopen": 150})  # 普通周末只有两天：排到下一个三天的长假
+    assert jobs(app)["brief:weekend"].trigger.run_date == datetime(2026, 12, 27, 16, 30, tzinfo=CT)  # 圣诞三天
+    await write(app, {"briefs.weekend.enabled": False})
+    assert "brief:weekend" not in jobs(app)
+    assert all(k != "weekend" for k, _, _ in app.brief_windows(datetime(2026, 10, 11, 17, tzinfo=CT).astimezone(UTC)))
+
+
+async def test_weekend_brief_sent_then_moved_later_skips_to_next_weekend(sched_app, monkeypatch):
+    import tickersentinel.app as app_mod
+    import tickersentinel.jobs.scheduler as sched_mod
+
+    app = sched_app
+    sunday = datetime(2026, 10, 11, 17, 0, tzinfo=CT).astimezone(UTC)
+    monkeypatch.setattr(app_mod, "utcnow", lambda: sunday)
+    monkeypatch.setattr(sched_mod, "utcnow", lambda: sunday)
+    app.storage.record_brief("weekend", "周末简报", "正文", "m1", at=datetime(2026, 10, 11, 16, 31, tzinfo=CT))
+    assert app.brief_sent_today("weekend")
+    await write(app, {"briefs.weekend.minutes_before_reopen": 30})  # 改到 18:30：这一段发过了，不再发第二份
+    assert jobs(app)["brief:weekend"].trigger.run_date == datetime(2026, 10, 18, 18, 30, tzinfo=CT)
+    assert app.brief_sent_today("weekend")
+
+
+async def test_watchdog_catches_up_a_missed_weekend_brief(sched_app, monkeypatch):
+    app, sent = sched_app, []
+
+    async def run_brief(kind, **kw):
+        sent.append(kind)
+
+    monkeypatch.setattr(app, "run_brief", run_brief)
+    late = datetime(2026, 10, 11, 17, 0, tzinfo=CT).astimezone(UTC)  # 定时点 16:30 过了 30 分钟，夜盘 19:00 才重开
+    assert ("weekend", datetime(2026, 10, 11, 16, 30, tzinfo=CT), datetime(2026, 10, 11, 19, 0, tzinfo=CT)) \
+        in app.brief_windows(late)
+    await app.catch_up_briefs(late)
+    assert sent == ["weekend"]
+    sent.clear()
+    await app.catch_up_briefs(datetime(2026, 10, 11, 19, 5, tzinfo=CT).astimezone(UTC))  # 夜盘开了：不再补
+    assert sent == []
 
 
 # ───────── restart：记进 pending_restart、心跳、/api/status ─────────

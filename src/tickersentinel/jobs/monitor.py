@@ -182,6 +182,24 @@ def build_groups(settings: Settings, calendar: MarketCalendar) -> list[MonitorGr
     return groups
 
 
+US_NIGHT_START, US_NIGHT_END = time(20, 0), time(4, 0)  # 美股夜盘（美东），和 detect/clock.py、market_calendar.night_window 一致
+
+
+def drop_us_night(bars: dict[str, pd.DataFrame]) -> dict[str, pd.DataFrame]:
+    """白天那一路（intraday_bars）里美股落在夜盘时段（美东 20:00–04:00）的 K 线去掉，原地改、返回同一个对象（保留 Bars.failed）。
+    为什么（2026-12-23）：美股 23 小时交易以后 Alpaca SIP 夜里也有 K 线了，Yahoo 出错走 Alpaca 兜底时，白天这一路会带出夜盘的正股成交；
+    merge_bars 同一分钟以白天的为准，估基线的前几晚就悄悄换成了正股、和 Hyperliquid 合约混在一起（量的单位差几十倍）。
+    夜盘只认 overnight_bars（Hyperliquid）。Yahoo 夜里本来就没有 K 线，正常时这一步什么都不做。"""
+    for sym, df in list(bars.items()):
+        if df is None or df.empty or not is_us_symbol(sym):
+            continue
+        hours = df.index.tz_convert(ET).hour
+        night = (hours >= US_NIGHT_START.hour) | (hours < US_NIGHT_END.hour)
+        if night.any():
+            bars[sym] = df[~night]
+    return bars
+
+
 def merge_bars(day: dict[str, pd.DataFrame], night: dict[str, pd.DataFrame]) -> dict[str, pd.DataFrame]:
     """白天和夜盘的分钟线并成一份（时段不重叠；session_frame 会按段切开）。"""
     out = dict(day)
@@ -198,6 +216,8 @@ async def fetch_bars(prices: PriceSource, symbols: list[str], start: datetime, e
     """一段时间里的分钟线：白天（含盘前盘后）走 intraday_bars；night=True 时并上夜盘的（overnight_bars）。
     夜盘的数据源出错只少了夜盘，不影响白天的（problems 给了时记一笔：估基线用的就是降级的数据）。"""
     bars = await prices.intraday_bars(symbols, start=start, end=end, prepost=prepost)
+    if night:  # 只有并夜盘的美股组要去掉：别的组（CME 的 ZQ*.CBT 这类 is_us_symbol 也认的代码）夜里的 K 线是它自己的交易时段
+        drop_us_night(bars)
     failed = dict(getattr(bars, "failed", None) or {})
     if night:
         try:
@@ -968,12 +988,22 @@ class IntradayMonitor:
             res = await self.attributor.explain(alert, macro=alert.macro)
             if alert.id is not None:
                 self.storage.save_attribution(alert.id, res.text, res.data)
+                self._save_run([alert.id], res)
             title = (f"🧭 {self.settings.universe.display(alert.symbol)} 异动归因"
                      f"（{fmt_local(alert.ts, self.settings.tz, '%H:%M')} {alert.headline.short(alert.ref_label)}）")
             await self.notifier.send(Message(title=title, body=res.text, kind="attribution", reply_to=reply_to,
                                              alert_ids=(alert.id,) if alert.id is not None else ()))
         except Exception:
             log.exception("归因失败（alert id=%s）", alert.id)
+
+    def _save_run(self, alert_ids: list[int], res) -> None:
+        """归因的输入和原始输出另存（attribution_runs）：存不进去只记日志，不影响推送归因。"""
+        if not alert_ids:
+            return
+        try:
+            self.storage.save_attribution_run(alert_ids, res.run_record())
+        except Exception:
+            log.exception("保存归因的输入失败（alert id=%s）", alert_ids)
 
     async def _attribute_group(self, alerts: list[Alert], theme: str, reply_to: str | None) -> None:
         """合成一条的几只一起归因（同一个原因的可能性大）：以动得最多的那只为主，其他几只作为“同时异动”写进提示词。"""
@@ -984,6 +1014,7 @@ class IntradayMonitor:
             for a in alerts:
                 if a.id is not None:
                     self.storage.save_attribution(a.id, res.text, res.data)
+            self._save_run([a.id for a in [lead, *others] if a.id is not None], res)
             th = self.settings.universe.themes.get(theme)
             title = (f"🧭 {th.name if th else theme} {len(alerts)} 只一起{'涨' if lead.direction > 0 else '跌'}的归因"
                      f"（{fmt_local(lead.ts, self.settings.tz, '%H:%M')}）")

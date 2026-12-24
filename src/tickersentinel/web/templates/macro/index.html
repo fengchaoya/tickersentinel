@@ -29,7 +29,8 @@
 
 {% block content %}
 <div id="macro-root" class="dt mc" data-query="{{ query }}" data-tz="{{ tzname }}" data-store="{{ '1' if has_store else '0' }}"
-     data-readonly="{{ '1' if readonly else '0' }}" data-can-refresh="{{ '1' if can_refresh else '0' }}">
+     data-readonly="{{ '1' if readonly else '0' }}" data-can-refresh="{{ '1' if can_refresh else '0' }}"
+     data-weekend="{{ '1' if weekend else '0' }}">
 
 <header class="dt-head" data-drag>
   <div class="dt-ht dt-line">
@@ -70,6 +71,14 @@
   <p class="mc-note">
     <b>{{ _('跳过了休市') }}</b>
     <span>{{ _('{w}按交易时间往回数，不算除{c}外都没有行情的时段：', w=win_name, c=crypto) if crypto else _('{w}按交易时间往回数，不算都没有行情的时段：', w=win_name) }}{% for a, b in skipped %}{% if not loop.first %}{{ _('、') }}{% endif %}<span class="num">{{ a|local('%m-%d %H:%M') }} – {{ b|local('%m-%d %H:%M') }}</span>{% endfor %}{{ _('。图上这段压成一条缝，{c}的变化里含这段。', c=crypto) if crypto else _('。图上这段压成一条缝。') }}</span>
+  </p>
+  {% endif %}
+  {% if weekend %}
+  {#- “周末”窗口（决策 27）：合约是 Hyperliquid 上自己撮合的价，不是标的的成交；页面上一律写“合约折算” #}
+  <p class="mc-note mc-weekend-note">
+    <b>{{ _('周末合约折算') }}</b>
+    <span>{{ _('美股 {a} 收盘，{b} 美股夜盘重开。休市里正股、期货、指数各停在自己的最后一笔（美股盘后到 20:00、CME 到 17:00、首尔东京按当地收盘），到各自重开为止。', a=(weekend.last_close|local('%m-%d %H:%M')), b=(weekend.reopen|local('%m-%d %H:%M')) ~ ' ' ~ (weekend.reopen|tzabbr)) }}{{ _('有周末合约的变量接着画点线：休市前最后一价 × Hyperliquid 合约从那以后的涨跌——是合约自己撮合的价，不是标的本身的成交，只当周末的风向看；没有周末合约的标“周末无交易”，只显示休市前的值。') }}{% if not weekend.closed %}{{ _('已经重开：有合约的小图下写了重开时实际的跳空（期货、首尔按各自开盘，美股正股按周一 04:00 盘前的第一笔，在那之前只有合约折算）。') }}{% endif %}</span>
+    <a href="/macro?window=24h">{{ _('看 24 小时 →') }}</a>
   </p>
   {% endif %}
   {% if anchored %}
@@ -209,10 +218,17 @@
     <div class="mv-body" id="mv-list" aria-live="polite">
       <div class="skeleton mv-skel"></div><div class="skeleton mv-skel"></div><div class="skeleton mv-skel"></div>
     </div>
+    {% if weekend %}
+    <p class="mc-hint mv-foot">
+      {{ _('周末只排有周末数据的变量（合约折算的，和 24 小时交易的加密货币）：周末涨跌 ÷ 平常一天的波动（近 20 个交易日日收益的标准差，只用真实成交）。合约折算的仅供参考。') }}
+      {{ _h('在任一张小图上<strong>按住鼠标拖一段</strong>，只算那一段。') }}
+    </p>
+    {% else %}
     <p class="mc-hint mv-foot">
       {{ _('z = 这段时间的变化 ÷ 这个变量平常的波动（前两周 5 分钟变化的稳健标准差，按时长放大），|z| ≥ 2 算明显（横条上的虚线）。') }}
       {{ _h('在任一张小图上<strong>按住鼠标拖一段</strong>，只算那一段。') }}
     </p>
+    {% endif %}
   </aside>
 </div>
 {% endif %}

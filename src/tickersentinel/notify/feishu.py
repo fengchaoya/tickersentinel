@@ -12,7 +12,7 @@
 - 线程：FeishuChannel 在自己的后台线程和事件循环里收消息；收到后把处理逻辑交回主程序的事件循环执行
   （主程序的大模型、数据库客户端都绑定在主循环上），回复再由 SDK 发出（它每次请求都新建 HTTP 客户端，跨循环安全）。
 
-飞书后台的设置步骤见 README「推送：飞书」；`tsen feishu setup` 用来建立长连接并查出 chat_id，`tsen feishu test` 发测试消息。
+飞书后台的设置步骤见 docs/zh/feishu.md「推送：飞书」；`tsen feishu setup` 用来建立长连接并查出 chat_id，`tsen feishu test` 发测试消息。
 """
 
 from __future__ import annotations

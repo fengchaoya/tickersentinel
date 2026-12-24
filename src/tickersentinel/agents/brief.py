@@ -1,11 +1,15 @@
-"""定时简报：盘前 / 收盘 / 周报。
+"""定时简报：盘前 / 收盘 / 周报 / 周末简报。
 
 流程：行情快照 → 新闻与公告（去重，盘前/收盘只取没推送过的）→ 近期财报日程 → 盘中异动回顾
      → 大模型撰写（未配置 key 时降级为标题列表）→ 推送 → 标记新闻已读。
+周末简报（决策 27）：美股休市结束前（新一周夜盘开盘前）一份。行情换成分钟线库里 Hyperliquid 合约折算的周末涨跌
+（weekend.weekend_moves：较各自休市前最后一价，附日常波动 σ），新闻从休市前的收盘起，另附议息概率和本周日程。
+合约是平台自己撮合的价格、不是标的成交：快照、提示词、降级排版里一律写“合约折算”。
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -24,7 +28,8 @@ from tickersentinel.agents.render import (
     primary_symbol,
     short_source,
 )
-from tickersentinel.config import BASKET_PREFIX, EXCHANGE_NAMES, Settings, Theme, exchange_of, is_us_symbol
+from tickersentinel.config import (BASKET_PREFIX, EXCHANGE_NAMES, INDEX_EXCHANGES, MacroIndicator, Settings, Theme, exchange_of,
+                                   is_us_symbol)
 from tickersentinel.detect.baseline import estimate_beta
 from tickersentinel.detect.basket import add_baskets
 from tickersentinel.events.digest import event_line, events_prompt_lines, local_day
@@ -38,8 +43,15 @@ from tickersentinel.sources.base import PriceSource
 from tickersentinel.storage import Storage
 from tickersentinel.textutil import truncate
 from tickersentinel.timeutil import ET, fmt_local, tz_abbr, utcnow, weekday_cn
+from tickersentinel.weekend import (SIGMA_N, Closure, WeekendMove, current_closure, last_closure, local_tz, sigmas,
+                                    weekend_moves, weekend_proxies)
 
 log = logging.getLogger(__name__)
+
+
+def _wd(day: date) -> str:
+    """美东日期的星期（休市的日子按美东日期算，不随用户时区变）。"""
+    return "周" + "一二三四五六日"[day.weekday()]
 
 
 def _stale(q: Quote | None, today: date) -> bool:
@@ -99,8 +111,13 @@ def _by_session(quotes: dict[str, Quote], u, today: date) -> dict[str, list[tupl
 # 盘前 / 收盘简报回看“上一份简报之后”的新闻，最多回看这么久（三天长周末 + 余量）
 MAX_GAP_HOURS = 96
 
-BriefKind = Literal["premarket", "close", "weekly"]
-TITLES = {"premarket": "☀️ 盘前简报", "close": "🌙 收盘简报", "weekly": "📅 周报"}
+BriefKind = Literal["premarket", "close", "weekly", "weekend"]
+TITLES = {"premarket": "☀️ 盘前简报", "close": "🌙 收盘简报", "weekly": "📅 周报", "weekend": "🧭 周末简报"}
+
+# 周末简报
+NO_CLOSURE_HOURS = 72  # 找不到休市时（交易日历出问题）新闻回看多久
+FED_TIMEOUT = 30.0  # 议息概率最多等多久（取不到只少这一节）
+WEEKEND_HEAD = "周末行情（合约折算）"
 
 
 @dataclass
@@ -112,7 +129,7 @@ class BriefResult:
 
 class BriefBuilder:
     def __init__(self, settings: Settings, calendar: MarketCalendar, prices: PriceSource, news: NewsHub,
-                 events: EventHub | None, storage: Storage, llm: LLMClient):
+                 events: EventHub | None, storage: Storage, llm: LLMClient, *, bars=None, fed=None):
         self.settings = settings
         self.calendar = calendar
         self.prices = prices
@@ -120,6 +137,8 @@ class BriefBuilder:
         self.events = events
         self.storage = storage
         self.llm = llm
+        self.bars = bars  # 分钟线库（barstore.BarStore）：周末简报读周末合约；没有时周末行情那一节只写取不到
+        self.fed = fed  # 议息概率（sources/fed_odds.FedOddsSource）：周末简报用；没有时不写那一节
 
     # ───────── 主流程 ─────────
 
@@ -129,6 +148,7 @@ class BriefBuilder:
         start = self.window_start(kind, now)
 
         snapshot = await self._snapshot(kind, now)
+        fed = await self._fed_lines(now) if kind == "weekend" else []
         try:
             items = await self.news.collect(s.universe.symbols, start, now)
             # 马上拷一份：NewsHub 是和归因、对话共用的，等大模型写简报期间别处的 collect 会把 last_errors 换掉
@@ -136,7 +156,7 @@ class BriefBuilder:
         except Exception as exc:
             log.warning("简报获取新闻失败：%s", exc)
             items, news_errors = [], {"news": f"{type(exc).__name__}"}
-        if kind != "weekly":
+        if kind not in ("weekly", "weekend"):  # 周末简报总结整个周末：周六的周报标过已读的也要（之后的盘前简报照样过滤掉）
             items = self.storage.unseen(items)
         items = self._select(items)
         events = self._events(kind, now)
@@ -148,14 +168,14 @@ class BriefBuilder:
                 res = await self.llm.complete(
                     "brief",
                     system=brief_system(s),
-                    prompt=self._prompt(kind, now, snapshot, items, events, recap),
+                    prompt=self._prompt(kind, now, snapshot, items, events, recap, fed=fed),
                 )
                 body, used_llm = link_refs(res.text, items), True
             except Exception as exc:
                 log.exception("简报调用大模型失败，改用降级排版")
                 snapshot = [*snapshot, f"（大模型调用失败：{type(exc).__name__}）"]
         if body is None:
-            body = self._fallback(snapshot, items, events, recap)
+            body = self._fallback(snapshot, items, events, recap, kind=kind, fed=fed)
         if kind == "weekly" and s.briefs.weekly.linkage_check and self.prices is not None:
             from tickersentinel.scope.health import linkage_report
 
@@ -170,6 +190,9 @@ class BriefBuilder:
     def window_start(self, kind: BriefKind, now: datetime) -> datetime:
         """新闻窗口的起点：至少回看 lookback_hours；盘前 / 收盘简报再往前延到上一份盘前或收盘简报（最多 MAX_GAP_HOURS），
         否则周六周报之后到周一盘前之间、节假日前后的新闻和公告哪份简报都不收。已读过的条目由 storage.unseen 过滤，重叠无妨。"""
+        if kind == "weekend":  # 休市前最后一个交易日的收盘起（长假时更早）
+            c = self.closure(now)
+            return c.last_close if c is not None else now - timedelta(hours=NO_CLOSURE_HOURS)
         start = now - timedelta(hours=getattr(self.settings.briefs, kind).lookback_hours)
         if kind in ("premarket", "close"):
             last = self.storage.last_brief_at(("premarket", "close"))
@@ -229,7 +252,7 @@ class BriefBuilder:
 
     def _alerts_recap(self, kind: BriefKind, now: datetime) -> list[str]:
         tz = self.settings.tz
-        if kind == "premarket":
+        if kind in ("premarket", "weekend"):  # 周末不盯美股（决策 16）
             return []
         start = now - timedelta(hours=14 if kind == "close" else 24 * 7)
         lines = []
@@ -247,6 +270,8 @@ class BriefBuilder:
                 return await self._premarket_snapshot(now)
             if kind == "close":
                 return await self._close_snapshot(now)
+            if kind == "weekend":
+                return await self._weekend_snapshot(now)
             return await self._weekly_snapshot()
         except Exception as exc:
             log.warning("行情快照失败：%s", exc)
@@ -414,10 +439,169 @@ class BriefBuilder:
             lines.append(f"- {u.label(sym)}：本周 {pct(chg)}，收 {fmt_price(sym, float(c.iloc[-1]))}")
         return lines
 
+    # ───────── 周末简报（决策 27）─────────
+
+    def closure(self, now: datetime) -> Closure | None:
+        """周末简报讲哪段休市：now 所在的那段；不在休市里（平日手动运行）时最近一段已经开始的。"""
+        return current_closure(self.calendar, now) or last_closure(self.calendar, now)
+
+    def _weekend_rows(self) -> list[tuple[str, list[str], bool]]:
+        """周末行情的每一行：(名称, 候选代码（按优先顺序）, 是不是持仓)。持仓在前，然后基础宏观变量、生效主题的板块指标；
+        宏观变量先看 off_hours_symbol（标普 → ES=F，和宏观快照休市时一样），没有再看 symbol。"""
+        s, u = self.settings, self.settings.universe
+        rows: list[tuple[str, list[str], bool]] = [(inst.symbol, [inst.symbol], True) for inst in u.holdings]
+        if s.macro.enabled:
+            inds: list[MacroIndicator] = [*s.macro.indicators, *(i for th in u.active_themes for i in th.indicators)]
+            for ind in inds:
+                rows.append((ind.name, [x for x in (ind.off_hours_symbol, ind.symbol) if x], False))
+        seen: set[str] = set()
+        out = []
+        for name, syms, held in rows:
+            if syms and syms[0] not in seen:
+                seen.update(syms)
+                out.append((name, syms, held))
+        return out
+
+    def _weekend_kinds(self) -> dict[str, str]:
+        """宏观变量代码 → kind（yield 的涨跌和日常波动按 bp 算，和网页宏观页一致）；持仓都是 price。"""
+        s, u = self.settings, self.settings.universe
+        if not s.macro.enabled:
+            return {}
+        inds = [*s.macro.indicators, *(i for th in u.active_themes for i in th.indicators)]
+        return {x: ind.kind for ind in inds for x in (ind.off_hours_symbol, ind.symbol) if x}
+
+    async def _sigmas(self, symbols: list[str], c: Closure, kinds: dict[str, str] | None = None) -> dict[str, float]:
+        """休市前 20 个交易日日涨跌（%，收益率是 bp）的标准差（weekend.sigmas，和网页宏观页的“谁动了”同一个算法）；取不到的代码不出现。"""
+        if not symbols or self.bars is None:
+            return {}
+        try:
+            return await asyncio.to_thread(sigmas, self.bars, symbols, c, kinds)
+        except Exception as exc:  # 算 σ 出错只少“几倍日常波动”
+            log.warning("周末简报算日常波动失败：%s", exc)
+            return {}
+
+    def _crypto_move(self, sym: str, c: Closure, now: datetime) -> tuple[datetime, float, float] | None:
+        """本身 7×24 交易的（加密货币）：(休市前收盘那一刻的价的时刻, 那一价, 现在 / 重开前的价)，从分钟线库读原序列。"""
+        if self.bars is None:
+            return None
+        end = min(now, c.reopen)
+        df = self.bars.series([sym], c.last_close - timedelta(hours=6), end).get(sym)
+        if df is None or df.empty:
+            return None
+        before = df[df.index < c.last_close]  # 收盘前最后一分钟（K 线时间戳是这一分钟的开始）
+        if before.empty or float(before["close"].iloc[-1]) <= 0 or df.index[-1] <= before.index[-1]:
+            return None
+        return before.index[-1].to_pydatetime(), float(before["close"].iloc[-1]), float(df["close"].iloc[-1])
+
+    def _when(self, ts: datetime, symbol: str | None = None) -> str:
+        """“周五 15:00”：K 线时间戳是这一分钟的开始，加 1 分钟写成“截至”的时刻（标普最后一根 14:59 → 15:00 收盘）。
+        海外交易所的代码（KOSPI、000660.KS）按当地时间写、带上市场名（“首尔周五 15:00”）：按读者时区写成“周五 00:00”像是半夜的价。"""
+        t = ts + timedelta(minutes=1)
+        ex_tz = local_tz(symbol) if symbol else None
+        if ex_tz is not None and str(ex_tz) != str(ET):
+            code = exchange_of(symbol) or INDEX_EXCHANGES.get(symbol.upper(), "")
+            return f"{EXCHANGE_NAMES.get(code, code)}{weekday_cn(t, ex_tz)} {fmt_local(t, ex_tz, '%H:%M')}"
+        tz = self.settings.tz
+        return f"{weekday_cn(t, tz)} {fmt_local(t, tz, '%H:%M')}"
+
+    async def _weekend_snapshot(self, now: datetime) -> list[str]:
+        """周末合约折算的涨跌：持仓、宏观变量各一行（较各自休市前最后一价，附几倍日常波动），没有周末行情的合成一行。"""
+        s, tz = self.settings, self.settings.tz
+        c = self.closure(now)
+        if c is None:
+            return ["- 找不到最近一段美股休市（交易日历有问题？），没有周末行情"]
+        lines = [f"- 这段休市：{c.first:%m-%d} {_wd(c.first)} 至 {c.last:%m-%d} {_wd(c.last)}"
+                 f"（休市前最后收盘 {fmt_local(c.last_close, tz, '%m-%d')} {weekday_cn(c.last_close, tz)} "
+                 f"{fmt_local(c.last_close, tz, '%H:%M')}；美股夜盘 {fmt_local(c.reopen, tz, '%m-%d')} {weekday_cn(c.reopen, tz)} "
+                 f"{fmt_local(c.reopen, tz, '%H:%M')} {tz_abbr(c.reopen, tz)} 重开）"]
+        if self.bars is None:
+            return [*lines, "- 没有分钟线库，取不到周末合约"]
+        rows = self._weekend_rows()
+        proxies = weekend_proxies(s)
+        mapping = {sym: proxies[sym] for _, syms, _ in rows for sym in syms if sym in proxies}
+        moves: dict[str, WeekendMove] = await asyncio.to_thread(weekend_moves, self.bars, c, now, mapping)
+        chosen = {name: next((x for x in syms if x in moves), None) for name, syms, _ in rows}
+        kinds = self._weekend_kinds()
+        sig = await self._sigmas([x for x in chosen.values() if x], c, kinds)
+        body: list[str] = []
+        no_proxy: list[str] = []
+        no_data: list[str] = []
+        latest: datetime | None = None
+        for name, syms, held in rows:
+            sym = chosen[name]
+            if sym is None:
+                crypto = next((x for x in syms if x.upper().endswith("-USD")), None)
+                cm = await asyncio.to_thread(self._crypto_move, crypto, c, now) if crypto else None
+                if cm is not None:
+                    a_ts, a_px, last = cm
+                    body.append(f"- {name}（{crypto}，本身 7×24 交易，不是合约）：{pct((last / a_px - 1) * 100, 2)}，"
+                                f"较{self._when(a_ts)}（美股收盘）")
+                elif any(x in mapping for x in syms):
+                    no_data.append(name)
+                else:
+                    no_proxy.append(name)
+                continue
+            mv = moves[sym]
+            latest = mv.perp_ts if latest is None else max(latest, mv.perp_ts)
+            base = mv.proxy.split(":")[-1]
+            if held:
+                label = name if base.upper() == sym.upper() else f"{name}（按 {base} 合约）"
+                price = fmt_price(sym, mv.implied)
+                anchor = fmt_price(sym, mv.anchor)
+            else:
+                label = f"{name}（{sym}，合约 {base}）"
+                price, anchor = f"{mv.implied:,.2f}", f"{mv.anchor:,.2f}"
+            if kinds.get(sym) == "yield":  # 收益率：涨跌和日常波动都按 bp
+                move, chg = (mv.implied - mv.anchor) * 100, f"{(mv.implied - mv.anchor) * 100:+.1f}bp"
+                gap = None if mv.reopen is None else f"{(mv.reopen - mv.anchor) * 100:+.1f}bp"
+                now_chg = None if mv.last is None else f"{(mv.last - mv.anchor) * 100:+.1f}bp"
+            else:
+                move, chg = mv.pct, pct(mv.pct, 2)
+                gap = None if mv.reopen_pct is None else pct(mv.reopen_pct, 2)
+                now_chg = None if mv.last_pct is None else pct(mv.last_pct, 2)
+            extra = f"，{abs(move) / sig[sym]:.1f} 倍日常波动" if sym in sig else ""
+            line = f"- {label}：合约折算 {chg}（≈ {price}{extra}）；较{self._when(mv.anchor_ts, sym)} 的 {anchor}"
+            if gap is not None and mv.reopen_ts is not None:
+                line += f"；已重开，开盘实际 {gap}（{self._when(mv.reopen_ts - timedelta(minutes=1), sym)}）"
+                if now_chg is not None and mv.last_ts is not None and mv.last_ts - mv.reopen_ts >= timedelta(minutes=30):
+                    # 长假的周一：首尔、东京已经交易了一整天，开盘跳空不够看
+                    line += f"，到{self._when(mv.last_ts, sym)} 实际 {now_chg}"
+            body.append(line)
+        if body:
+            when = f"，合约截至 {self._when(latest)}" if latest is not None else ""
+            lines.append(f"- 以下“合约折算”是 Hyperliquid 上 7×24 交易的永续合约（平台自己撮合，不是标的本身的成交）"
+                         f"从各自休市前最后一价起的涨跌{when}；日常波动 = 休市前 {SIGMA_N} 个交易日日涨跌的标准差")
+            lines += body
+        elif not s.bars.weekend.enabled:
+            lines.append("- 周末合约的采集关着（bars.weekend.enabled），没有周末行情")
+        elif s.sources.night.provider != "hyperliquid":
+            lines.append("- 夜盘行情源不是 Hyperliquid（sources.night.provider），周末合约没有采，没有周末行情")
+        else:
+            lines.append("- 分钟线库里没有这段休市的周末合约")
+        gaps = []
+        if no_proxy:
+            gaps.append("、".join(no_proxy) + "（没有周末合约）")
+        if no_data:
+            gaps.append("、".join(no_data) + "（合约没有数据）")
+        if gaps:
+            lines.append("- 周末没有行情：" + "；".join(gaps))
+        return lines
+
+    async def _fed_lines(self, now: datetime) -> list[str]:
+        """议息概率（周末 Kalshi 照常交易；ZQ 期货是周五的）。没开议息概率时为空，取不到时一行说明。"""
+        if self.fed is None:
+            return []
+        try:
+            snap = await asyncio.wait_for(self.fed.snapshot(now), FED_TIMEOUT)
+        except Exception as exc:  # noqa: BLE001 - 取不到只少这一节
+            log.warning("周末简报取议息概率失败：%s", exc)
+            return [f"- 议息概率取不到：{type(exc).__name__}"]
+        return snap.lines(self.settings.tz)
+
     # ───────── 文本 ─────────
 
     def _prompt(self, kind: BriefKind, now: datetime, snapshot: list[str], items: list[NewsItem],
-                events: list[Event], recap: list[str]) -> str:
+                events: list[Event], recap: list[str], *, fed: list[str] | None = None) -> str:
         tz = self.settings.tz
         parts = [
             BRIEF_FOCUS[kind],
@@ -425,8 +609,10 @@ class BriefBuilder:
             # 本地小模型常把日期对应的星期算错：直接给出未来一周的对照
             "【日期参照】" + "、".join(f"{fmt_local(d, tz, '%m-%d')} {weekday_cn(d, tz)}"
                                      for d in (now + timedelta(days=i) for i in range(8))),
-            "【行情】", *(snapshot or ["（无）"]),
+            f"【{WEEKEND_HEAD if kind == 'weekend' else '行情'}】", *(snapshot or ["（无）"]),
         ]
+        if fed:
+            parts += ["【议息概率】（30 天联邦基金期货按 CME FedWatch 方法算，期货是休市前的；Kalshi 是预测市场报价，周末照常交易）", *fed]
         if events:
             parts += ["【近期日程】（宏观：议息、经济数据、国债拍卖、休市等；公司：财报、内部人拟减持、解禁、指数纳入 / 移出等）",
                       *events_prompt_lines(events, tz)]
@@ -442,9 +628,12 @@ class BriefBuilder:
             parts.append("（本时段没有新的新闻条目）")
         return "\n".join(parts)
 
-    def _fallback(self, snapshot: list[str], items: list[NewsItem], events: list[Event], recap: list[str]) -> str:
+    def _fallback(self, snapshot: list[str], items: list[NewsItem], events: list[Event], recap: list[str], *,
+                  kind: str = "", fed: list[str] | None = None) -> str:
         u, tz = self.settings.universe, self.settings.tz
-        parts = ["**行情**", *(snapshot or ["- （无）"])]
+        parts = [f"**{WEEKEND_HEAD if kind == 'weekend' else '行情'}**", *(snapshot or ["- （无）"])]
+        if fed:
+            parts += ["", "**议息概率**", *fed]
         if events:
             parts += ["", "**近期日程**", *[event_line(e, tz) for e in events]]
         if recap:
@@ -457,7 +646,8 @@ class BriefBuilder:
             if not sel:
                 continue
             parts.append(f"{self._sector_name(g) if is_sector(g) else g}：")
-            parts += [f"- {item_time(i, tz, '%H:%M')} {link(truncate(i.title, 70), i.url)} — {short_source(i)}" for i in sel]
+            fmt = "%m-%d %H:%M" if kind == "weekend" else "%H:%M"  # 周末简报的新闻跨好几天
+            parts += [f"- {item_time(i, tz, fmt)} {link(truncate(i.title, 70), i.url)} — {short_source(i)}" for i in sel]
         if not items:
             parts.append("- 本时段没有新的新闻")
         return "\n".join(parts)

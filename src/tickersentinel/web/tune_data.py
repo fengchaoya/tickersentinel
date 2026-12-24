@@ -29,6 +29,8 @@ KIND_NAMES = {"holding": "持仓", "watch": "只盯盘", "overnight": "夜间信
               "night_member": "篮子成分"}
 KIND_ORDER = {"holding": 0, "watch": 1, "night_basket": 2, "night_member": 3, "overnight": 4}
 
+RULE_ATTRS = (("rapid", "rapid_pct"), ("day", "day_pct"), ("z", "z"))  # 阈值的三项 → AlertRules 的字段
+
 
 @dataclass
 class TuneRow:
@@ -48,6 +50,7 @@ class TuneRow:
     ref_mult: dict[str, Any] = field(default_factory=dict)  # 类别默认对应几倍 σ：{"rapid": {w: x}, "day": x, "ref": σ}
     counts: dict[int, int] = field(default_factory=dict)  # 最近 N 天推了几条
     basket: str | None = None  # 篮子成分所属的篮子
+    own: str = ""  # 阈值有单独设的（不全是类别默认）：写在哪
 
     @property
     def kind_name(self) -> str:
@@ -88,7 +91,7 @@ def rule_sources(settings: Settings, code: str) -> dict[str, str]:
     builtin = default_class_rules().get(cls)
     cname = i18n.t(ASSET_CLASS_NAMES.get(cls, cls))
     out = {}
-    for key, attr in (("rapid", "rapid_pct"), ("day", "day_pct"), ("z", "z")):
+    for key, attr in RULE_ATTRS:
         if own is not None and getattr(own, attr) is not None:
             out[key] = own_label
         elif user_cls is not None and getattr(user_cls, attr) is not None:
@@ -123,6 +126,8 @@ def build_rows(settings: Settings, storage: "Storage | None", now: datetime,
             row.day = list(rules.day_pct)
             row.z = rules.z_threshold
             row.sources = rule_sources(settings, code)
+            if inst.alert is not None and (hit := [k for k, a in RULE_ATTRS if getattr(inst.alert, a) is not None]):
+                row.own = row.sources[hit[0]]
             d_rapid, d_day, ref = class_rules(settings, tune_class(settings, code))
             row.ref_mult = {"rapid": {w: v / ref for w, v in d_rapid.items()},
                             "day": (d_day[0] / ref) if d_day else None, "ref": ref}
@@ -141,6 +146,18 @@ def build_rows(settings: Settings, storage: "Storage | None", now: datetime,
     return out
 
 
+def group_rows(rows: list[TuneRow]) -> list[tuple[str, list[TuneRow]]]:
+    """总表按类别分组（页面上一组一个框）：[(类别名, 行)]，沿用 build_rows 的顺序；篮子成分跟着它的篮子，不另成一组。"""
+    out: list[tuple[str, list[TuneRow]]] = []
+    kind = None
+    for r in rows:
+        if r.kind != "night_member" and r.kind != kind:
+            kind = r.kind
+            out.append((i18n.many(KIND_NAMES.get(kind, kind)), []))
+        out[-1][1].append(r)
+    return out
+
+
 async def fetch_sigmas(settings: Settings, prices: "PriceSource") -> dict[str, float | None]:
     """全部盯盘资产的日波动（%）：一次取齐所有代码的日线（夜间篮子取成分），和 tsen scope tune 同一个算法（sigma_from_daily）。"""
     codes = [i.symbol for i in settings.universe.monitored]
@@ -156,4 +173,4 @@ async def fetch_sigmas(settings: Settings, prices: "PriceSource") -> dict[str, f
     return out
 
 
-__all__ = ["TuneRow", "build_rows", "fetch_sigmas", "rule_sources", "COUNT_DAYS"]
+__all__ = ["TuneRow", "build_rows", "group_rows", "fetch_sigmas", "rule_sources", "COUNT_DAYS"]

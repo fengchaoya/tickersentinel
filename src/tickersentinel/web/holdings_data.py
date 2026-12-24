@@ -173,6 +173,8 @@ def _signals_for(settings: Settings, symbol: str) -> list[dict[str, Any]]:
     for i in u.monitored:
         if i.holding or is_pseudo(i.symbol) or symbol not in i.related_to:
             continue
+        if (i.underlying or "").upper() == symbol.upper():  # 它自己的 ADR：卡片上另有一行，不是夜间信号
+            continue
         nb = u.night_basket_of(i.symbol)
         out.append({"symbol": i.symbol, "label": ui_label(u, i.symbol), "exchange": _exchange(i.symbol),
                     "origin": i.origin, "basket": ui_display(u, nb) if nb else None})
@@ -187,6 +189,16 @@ def _sector_queries(settings: Settings, symbol: str) -> dict[str, list[str]]:
             out.setdefault(lang, [])
             out[lang] += [q for q in items if q not in out[lang]]
     return out
+
+
+def _theme_items(u, symbol: str, what: str) -> list[dict[str, str]]:
+    """这只股票所属主题的相关公司 / 板块指标：[{symbol, label}]。"""
+    out: dict[str, str] = {}
+    for k in u.theme_keys_of(symbol):
+        th = u.themes[k]
+        for s, name in ([(i.symbol, i.name) for i in th.indicators] if what == "indicators" else th.catalysts.items()):
+            out.setdefault(s, i18n.t(name or s))
+    return [{"symbol": s, "label": v} for s, v in out.items()]
 
 
 def holding_row(settings: Settings, inst, examples: set[str]) -> dict[str, Any]:
@@ -204,6 +216,7 @@ def holding_row(settings: Settings, inst, examples: set[str]) -> dict[str, Any]:
         "peers": [ui_label(u, p) for p in peers[:PEERS_SHOWN]], "peers_more": max(0, len(peers) - PEERS_SHOWN),
         "peers_full": [{"symbol": p, "label": ui_label(u, p)} for p in peers],
         "overnight": _signals_for(settings, sym),
+        "catalysts": _theme_items(u, sym, "catalysts"), "indicators": _theme_items(u, sym, "indicators"), "note": inst.note,
         "queries": inst.queries, "sector_queries": _sector_queries(settings, sym),
         "alert": alert_raw(settings, sym), "alert_summary": alert_summary(settings, sym) if inst.monitor
         else i18n.t("不做异动检测（只在简报、新闻、对话里）"),
@@ -219,6 +232,8 @@ def watch_row(settings: Settings, inst, examples: set[str]) -> dict[str, Any]:
     keys = list(inst.themes) if inst.origin == "theme" else u.theme_keys_of(sym)
     nb = u.night_basket_of(sym)
     from_theme = inst.origin == "theme"
+    theme_key = next((k for k in keys if k in u.themes and sym in u.themes[k].overnight and u.theme_holdings(k)), None) if from_theme else None
+    holder = u.theme_holdings(theme_key)[0] if theme_key else None
     return {
         "symbol": sym, "name": inst.name, "display": ui_display(u, sym), "label": ui_label(u, sym),
         "class": inst.asset_class, "class_label": _class_label(inst.asset_class),
@@ -228,7 +243,9 @@ def watch_row(settings: Settings, inst, examples: set[str]) -> dict[str, Any]:
         "alert": alert_raw(settings, sym), "alert_summary": alert_summary(settings, sym) if inst.monitor
         else i18n.t("不做异动检测（只在简报、新闻、对话里）"),
         "example": (not from_theme) and sym.upper() in examples, "removable": not from_theme,
-        "why_not": (i18n.t("来自主题「{n}」的夜间信号：要去掉就改主题文件的 overnight",
+        # 主题的夜间信号在哪只持仓的“编辑”里改（主题共用，挑它替着盯的第一只）
+        "edit_in": holder, "edit_theme": theme_key if holder else None,
+        "why_not": (i18n.t("来自主题「{n}」的夜间信号：在对应持仓的“编辑”里去掉",
                            n="、".join(i18n.t(u.themes[k].name) for k in keys if k in u.themes) or "—")
                     if from_theme else None),
     }
@@ -787,8 +804,8 @@ def toggle(plan: HoldingPlan, settings: Settings, symbol: str, chosen: bool) -> 
     并入已有主题（含默认主题）时抛 ScopeError：plan_add 不写主题文件，勾选改不了要写的东西（同业等是主题里原有的）。"""
     p = plan.prop
     if not p.new_theme:
-        why = "并入已有主题时不改主题文件：同业、夜间信号、相关公司都是主题「{n}」里原有的，勾掉也不会生效；要改就直接编辑 themes/{k}.yaml"
-        raise ScopeError(i18n.t(why, n=i18n.t(p.theme_name), k=p.theme_key))
+        why = "并入已有主题时不改主题文件：同业、夜间信号、相关公司都是主题「{n}」里原有的，勾掉也不会生效；要改，加好之后点持仓卡片上的“编辑”"
+        raise ScopeError(i18n.t(why, n=i18n.t(p.theme_name)))
     ok = p.restore(symbol) if chosen else p.drop(symbol)
     if not ok:
         return False

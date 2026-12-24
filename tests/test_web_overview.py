@@ -99,6 +99,7 @@ def element(html: str, el_id: str) -> str:
 async def test_page_has_every_element_the_script_uses(settings):
     async with client(make_ctx(settings, now=NOW)) as c:
         html = (await c.get("/")).text
+        assert "本地时间" not in html and "ov-clock" not in html  # 页脚的时钟删了：侧栏左下角有时间
     js = (Path(page_mod.__file__).parents[1] / "static/js/overview.js").read_text(encoding="utf-8")
     used = set(re.findall(r'(?:\$|getElementById)\("([\w-]+)"\)', js))
     assert {"ov-holdings", "ov-plot", "ov-why", "ov-drawer", "tab-chat", "tab-feed", "chat-form", "ov-feed", "ov-live"} <= used

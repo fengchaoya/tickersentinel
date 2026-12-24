@@ -100,7 +100,7 @@ jobs:
           3. 初始化数据文件夹（或从已有的 tickersentinel 目录导入），接着跟着首次向导填时区、持仓、大模型、推送和数据源，最后一步点“启动盯盘”。之后在 app 的“设置”“持仓”页里改，不用手改配置文件。
           4. 更新：先“停止盯盘并退出”，用新 DMG 里的 app 替换“应用程序”里的旧版，再打开、启动盯盘；数据文件夹不受影响。
 
-          详细说明见 README 的「macOS app」一节。
+          详细说明见 [macOS app](https://github.com/fengchaoya/tickersentinel/blob/main/docs/zh/macos-app.md)。
 
           ---
 
@@ -110,7 +110,7 @@ jobs:
           3. Initialize the data folder (or import an existing tickersentinel folder), then follow the first-run wizard (time zone, holdings, LLM, notifications, data sources) and click **Start Monitoring** on its last step. Later changes go through the app's Settings and Holdings pages; no config files to edit by hand.
           4. To update, click **Stop Monitoring and Quit**, replace the app in Applications with the one from the new DMG, then open it and start monitoring again. Your data folder is left untouched.
 
-          See the "macOS app" section of the README for details.
+          See [macOS app](https://github.com/fengchaoya/tickersentinel/blob/main/docs/en/macos-app.md) for details.
 
           `.sha256` 是 DMG 的 SHA-256 校验和 / SHA-256 checksum of the DMG.
           EOF

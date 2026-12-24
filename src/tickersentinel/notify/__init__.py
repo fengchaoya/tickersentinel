@@ -24,7 +24,7 @@ def build_notifier(settings: Settings, *, force_console: bool = False, log: bool
     except (ValueError, RuntimeError) as exc:
         if provider not in ("telegram", "feishu"):
             raise
-        # 缺密钥或没装 SDK：退回终端打印（README 的承诺），而不是让 tsen run / brief --send 启动就崩溃
+        # 缺密钥或没装 SDK：退回终端打印（docs/zh/feishu.md 的承诺），而不是让 tsen run / brief --send 启动就崩溃
         _log.warning("推送渠道 %s 不可用，改为只打印到终端：%s", provider, exc)
         return ConsoleNotifier(path)
 

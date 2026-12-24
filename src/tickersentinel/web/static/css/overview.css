@@ -134,9 +134,8 @@ a.ev-title:hover { color: var(--accent); }
 .mq-fed b { font-weight: 600; }
 .mq-fed:hover { text-decoration: none; }
 .mq-fed:hover > .muted:first-child { color: var(--accent); }
-.mq-at, .ov-foot { font-size: 12px; font-variant-numeric: tabular-nums; }
+.mq-at { font-size: 12px; font-variant-numeric: tabular-nums; }
 .mq-retry { margin-left: 8px; }
-.ov-foot { margin-top: 12px; color: var(--muted); }
 
 /* ── 主区变窄（抽屉停靠、小窗口） ── */
 @container ov (max-width: 840px) {

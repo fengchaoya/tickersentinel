@@ -53,7 +53,7 @@ class Committed:
 
 @dataclass
 class Change:
-    action: str  # add / remove
+    action: str  # add / remove / tune / edit
     symbol: str
     summary: str
     files: dict[str, str]  # 路径 → 写入后的完整内容
@@ -417,11 +417,12 @@ class ScopeEditor:
     # ───────── 写入 / 撤销 ─────────
 
     async def commit(self, intent: dict[str, Any], expected: dict[str, Any] | None = None) -> Committed:
-        """写配置的统一入口（飞书 /scope 确认、命令行 tsen scope、网页灵敏度页）。
+        """写配置的统一入口（飞书 /scope 确认、命令行 tsen scope、网页灵敏度页和持仓页）。
 
         intent：读者确认的意图（存意图而不是算好的文件内容）——
           {"kind": "add", "proposal": Proposal.to_dict()} / {"kind": "remove", "symbol": 代码}
           {"kind": "tune", "target": 代码, "day": [...], "rapid": {窗口: %，0 = 去掉这一档}}（tune_intent(plan)：完整的目标值）
+          {"kind": "edit", "symbol": 代码, "asset": {...}, "themes": {主题: {...}}}（持仓页“编辑”：scope/details.plan_edit）
           {"kind": "undo", "force": bool}
         expected：读者看到的预览——"base"：出方案时文件的指纹（Change.base）；"rules"：tune 预览里的“改后”；
           "summary" / "at"：undo 预览里要撤销的那一次。
@@ -459,6 +460,12 @@ class ScopeEditor:
             if plan.change is None:
                 return Committed("阈值已经是这样了，没有改动。", current)
             change = plan.change
+        elif kind == "edit":
+            from tickersentinel.scope.details import plan_edit
+
+            change = plan_edit(current, str(intent["symbol"]), intent.get("asset"), intent.get("themes")).change
+            if change is None:
+                return Committed("和现在的配置一样，没有改动。", current)
         else:
             raise ScopeEditError(f"不认识的改动：{kind!r}")
         if expected.get("base") is not None:
@@ -641,16 +648,16 @@ def describe_change_effects(old: Settings, new: Settings) -> list[str]:
     """改动前后范围的差别（多 / 少盯了哪些代码、哪些主题生效 / 停用），给读者确认用。"""
     ou, nu = old.universe, new.universe
     lines = []
-    ot, nt = {t.key for t in ou.active_themes}, {t.key for t in nu.active_themes}
+    ot, nt = ({t.key for t in u.active_themes} - {DEFAULT_THEME} for u in (ou, nu))  # 默认主题 = 没归入主题，不算一个主题
     if nt - ot:
         lines.append("生效的主题：+" + "、".join(nu.themes[k].name for k in nt - ot))
     if ot - nt:
         lines.append("停用的主题：" + "、".join(ou.themes[k].name for k in ot - nt))
     om, nm = {i.symbol for i in ou.monitored}, {i.symbol for i in nu.monitored}
     if nm - om:
-        lines.append("开始盯盘：" + "、".join(sorted(nm - om)))
+        lines.append("开始盯盘：" + "、".join(nu.display(s) for s in sorted(nm - om)))
     if om - nm:
-        lines.append("不再盯盘：" + "、".join(sorted(om - nm)))
+        lines.append("不再盯盘：" + "、".join(ou.display(s) for s in sorted(om - nm)))
     oe, ne = set(ou.event_symbols), set(nu.event_symbols)
     if ne - oe:
         lines.append(f"事件日历多收集 {len(ne - oe)} 家：" + "、".join(sorted(ne - oe)[:12]))

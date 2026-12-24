@@ -5,6 +5,8 @@
   见 detect/clock.py：美股盘前 / 盘中 / 盘后、海外交易所、CME 期货、加密货币）；
 - 收盘简报：收盘后 N 分钟（提前收盘日自动提前，例如感恩节次日）；
 - 周报：每周固定时间。
+- 周末简报：不按星期几，每段美股休市（周末、连着周末的节假日，至少 briefs.weekend.min_days 天）结束前、美股夜盘重开前
+  minutes_before_reopen 分钟（默认美东 17:30），一次性任务，发完（和每天 00:05）排下一段休市的（决策 27）。
 - 事件日历：每天 events.collect_times 刷新（财报日、内部人拟减持……），events.digest.time 汇总推送；
 - 看门狗（每 15 分钟，启动 10 秒后第一次）：补上错过的事件刷新、事件汇总和简报（Mac 休眠、程序重启晚于定时点、生成失败）。
   简报每种每天最多一份，所以看门狗和正常的定时任务不会重复发送。
@@ -24,10 +26,13 @@ from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.date import DateTrigger
 from apscheduler.triggers.interval import IntervalTrigger
 
-from tickersentinel.timeutil import UTC, fmt_local, parse_hhmm, utcnow
+from tickersentinel.timeutil import UTC, fmt_local, parse_hhmm, utcnow, weekday_cn
+from tickersentinel.weekend import Closure, closures, current_closure
 
 if TYPE_CHECKING:
     from tickersentinel.app import App
+    from tickersentinel.config import Settings
+    from tickersentinel.market_calendar import MarketCalendar
 
 log = logging.getLogger(__name__)
 
@@ -36,12 +41,55 @@ WATCHDOG_TIMEOUT = timedelta(minutes=30)  # 看门狗一轮最多跑多久（刷
 HEARTBEAT_SECONDS = 60  # 不开盘中监控时，心跳与配置热更新单独的常驻任务多久跑一次
 # 设置页 / 手改 settings.yaml 能热应用的定时任务字段（settings_schema 里 apply="hot" 的 schedule 组）：前缀 → 受影响的任务
 SCHEDULE_PREFIXES = {"briefs.premarket.": "premarket", "briefs.close.": "close", "briefs.weekly.": "weekly",
-                     "events.digest.": "digest"}
+                     "briefs.weekend.": "weekend", "events.digest.": "digest"}
+WEEKEND_HORIZON = timedelta(days=120)  # 周末简报往后找这么久里的下一段休市（min_days 调到 3 时要跨到下一个长假，最远约 3 个半月）
 
 
 def schedule_kinds(changed: Iterable[str]) -> set[str]:
-    """改动的点路径 → 受影响的定时任务（premarket / close / weekly / digest）。"""
+    """改动的点路径 → 受影响的定时任务（premarket / close / weekly / weekend / digest）。"""
     return {kind for key in changed for prefix, kind in SCHEDULE_PREFIXES.items() if key.startswith(prefix)}
+
+
+# ───────── 周末简报的时刻（调度器和看门狗 App.brief_windows 共用）─────────
+
+
+def weekend_due(settings: "Settings", c: Closure) -> datetime:
+    """这段休市的周末简报几点发（UTC）：夜盘重开往前 minutes_before_reopen 分钟，最早不早于休市前的收盘。
+    按 UTC 算，和用户本地时区、夏令时无关（美东 17:30 就是美东 17:30）。"""
+    return max(c.reopen - timedelta(minutes=settings.briefs.weekend.minutes_before_reopen), c.last_close)
+
+
+def weekend_qualifies(settings: "Settings", c: Closure) -> bool:
+    """连续休市够 min_days 天才发（默认 2：周末、连着周末的长假；单独一天的节假日不发）。"""
+    return len(c.days) >= settings.briefs.weekend.min_days
+
+
+def weekend_window(settings: "Settings", calendar: "MarketCalendar", now: datetime) -> tuple[datetime, datetime] | None:
+    """now 在一段够格的休市里时：(这段的周末简报定时点, 补发截止 = 夜盘重开)；否则 None。看门狗补发、“今天发过没有”用。"""
+    w = settings.briefs.weekend
+    if not w.enabled:
+        return None
+    c = current_closure(calendar, now)
+    if c is None or not weekend_qualifies(settings, c):
+        return None
+    return weekend_due(settings, c), c.reopen
+
+
+def next_weekend_brief(settings: "Settings", calendar: "MarketCalendar", now: datetime, *,
+                       skip_current: bool = False) -> tuple[Closure, datetime] | None:
+    """下一份要排的周末简报：(休市, 定时点)，定时点晚于 now 的第一段够格的休市。skip_current：now 所在的那段休市已经发过，
+    跳过它（设置里把时间改晚时不发第二份）。定时点已过、还没到重开的那一份不在这里排，由看门狗补（App.brief_windows）。"""
+    if not settings.briefs.weekend.enabled:
+        return None
+    for c in closures(calendar, now, now + WEEKEND_HORIZON):
+        if not weekend_qualifies(settings, c):
+            continue
+        if skip_current and c.last_close <= now < c.reopen:
+            continue
+        at = weekend_due(settings, c)
+        if at > now:
+            return c, at
+    return None
 
 
 class Planner:
@@ -58,6 +106,7 @@ class Planner:
                            misfire_grace_time=None, coalesce=True)
         self._install_weekly()
         planned = self.plan_today()
+        planned += self._install_weekend()
         planned += self._install_monitor()
         planned += self._install_events()
         planned += self._install_bars()
@@ -78,6 +127,27 @@ class Planner:
                                             start_date=self._tomorrow(now) if skip_today else None),
             args=["weekly"], id="brief:weekly", replace_existing=True, misfire_grace_time=1800, coalesce=True,
         )
+
+    def _install_weekend(self, *, skip_current: bool = False, now: datetime | None = None) -> list[str]:
+        """排下一段休市的周末简报（一次性任务，替换已有的）；关着或找不到时删掉。返回给日志看的一行。"""
+        now = now or utcnow()
+        nxt = next_weekend_brief(self.settings, self.app.calendar, now, skip_current=skip_current)
+        if nxt is None:
+            self._remove("brief:weekend")
+            return []
+        c, at = nxt
+        self.sched.add_job(self._weekend_job, DateTrigger(run_date=at), id="brief:weekend", replace_existing=True,
+                           misfire_grace_time=1800)
+        tz = self.settings.tz
+        return [f"周末简报：{fmt_local(at, tz, '%m-%d')} {weekday_cn(at, tz)} {fmt_local(at, tz, '%H:%M')}"
+                f"（休市 {c.first:%m-%d}–{c.last:%m-%d}，美股夜盘 {fmt_local(c.reopen, tz, '%H:%M')} 重开）"]
+
+    async def _weekend_job(self) -> None:
+        """周末简报的定时任务：发完排下一段休市的（失败了也排；这一段的由看门狗在重开前补）。"""
+        try:
+            await self.app.run_brief("weekend")
+        finally:
+            self._install_weekend(skip_current=True)
 
     def _install_digest(self, *, skip_today: bool = False, now: datetime | None = None) -> None:
         ev = self.settings.events
@@ -103,7 +173,8 @@ class Planner:
         - 周报、事件汇总是 cron 任务：开着就按新时间换掉（replace_existing），关了就删掉；
         - 盘前 / 收盘简报是当天规划的一次性任务：先删掉今天还没触发的那一个，再按新设置重排今天（时间已过的不排，
           过了定时点还没发的由看门狗补）；明天起 00:05 的规划自然按新设置。
-        done_today：今天已经发过的（premarket / close / weekly / digest）——改到今天稍后的时间也不再排今天这一次。
+        - 周末简报是一次性任务：按新设置重排下一段休市的；这一段已经发过（done_today）就跳到下一段。
+        done_today：今天已经发过的（premarket / close / weekly / weekend / digest）——改到今天稍后的时间也不再排今天这一次。
         返回重排后今天的日程（给日志看）。"""
         kinds = schedule_kinds(changed)
         done = set(done_today)
@@ -115,6 +186,8 @@ class Planner:
             self._remove("events:digest")
             self._install_digest(skip_today="digest" in done, now=now)
         planned: list[str] = []
+        if "weekend" in kinds:
+            planned += self._install_weekend(skip_current="weekend" in done, now=now)
         once = kinds & {"premarket", "close"}
         if once:
             for job in list(self.sched.get_jobs()):
@@ -126,8 +199,10 @@ class Planner:
         return planned
 
     async def _plan_job(self) -> None:
-        """00:05 的规划放在主循环里跑（同步函数会被放进线程池，和看门狗抢着规划、打出误导性的告警）。"""
+        """00:05 的规划放在主循环里跑（同步函数会被放进线程池，和看门狗抢着规划、打出误导性的告警）。
+        周末简报也在这里重排一次：休眠错过了定时点（超过宽限、任务被丢掉）时，靠它排上下一段休市的。"""
         self.plan_today()
+        self._install_weekend()
 
     def _install_bars(self) -> list[str]:
         """分钟线库（决策 21）：常驻任务，每 bars.collect_seconds 秒补一轮；第一轮在启动 20 秒后（新代码在后台补历史）。"""

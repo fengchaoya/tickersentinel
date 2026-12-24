@@ -77,7 +77,7 @@ PHRASES: dict[str, str] = {
     "｜首尔代码：": " | Seoul symbols: ",
     "未配置 OPENDART_API_KEY，{x} 的公告、业绩说明会、内部人交易计划没有收集":
         "OPENDART_API_KEY is not set: filings, earnings calls and insider trading plans for {x} are not collected",
-    "opendart.fss.or.kr 免费申请，见 README": "free to apply at opendart.fss.or.kr, see the README",
+    "opendart.fss.or.kr 免费申请，见 docs/zh/configuration.md「密钥」": "free to apply at opendart.fss.or.kr, see docs/en/configuration.md",
     "sources.filings.dart.enabled 是 false：填了 OPENDART_API_KEY 也不会收集 DART 公告、业绩说明会、内部人交易计划":
         "sources.filings.dart.enabled is false: even with OPENDART_API_KEY set, DART filings, earnings calls and insider trading plans "
         "are not collected",
@@ -98,7 +98,7 @@ PHRASES: dict[str, str] = {
     "{n} 条": "{n} items",
     "未配置 BLS_USER_AGENT，CPI / PPI / 非农 / JOLTS 的发布日程没有收集":
         "BLS_USER_AGENT is not set: CPI / PPI / nonfarm payrolls / JOLTS release dates are not collected",
-    "BLS 要求请求头带联系邮箱，见 README": "BLS requires a contact email in requests, see the README",
+    "BLS 要求请求头带联系邮箱，见 docs/zh/configuration.md「密钥」": "BLS requires a contact email in requests, see docs/en/configuration.md",
     "未来 14 天": "Next 14 days",
     "目标区间 ": "Target range ",
     "期货 {n} 次会议": "futures: {n} meetings",
@@ -190,6 +190,7 @@ PHRASES: dict[str, str] = {
     "分钟线没有返回任何数据": "no minute bars returned",
     "分钟线请求失败": "minute bar request failed",
     "分钟线格式变了": "minute bar format changed",
+    "逐笔分页超过上限": "too many pages of trades",
     "休市或时间范围超出最近 30 天": "market closed, or the range goes back more than 30 days",
     "查拆股失败": "split lookup failed",
     "报价格式不对": "unexpected quote format",

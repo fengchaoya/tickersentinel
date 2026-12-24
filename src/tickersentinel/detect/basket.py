@@ -72,8 +72,12 @@ def basket_intraday(intraday: dict[str, pd.DataFrame], daily: dict[str, pd.DataF
                     tz=ET, roll: time | None = None) -> pd.DataFrame | None:
     """成分分钟线 + 日线（用来取每个交易日的昨收）→ 篮子分钟线（close，volume 记 0：篮子没有成交量画像）。
     tz：按哪个时区的日期划分交易日——美股用美东；海外篮子用交易所当地时区（首尔的交易时段跨过美东午夜，按美东日期会被劈成两天）。
-    roll：当地这个时刻以后的 K 线算下一个交易日的（美股夜盘，见 trade_days）。"""
+    roll：当地这个时刻以后的 K 线算下一个交易日的（美股夜盘，见 trade_days）。
+    给了 roll 时（美股），每个交易日开头（夜盘 20:00）还没成交的成分用它换日前最后一笔价格 ÷ 这一天的昨收补一个起点：夜里成分稀疏，
+    不补的话篮子只平均已经成交的几只，冷门成分第一笔成交那一分钟篮子会跳一下（2026-12-23：Hyperliquid 的占位 K 线不再入库以后才露出来，
+    以前占位行从 20:00 起就让每个成分都在）。只补紧挨着的上一个交易日的价，停牌好几天的不补。"""
     rel: dict[str, pd.Series] = {}
+    raw: dict[str, tuple[pd.Series, pd.Series]] = {}
     for m in members:
         df, d = intraday.get(m), daily.get(m)
         if df is None or df.empty or d is None or d.empty or "close" not in d:
@@ -85,14 +89,34 @@ def basket_intraday(intraday: dict[str, pd.DataFrame], daily: dict[str, pd.DataF
         dc = d["close"].dropna().astype(float)
         pc = _prev_closes(dc[dc > 0], trade_days(c.index, tz, roll))
         rel[m] = pd.Series(c.to_numpy() / pc, index=c.index)
+        raw[m] = (c, dc[dc > 0])
     if not rel:
         return None
     frame = pd.DataFrame(rel).sort_index()
     day_key = pd.Index(trade_days(frame.index, tz, roll))
+    if roll is not None:
+        _seed_day_starts(frame, day_key, raw, tz, roll)
     frame = frame.groupby(day_key).ffill()  # 只在同一交易日内前向填充：不能把昨天的比值带进今天的盘前
     level = 100.0 * frame.mean(axis=1, skipna=True)
     level = level.dropna()
     return pd.DataFrame({"close": level, "volume": 0.0}, index=level.index)
+
+
+def _seed_day_starts(frame: pd.DataFrame, day_key: pd.Index, raw: dict[str, tuple[pd.Series, pd.Series]], tz, roll: time) -> None:
+    """basket_intraday 的换日起点（原地改 frame）：每个交易日第一行里还没有值的成分，用上一个交易日它最后一笔价格 ÷ 这一天的昨收。"""
+    starts = pd.Series(frame.index, index=day_key).groupby(level=0).first()  # 交易日 → 这一天篮子的第一行
+    days = list(starts.index)
+    for i, day in enumerate(days[1:], start=1):
+        ts, prev_day = starts.iloc[i], days[i - 1]
+        for m, (c, dc) in raw.items():
+            if not np.isnan(frame.at[ts, m]):
+                continue
+            before = c[c.index < ts]
+            if before.empty or trade_days(before.index[-1:], tz, roll)[0] != prev_day:
+                continue
+            pc = _prev_closes(dc, np.array([day], dtype="datetime64[D]"))[0]
+            if np.isfinite(pc) and pc > 0:
+                frame.at[ts, m] = float(before.iloc[-1]) / pc
 
 
 def add_baskets(baskets: dict[str, list[str]], *, intraday: dict[str, pd.DataFrame] | None = None,

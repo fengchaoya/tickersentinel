@@ -2,7 +2,7 @@
 
 > 2026-12-12 作者选定方案 C：Swift 原生外壳 + app 里自带一份独立的 Python 运行时，内核（`src/tickersentinel/`）基本不动。
 > 不买 Apple 开发者账号：只做免费的临时签名（ad-hoc），朋友第一次打开时在“系统设置 → 隐私与安全性”里点“仍要打开”。
-> 这份文档是实现的规格（已和 2026-12-12 的实现对齐）；结论另写进 docs/decisions.md 决策 25 和 CLAUDE.md，打包与发布的操作步骤在 packaging/README.md。
+> 这份文档是实现的规格（已和 2026-12-12 的实现对齐）；结论另写进 docs/decisions.md 决策 25 和 CLAUDE.md，打包与发布的操作步骤在 packaging/README.md，给使用者的安装和使用说明在 [docs/zh/macos-app.md](zh/macos-app.md)。
 
 ## 1. 仓库结构：一个内核、多个发布目标
 

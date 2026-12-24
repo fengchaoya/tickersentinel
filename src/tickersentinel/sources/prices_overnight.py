@@ -9,7 +9,10 @@
 没选的：Pyth 也有 Blue Ocean 的夜盘价，但美股数据要付费账号（免费接口返回 401）；代币化股票（Ondo 的 MUon 等）流动性小得多；
 半导体 ETF（xyz:SMH）夜里几乎没有成交，所以夜盘不做“板块 / 个股”拆分。
 限制：1 分钟线只能取最近 5000 根（约 3.5 天），更早的用 5 分钟线（约 17 天）摊到每分钟——估计波动用的是 5 分钟收益，够用；
-回放更早的夜盘时急涨急跌只能按 5 分钟的精度。周末（周五 20:00 到周日 20:05）合约自己定价、没有正股成交，这里只返回夜盘时段的数据。
+回放更早的夜盘时急涨急跌只能按 5 分钟的精度。摊开的行 coarse 列为 True，分钟线库记成 hyperliquid_5m（不是真的 1 分钟线、
+不覆盖库里已有的 K 线，2026-12-23）。没有成交的分钟接口也给一根（量 0、开高低收 = 上一根收盘），这种占位 K 线丢掉：
+留着的话会被当成真实成交，σ 里混进大量 0 收益（LITE 夜里近一半是这种，σ 低估约 14%，2026-12-23）。
+周末（周五 20:00 到周日 20:05）合约自己定价、没有正股成交，这里只返回夜盘时段的数据。
 """
 
 from __future__ import annotations
@@ -101,6 +104,9 @@ class HyperliquidPriceSource(PriceSource):
         return self._markets
 
     async def coin(self, symbol: str) -> str | None:
+        """代码 → 合约（没上架、已下架的为 None）。已经是合约代码的（xyz:SP500，周末合约，决策 27）原样查，不改大小写。"""
+        if ":" in symbol:
+            return symbol if symbol in await self.markets() else None
         name = self.aliases.get(symbol.upper(), symbol.upper())
         coin = name if ":" in name else f"{self.dex}:{name}"
         return coin if coin in await self.markets() else None
@@ -136,8 +142,11 @@ class HyperliquidPriceSource(PriceSource):
                 continue
             tried += 1
             try:
-                rows = to_frame(await self.candles(coin, "1m", start, end))
-                first = rows.index[0] if len(rows) else end
+                raw = await self.candles(coin, "1m", start, end)
+                rows = to_frame(raw)
+                # 1 分钟线从哪一刻起有：按接口原样返回的第一根（含没成交的占位）算。占位丢掉以后的第一根是第一笔成交，
+                # 冷门合约开头几分钟没成交时会误以为 1 分钟线取不到了，每次都多要一次 5 分钟线（审查 2026-12-23）
+                first = pd.Timestamp(int(raw[0]["t"]), unit="ms", tz=UTC) if raw else end
                 if first - start > timedelta(minutes=5):  # 更早的部分 1 分钟线已经取不到：用 5 分钟线补
                     older = to_frame(await self.candles(coin, "5m", start, first), minutes=5)
                     rows = pd.concat([older[older.index < first], rows]) if len(older) else rows
@@ -165,20 +174,25 @@ class HyperliquidPriceSource(PriceSource):
 
 def to_frame(candles: list[dict], minutes: int = 1) -> pd.DataFrame:
     """接口的 K 线 → DataFrame（index = 那一分钟的起点，UTC）。5 分钟线摊到每分钟：前 4 分钟记开盘价、最后一分钟记收盘价，
-    成交量平均分（不会提前看到收盘价；5 分钟一取的收益和原来一样）。"""
-    cols = ["open", "high", "low", "close", "volume"]
+    成交量平均分（不会提前看到收盘价；5 分钟一取的收益和原来一样），coarse 列标 True。
+    成交量是 0（或没有）的 K 线是没有成交的占位，丢掉（session_frame 会把留下的都当真实成交）。"""
+    cols = ["open", "high", "low", "close", "volume", "coarse"]
     if not candles:
         return pd.DataFrame(columns=cols, index=pd.DatetimeIndex([], tz=UTC))
     recs = []
     for c in candles:
         t0 = pd.Timestamp(int(c["t"]), unit="ms", tz=UTC)
         o, h, lo, cl, v = (float(c[k]) for k in ("o", "h", "l", "c", "v"))
+        if not v > 0:
+            continue
         if minutes == 1:
-            recs.append((t0, o, h, lo, cl, v))
+            recs.append((t0, o, h, lo, cl, v, False))
             continue
         for k in range(minutes):
             px = cl if k == minutes - 1 else o
-            recs.append((t0 + pd.Timedelta(minutes=k), px, px, px, px, v / minutes))
+            recs.append((t0 + pd.Timedelta(minutes=k), px, px, px, px, v / minutes, True))
+    if not recs:
+        return pd.DataFrame(columns=cols, index=pd.DatetimeIndex([], tz=UTC))
     df = pd.DataFrame(recs, columns=["t", *cols]).set_index("t")
     df.index = pd.DatetimeIndex(df.index)
     return df[~df.index.duplicated(keep="last")].sort_index()

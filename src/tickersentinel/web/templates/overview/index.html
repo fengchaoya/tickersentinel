@@ -10,7 +10,7 @@
     <h1 id="ov-title">{{ _('总览') }}</h1>
     <span class="ov-sub" id="ov-sub"></span>
     <form class="ov-ask" id="ov-ask" autocomplete="off" role="search" aria-label="{{ _('向模型提问') }}">
-      <input type="text" id="ov-ask-input" maxlength="2000" enterkeyhint="send" aria-label="{{ _('向模型提问') }}" placeholder="{{ _('问一句：今天为什么跌？') }}">
+      <input type="text" id="ov-ask-input" maxlength="2000" enterkeyhint="send" aria-label="{{ _('向模型提问') }}" placeholder="{{ _('问一句：今天为什么涨？') }}">
       <button type="submit" title="{{ _('发送') }}" aria-label="{{ _('发送') }}"><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true" focusable="false"><path d="M6 11V1M2 5l4-4 4 4"/></svg></button>
     </form>
     <button type="button" class="ov-feedbtn" id="ov-drawer-btn" aria-expanded="false" aria-controls="ov-drawer">{{ _('消息流') }}<span class="ov-unread" id="ov-unread-btn" hidden></span></button>
@@ -47,7 +47,6 @@
     <div id="ov-macro" class="ov-macro" hx-get="/partials/overview/macro" hx-trigger="load, every 60s [!document.hidden]" hx-swap="innerHTML" hx-indicator="#ov-macro-ind">
       <div class="mq-strip" aria-hidden="true">{% for _i in range(8) %}<span class="skeleton mq-skel"></span>{% endfor %}</div>
     </div>
-    <div class="ov-foot">{{ _('本地时间') }} <span id="ov-clock" data-tz="{{ settings.timezone }}">{{ now|local('%Y-%m-%d') }} {{ now|weekday }} {{ now|local('%H:%M') }} {{ now|tzabbr }}</span></div>
   </section>
 </div>
 

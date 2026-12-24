@@ -31,6 +31,10 @@ briefs:
     time: "09:00"
     lookback_hours: 168
     linkage_check: true          # 周报末尾附“联动体检”：同业 / 夜间信号的联动变弱、或出现新的强联动候选时才附（tsen scope check 随时查）
+  weekend:                       # 开盘前的周末简报：每段美股休市（周末、连着周末的节假日）结束前一份，不按星期几
+    enabled: true
+    minutes_before_reopen: 150   # 美股夜盘重开（最后一个休市日美东 20:00）前多少分钟发：150 = 美东 17:30（早于 CME 18:00、首尔周一开盘）
+    min_days: 2                  # 连续休市至少几天才发（2：单独一天的节假日不发）
   max_news_per_symbol: 8
   events_days_ahead: 7          # 盘前 / 收盘简报里列出未来几天的事件
 
@@ -241,10 +245,10 @@ chat:
 
 # ───────────────────────── 推送 ─────────────────────────
 notify:
-  provider: console             # ← 推送渠道开关：console（只打印到终端）| feishu（推荐，见 README「推送：飞书」）| telegram（未实现）
+  provider: console             # ← 推送渠道开关：console（只打印到终端）| feishu（推荐，见 docs/zh/feishu.md「推送：飞书」）| telegram（未实现）
   console_log_path: data/outbox.log
   # 飞书日历 / 多维表格同步（只需要 FEISHU_APP_ID / SECRET）。先在开发者后台开通 calendar:calendar、bitable:app
-  # 并发布新版本，运行 tsen feishu calendar-setup / bitable-setup，确认没问题再改成 true（见 README「飞书日历与多维表格」）
+  # 并发布新版本，运行 tsen feishu calendar-setup / bitable-setup，确认没问题再改成 true（见 docs/zh/feishu.md「飞书日历与多维表格」）
   feishu_sync:
     calendar: false             # 事件日历（财报、Form 144 拟减持、解禁……）→ 飞书日历「tickersentinel · 事件日历」
     bitable: false              # 每条异动 + 归因 → 多维表格的一行；你填的「label 真实原因」「notes 备注」会拉回 alerts 表
@@ -268,7 +272,13 @@ bars:
   # 美股收盘后用 Alpaca SIP 整天替换当天的分钟线：Yahoo 的盘前盘后没有成交量、盘中也会缺（要 Alpaca key；没有 key 时不修）
   sip_repair: true
   sip_repair_days: 5             # tsen run 每次查最近几个已经收完的美股交易日里还没修过的；更早的历史用 tsen bars --repair-volume
+  # 美股夜盘的正股成交（Alpaca SIP + Blue Ocean）另存一张表，只给研究导出（tsen export night），不覆盖网页和回放用的 Hyperliquid 夜盘
+  night_sip: true
+  night_sip_days: 30             # tsen run 每次查最近几个交易日的夜里还没取过的（新代码自动补这么多晚）；更早的用 tsen bars --night
   extra_symbols: []              # 额外要存的代码（只存分钟线，不检测、不显示），例如研究要用的指数 ETF：[QQQ]
+  weekend:                       # 美股休市（周末、节假日）时采 Hyperliquid 合约：宏观页的“周末”视图和周日的开盘前简报用（要 sources.night.provider: hyperliquid）
+    enabled: true
+    aliases: {}                  # 持仓 → 合约名；不写按 sources.night.aliases，再不写用同名（海外持仓用它只盯盘的 ADR）
 
 # ───────────────────────── 本机网页 ─────────────────────────
 # tsen run 顺带启动；浏览器打开 http://127.0.0.1:8765。当独立应用用：Chrome 菜单“投放、保存和分享 → 将页面作为应用安装”，

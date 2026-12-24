@@ -6,7 +6,7 @@
 - 失败抛 FeishuError（带飞书错误码）。限流类错误自动重试两次。缺权限（99991672）时飞书的错误信息里列出了
   可开通的权限和申请链接，FeishuError.guidance() 把它整理成中文提示。
 
-用到的接口与权限（2026-10-21 对照开放平台文档整理；“任一”指开通其中一个即可，第一个是 README 里建议开通的）：
+用到的接口与权限（2026-10-21 对照开放平台文档整理；“任一”指开通其中一个即可，第一个是 docs/zh/feishu.md 里建议开通的）：
   日历      POST /calendar/v4/calendars                              创建日历（任一：calendar:calendar、calendar:calendar:create）
             GET  /calendar/v4/calendars/:calendar_id                 查询日历（calendar:calendar、calendar:calendar:readonly …）
             GET/POST /calendar/v4/calendars/:calendar_id/acls        日历成员（calendar:calendar、calendar:calendar.acl:create）

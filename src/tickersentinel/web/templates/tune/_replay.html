@@ -15,7 +15,7 @@
       <h3 class="tn-h3">{{ _('按天') }}</h3>
       <table class="data tn-mini"><thead><tr><th>{{ _('交易日') }}</th><th class="num">{{ _('原来') }}</th><th class="num">{{ _('改后') }}</th></tr></thead><tbody>
       {% for d, b, a in diff.per_day() %}
-        <tr><td class="num">{{ d.strftime('%m-%d') }}</td><td class="num">{{ b or '·' }}</td>
+        <tr><td>{{ d.strftime('%m-%d') }}</td><td class="num">{{ b or '·' }}</td>
           <td class="num{% if a < b %} tn-less{% elif a > b %} tn-more{% endif %}">{{ a or '·' }}</td></tr>
       {% endfor %}
       </tbody></table>

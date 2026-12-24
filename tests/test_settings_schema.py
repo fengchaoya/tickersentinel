@@ -147,6 +147,7 @@ def test_hot_fields_are_the_agreed_ones():
         "chat.enabled", "macro.attach_to_alerts",
         "briefs.premarket.enabled", "briefs.premarket.time", "briefs.close.enabled", "briefs.close.minutes_after_close",
         "briefs.weekly.enabled", "briefs.weekly.day_of_week", "briefs.weekly.time",
+        "briefs.weekend.enabled", "briefs.weekend.minutes_before_reopen", "briefs.weekend.min_days",
         "events.digest.enabled", "events.digest.time",
     }
 

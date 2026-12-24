@@ -1,90 +1,109 @@
 {% extends "base.html" %}
+{# 灵敏度（2026-12-23 重排，“分组框”）：灰底上一个板块一个白框，标题在框外。没选时是总表，按类别分成几个框；点一行后左边是可以换一只的
+   列表，右边是这一只的“警报标准 / 回放对比 / 写入”三个框。写入、撤销、回放都在 tune.js。 #}
 {% block title %}{{ _('灵敏度') }} · tickersentinel{% endblock %}
-{% block head %}<link rel="stylesheet" href="{{ static('css/tune.css') }}">{% endblock %}
+{% block head %}<link rel="stylesheet" href="{{ static('css/detail.css') }}"><link rel="stylesheet" href="{{ static('css/tune.css') }}">{% endblock %}
 {% block content %}
-<div class="page-head">
-  <div>
-    <h1>{{ _('灵敏度') }}</h1>
-    <div class="sub">{{ _h('每个盯盘资产的警报标准、它从哪来、相当于几倍日波动、最近推了几条。点一行调整：按日波动给建议或自己填数字，回放对比推送量，确认后写进配置（先备份，可以撤销）——和 <code>tsen scope tune</code> 同一套。') }}</div>
-  </div>
-</div>
-
-{% if readonly %}
-<div class="tn-alert">{{ _h('预览模式（tsen web --preview）：可以看建议、做回放对比，但<strong>不写配置</strong>。要写入请用 <code>tsen web</code> 或 <code>tsen run</code> 打开的网页。') }}</div>
-{% endif %}
-{% if error %}<div class="tn-alert">{{ error }}</div>{% endif %}
-
-{% if detail %}
-<section class="card tn-detail" id="detail" data-code="{{ detail.target }}" data-readonly="{{ '1' if readonly else '0' }}"
-         data-can-replay="{{ '1' if can_replay else '0' }}" data-has-prices="{{ '1' if has_prices else '0' }}" data-own-errors>
-  <div class="card-h">
-    <h2>{{ _('调整 {s}', s=detail.label) }}</h2>
-    {% if detail.row %}<span class="badge badge-outline">{{ detail.row.kind_name }}</span>{% endif %}
-    <div class="actions"><a class="btn btn-sm" href="/tune">{{ _('关闭') }}</a></div>
-  </div>
-  <div class="card-b stack">
-    {% for n in detail.notes %}<div class="note">{{ _(n) }}</div>{% endfor %}
-
-    <div class="tn-now">
-      <div><span class="muted small">{{ _('急涨急跌（从近期高 / 低点算）') }}</span><div class="num">{{ detail.rapid }}</div>
-        <div class="muted small">{{ _('来自：') }}{{ detail.sources.rapid }}</div></div>
-      <div><span class="muted small">{{ _('全天累计（%）') }}</span><div class="num">{{ detail.day }}</div>
-        <div class="muted small">{{ _('来自：') }}{{ detail.sources.day }}</div></div>
-      <div><span class="muted small">{{ _('z 值下限') }}</span><div class="num">{{ detail.row.z if detail.row and detail.row.z is not none else '—' }}</div>
-        <div class="muted small">{{ _('来自：') }}{{ detail.sources.z }}{{ _('（这里不改；要改就编辑配置文件）') }}</div></div>
+<div class="dt tn">
+  <header class="dt-head page-head" data-drag>
+    <div class="dt-ht dt-line">
+      <h1>{{ _('灵敏度') }}</h1>
+      <div class="dt-sub"><span>{{ _('每一只涨跌多少才推送') }}</span></div>
     </div>
+  </header>
 
-    <form class="tn-form" id="tn-form" autocomplete="off" onsubmit="return false">
-      <label class="field">{{ _('全天累计的档位（%）') }}
-        <input type="text" name="day" value="{{ detail.day }}" data-current="{{ detail.day }}" placeholder="5 8 12" inputmode="decimal">
-      </label>
-      <label class="field">{{ _('急涨急跌（窗口分钟:幅度%）') }}
-        <input type="text" name="rapid" value="{{ detail.rapid }}" data-current="{{ detail.rapid }}" placeholder="5:1.5 15:2.5 30:3 60:3">
-        <span class="tn-hint">{{ _h('只改写出来的窗口，没写的保持不变；写 <code>60:0</code> 去掉这一档，写 <code>120:4</code> 加一档。') }}</span>
-      </label>
-      <div class="row">
-        <button type="button" class="btn btn-sm" data-tune="suggest"{% if not has_prices %} disabled title="{{ _('没有行情数据源，算不了日波动') }}"{% endif %}>{{ _('按日波动建议') }}</button>
-        <button type="button" class="btn btn-sm" data-tune="reset">{{ _('恢复现在的') }}</button>
-        <span class="muted small" id="tn-suggest-note"></span>
-      </div>
-    </form>
+  <div class="tn-page">
+  {% if readonly %}
+  <p class="tn-alert">{{ _h('预览模式（tsen web --preview）：可以看建议、做回放对比，但<strong>不写配置</strong>。要写入请用 <code>tsen web</code> 或 <code>tsen run</code> 打开的网页。') }}</p>
+  {% endif %}
+  {% if error %}<p class="tn-alert">{{ error }}</p>{% endif %}
 
-    <div id="tn-plan" class="tn-plan prose" aria-live="polite"><span class="spinner"></span> <span class="muted">{{ _('正在算…') }}</span></div>
+  {% if detail %}
+  <div class="tn-mid">
+  <nav class="tn-box tn-side" id="tn-side" aria-label="{{ _('全部盯盘资产') }}"
+       hx-get="/tune?code={{ code|urlencode }}" hx-select="#tn-side" hx-trigger="tune:changed from:body" hx-swap="outerHTML">
+    {% for kind, items in groups %}
+    <h2>{{ kind }}</h2>
+    {% for r in items if r.kind != 'night_member' %}
+    <a href="/tune?code={{ r.target|urlencode }}"{% if detail.target == r.code %} class="on" aria-current="true"{% endif %}>
+      <b>{{ r.display }}</b><span class="tn-d">{% for x in r.day %}{{ '%g'|format(x) }}{% if not loop.last %} / {% endif %}{% else %}{{ _('不推') }}{% endfor %}</span>
+      {% if r.name %}<span class="tn-n">{{ r.name }}</span>{% endif %}
+    </a>
+    {% endfor %}
+    {% endfor %}
+  </nav>
 
-    <div class="tn-actions">
-      <div class="tn-step">
-        <div class="row">
-          <label class="small muted">{{ _('回放最近') }} <input type="number" id="tn-days" min="1" max="{{ max_replay_days }}" value="{{ replay_days }}"> {{ _('个交易日') }}</label>
-          <button type="button" class="btn" data-tune="replay"{% if not can_replay %} disabled title="{{ _('没有行情数据源') }}"{% endif %}>{{ _('回放对比') }}</button>
-        </div>
-        <div class="note">{{ _('原来 / 改后各回放一次（要取分钟线，十几秒到一两分钟），只看这一只，按天、按规则列出多了哪几条、少了哪几条。不写任何东西。') }}</div>
-        <div id="tn-progress" class="tn-progress hidden"><div class="tn-bar"><i></i></div><span class="small muted" id="tn-phase"></span></div>
-        <div id="tn-replay"></div>
-      </div>
-      <div class="tn-step">
-        <div class="row">
-          <button type="button" class="btn btn-primary" data-tune="apply" disabled>{{ _('确认写入') }}</button>
-          {% if readonly %}<span class="small muted">{{ _('预览模式不写配置') }}</span>{% endif %}
-        </div>
-        <div class="note">{{ _('写进配置文件') }} (<span id="tn-dest">—</span>){{ _('。写之前先备份，写完重新读一遍配置，读不通自动还原；下面可以撤销。') }}</div>
-        <div id="tn-result" class="tn-result" aria-live="polite"></div>
-      </div>
+  <div class="tn-detail" id="detail" data-code="{{ detail.target }}" data-readonly="{{ '1' if readonly else '0' }}"
+       data-can-replay="{{ '1' if can_replay else '0' }}" data-has-prices="{{ '1' if has_prices else '0' }}" data-own-errors>
+    <div class="tn-name">
+      <h2>{{ detail.label }}</h2>
+      {% if detail.row %}<span>{% if detail.row.name %}{{ detail.row.name }} · {% endif %}{{ detail.row.kind_name }}{% if detail.row.class_name %} · {{ detail.row.class_name }}{% endif %}</span>{% endif %}
+      <a class="ui-btn ui-btn-sm" href="/tune">{{ _('返回总表') }}</a>
     </div>
-  </div>
-</section>
-{% endif %}
+    {% for n in detail.notes %}<p class="tn-foot">{{ _(n) }}</p>{% endfor %}
 
-<section class="card" id="tn-undo" hx-get="/partials/tune/undo" hx-trigger="load, tune:changed from:body" hx-swap="innerHTML">
-  <div class="card-b muted small">…</div>
-</section>
+    <section class="tn-sec" aria-labelledby="tn-h-rules">
+      <div class="tn-t"><h3 id="tn-h-rules">{{ _('警报标准') }}</h3></div>
+      <div class="tn-box">
+        <form id="tn-form" autocomplete="off" onsubmit="return false">
+          <div class="tn-r tn-f">
+            <div><label for="tn-day">{{ _('全天累计（%）') }}</label>
+              <p id="tn-day-h">{{ detail.now.day }}</p></div>
+            <input type="text" id="tn-day" name="day" value="{{ detail.day }}" data-current="{{ detail.day }}" placeholder="5 8 12" inputmode="decimal" aria-describedby="tn-day-h">
+          </div>
+          <div class="tn-r tn-f">
+            <div><label for="tn-rapid">{{ _('急涨急跌（分钟:幅度%）') }}</label>
+              <p id="tn-rapid-h">{{ detail.now.rapid }}</p></div>
+            <input type="text" id="tn-rapid" name="rapid" value="{{ detail.rapid }}" data-current="{{ detail.rapid }}" placeholder="5:1.5 15:2.5 30:3 60:3" aria-describedby="tn-rapid-h tn-rapid-tip">
+          </div>
+          <div class="tn-r tn-row">
+            <button type="button" class="ui-btn ui-btn-sm" data-tune="suggest"{% if not has_prices %} disabled title="{{ _('没有行情数据源，算不了日波动') }}"{% endif %}>{{ _('按日波动建议') }}</button>
+            <button type="button" class="ui-btn ui-btn-sm" data-tune="reset">{{ _('恢复现在的') }}</button>
+            <span class="tn-hint" id="tn-suggest-note"></span>
+          </div>
+        </form>
+        <div id="tn-plan" class="tn-plan" aria-live="polite"><span class="spinner"></span> <span class="muted">{{ _('正在算…') }}</span></div>
+      </div>
+      <p class="tn-foot" id="tn-rapid-tip">{{ _h('急涨急跌只改写出来的窗口；写 <code>60:0</code> 去掉这一档，写 <code>120:4</code> 加一档。') }}
+        {%- if detail.row and detail.row.z is not none %} <span title="{{ detail.sources.z }}">{{ _('z 值下限是 {z}，不在这里改，要改就编辑配置文件。', z='%g'|format(detail.row.z)) }}</span>{% endif %}</p>
+    </section>
 
-<section class="card">
-  <div class="card-h"><h2>{{ _('全部盯盘资产') }}</h2>
-    <span class="muted small">{{ _('σ = 日波动（近 120 个交易日日收益的稳健标准差）；“几倍 σ” = 阈值 ÷ σ，括号里是类别默认对应的倍数') }}</span>
+    <section class="tn-sec" aria-labelledby="tn-h-replay">
+      <div class="tn-t"><h3 id="tn-h-replay">{{ _('回放对比') }}</h3>
+        <p>{{ _('用新旧标准各跑一遍过去的行情，看会多推哪几条、少推哪几条。要十几秒到一两分钟，不写任何东西。') }}</p></div>
+      <div class="tn-box">
+        <div class="tn-r tn-row">
+          <label class="tn-days">{{ _('回放最近') }} <input type="number" id="tn-days" min="1" max="{{ max_replay_days }}" value="{{ replay_days }}"> {{ _('个交易日') }}</label>
+          <button type="button" class="ui-btn ui-btn-sm tn-end" data-tune="replay"{% if not can_replay %} disabled title="{{ _('没有行情数据源') }}"{% endif %}>{{ _('开始回放') }}</button>
+        </div>
+        <div id="tn-progress" class="tn-r tn-progress hidden"><div class="tn-bar"><i></i></div><span class="tn-hint" id="tn-phase"></span></div>
+        <div id="tn-replay" class="tn-r"></div>
+      </div>
+    </section>
+
+    <section class="tn-sec" aria-labelledby="tn-h-write">
+      <div class="tn-t"><h3 id="tn-h-write">{{ _('写入') }}</h3>
+        <p>{{ _('先备份再写，写完重新读一遍配置，读不通自动还原。') }}</p></div>
+      <div class="tn-box">
+        <div class="tn-r tn-row">
+          <span class="tn-hint" id="tn-dest">—</span>
+          {% if readonly %}<span class="tn-hint">{{ _('预览模式不写配置') }}</span>{% endif %}
+          <button type="button" class="ui-btn ui-btn-sm ui-btn-primary tn-end" data-tune="apply" disabled>{{ _('确认写入') }}</button>
+        </div>
+        <div id="tn-result" class="tn-r tn-result" aria-live="polite"></div>
+      </div>
+    </section>
+
+    <div id="tn-undo" hx-get="/partials/tune/undo" hx-trigger="load, tune:changed from:body" hx-swap="innerHTML"></div>
   </div>
-  <div id="tn-table" hx-get="/partials/tune/table{% if code %}?code={{ code|urlencode }}{% endif %}" hx-trigger="load, tune:changed from:body" hx-swap="innerHTML">
+  </div>
+  {% else %}
+  <div id="tn-table" hx-get="/partials/tune/table" hx-trigger="load, tune:changed from:body" hx-swap="innerHTML">
     {% include "tune/_table.html" %}
   </div>
-</section>
+  <div id="tn-undo" hx-get="/partials/tune/undo" hx-trigger="load, tune:changed from:body" hx-swap="innerHTML"></div>
+  {% endif %}
+  </div>
+</div>
 {% endblock %}
 {% block scripts %}<script src="{{ static('js/tune.js') }}"></script>{% endblock %}

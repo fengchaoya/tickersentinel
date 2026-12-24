@@ -16,6 +16,9 @@
 - POST /api/holdings/apply             {id, expect} → 写入
 - POST /api/holdings/remove/plan       {symbol} → 删除方案（改动、范围的变化、提示、expect）
 - POST /api/holdings/remove            {symbol, expect} → 删除
+- GET  /api/holdings/edit?symbol=      一只标的能改的全部信息（它自己的 + 主题共用的）+ expect（配置的版本号）
+- POST /api/holdings/edit/plan         {symbol, asset, themes, expect} → 改前改后、影响谁、要改的文件（不写）
+- POST /api/holdings/edit              {symbol, asset, themes, expect}（上一步返回的 payload）→ 写入
 - GET  /api/holdings/undo              最近一次监控范围的改动（和灵敏度页的撤销卡同一条）
 - POST /api/holdings/undo              {expect: 备份目录名} → 撤销
 每个接口先 ctx.refresh_scope()（别处改过配置就先重读）；写接口要 token，预览模式 409。
@@ -31,9 +34,12 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
 
+from tickersentinel.scope import details
+from tickersentinel.scope.details import DetailError
 from tickersentinel.scope.discover import ScopeError
 from tickersentinel.scope.edit import ScopeConflict, ScopeEditError, ScopeEditor
 from tickersentinel.sources.base import SourceError
+from tickersentinel.web import holding_edit_data as he
 from tickersentinel.web import holdings_data as hd
 from tickersentinel.web.common import in_app, render
 from tickersentinel.web.context import WebContext
@@ -90,9 +96,9 @@ def _symbol(data: dict[str, Any]) -> str:
 
 
 def _scope_errors(exc: Exception) -> HTTPException:
-    if isinstance(exc, ScopeConflict):
-        return HTTPException(409, str(exc))
-    return HTTPException(400, str(exc))
+    if isinstance(exc, (ScopeConflict, he.Stale)):
+        return HTTPException(409, he.error_text(exc) if isinstance(exc, DetailError) else str(exc))
+    return HTTPException(400, he.error_text(exc) if isinstance(exc, DetailError) else str(exc))
 
 
 def last_change(ctx: WebContext) -> dict[str, Any] | None:
@@ -288,6 +294,55 @@ async def api_remove(request: Request):
     effects = await _after_write(ctx, done.settings)
     return {"ok": True, "symbol": change.symbol, "message": t("已写入：{s}", s=done.summary), "changes": effects,
             "note": _tail(ctx), "last_change": last_change(ctx)}
+
+
+# ───────── 编辑一只标的的详细信息（scope/details.py） ─────────
+
+
+@router.get("/api/holdings/edit")
+async def api_edit_form(request: Request, symbol: str = ""):
+    ctx = await _fresh_ctx(request)
+    try:
+        cur, token = he.current(ctx.settings)
+        return JSONResponse(he.form_json(cur, token, symbol, readonly=ctx.readonly), headers={"Cache-Control": "no-store"})
+    except (ScopeError, ScopeEditError, ValueError, OSError) as exc:  # ValueError：配置文件这会儿读不通
+        raise _scope_errors(exc) from exc
+
+
+def _edit_error(exc: Exception) -> JSONResponse:
+    """和别的接口一样的 {detail}，另带 at = [哪一块, 哪个字段]，编辑框滚过去标出来。"""
+    err = _scope_errors(exc)
+    return JSONResponse({"detail": err.detail, "at": list(at) if (at := getattr(exc, "at", None)) else None}, err.status_code)
+
+
+@router.post("/api/holdings/edit/plan")
+async def api_edit_plan(request: Request):
+    ctx = await _fresh_ctx(request)
+    data = await _json(request)
+    try:
+        return await he.make_preview(ctx.settings, data, readonly=ctx.readonly)
+    except (ScopeError, ScopeEditError, ValueError, OSError) as exc:
+        return _edit_error(exc)
+
+
+@router.post("/api/holdings/edit")
+async def api_edit(request: Request):
+    ctx = await _fresh_ctx(request)
+    _readonly_guard(ctx)
+    data = await _json(request)
+    sym = _symbol(data)
+    try:
+        base = details.config_files(ctx.settings)
+        he.check_token(data, hd.plan_token(base))
+        done = await ScopeEditor(ctx.settings, readonly=ctx.readonly).commit(
+            {"kind": "edit", "symbol": sym, "asset": data.get("asset"), "themes": data.get("themes")}, {"base": base})
+    except (ScopeError, ScopeEditError, ValueError, OSError) as exc:
+        return _edit_error(exc)
+    if done.change is None:
+        return {"ok": False, "symbol": sym, "message": t("和现在的配置一样，没有改动。")}
+    effects = await _after_write(ctx, done.settings)
+    return {"ok": True, "symbol": sym, "message": t("已写入：{s}", s=done.summary), "changes": effects, "note": _tail(ctx),
+            "last_change": last_change(ctx)}
 
 
 # ───────── 撤销（和灵敏度页共用同一个 scope 历史） ─────────

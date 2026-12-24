@@ -2,10 +2,11 @@
 全部离线：配置是测试配置的临时副本，行情是合成的（conftest.build_market），回放在后台线程里跑假数据源。"""
 
 import asyncio
+import re
 import shutil
 import threading
 import time
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -16,8 +17,9 @@ from tickersentinel.config import load_settings  # noqa: E402
 from tickersentinel.models import Alert, Trigger  # noqa: E402
 from tickersentinel.scope.edit import settings_after  # noqa: E402
 from tickersentinel.scope.tune import MemoPrices, ReplayAlert, ReplayDiff, compare_replay, propose_tune  # noqa: E402
+from tickersentinel.sources.base import SourceError  # noqa: E402
 from tickersentinel.storage import Storage  # noqa: E402
-from tickersentinel.web.tune_data import build_rows, rule_sources  # noqa: E402
+from tickersentinel.web.tune_data import build_rows, group_rows, rule_sources  # noqa: E402
 from tickersentinel.web.tune_jobs import Busy, TuneJobs  # noqa: E402
 
 from conftest import TARGET_DAY, TEST_CONFIG, FakePriceSource, build_market  # noqa: E402
@@ -94,6 +96,18 @@ def test_rows_cover_every_kind_with_sources_sigma_and_counts(cfg, market):
     assert order.index("000660.KS") == order.index("night:memory:XKRX") + 1  # 成分紧跟在篮子后面
 
 
+def test_groups_keep_members_with_their_basket_and_mark_custom_thresholds(cfg):
+    """总表一个类别一个框：篮子成分留在篮子那个框里；阈值写在自己那一项（含主题的 overnight）里的才算“自己设的”。"""
+    s, _ = cfg
+    rows = build_rows(s, None, datetime(2026, 12, 1, tzinfo=UTC))
+    groups = group_rows(rows)
+    assert [r for _, items in groups for r in items] == rows and len({name for name, _ in groups}) == len(groups)
+    names = {r.code: name for name, items in groups for r in items}
+    assert names["MU"] == "持仓" and names["000660.KS"] == names["night:memory:XKRX"] == "夜间篮子" and names["285A.T"] == "夜间信号"
+    own = {r.code: r.own for r in rows}
+    assert own["MU"] == "" and own["285A.T"] == "主题 memory 的 overnight 本项" and own["000660.KS"] == ""
+
+
 def test_sources_follow_the_override_order(cfg):
     s, tmp = cfg
     assets = tmp / "config" / "assets.yaml"
@@ -112,7 +126,7 @@ async def test_page_lists_everything_and_the_table_partial_adds_sigma(cfg, marke
         r = await c.get("/tune")
         assert r.status_code == 200
         assert 'href="/tune"' in r.text and "灵敏度" in r.text  # 导航里有
-        assert "MU" in r.text and "夜间篮子" in r.text and "篮子成分" in r.text and "tn-skel" in r.text
+        assert "MU" in r.text and "夜间篮子" in r.text and "篮子成分" in r.text and "自己设的" in r.text and "tn-skel" in r.text
         r = await c.get("/partials/tune/table")
         assert r.status_code == 200 and "tn-skel" not in r.text and "σ" in r.text
         assert "%</td>" in r.text  # 日波动一列有数字（合成的 MU 日线）
@@ -125,6 +139,20 @@ async def test_page_lists_everything_and_the_table_partial_adds_sigma(cfg, marke
 # ───────── 建议与预览 ─────────
 
 
+async def test_side_list_marks_the_selected_asset(cfg, market):
+    """选了一只：左边的列表标出选中的；篮子成分不单列，点成分调的是篮子。代码认不出时退回总表。"""
+    s, _ = cfg
+    async with client(make_ctx(s, prices=FakePriceSource(market), now=_now(market))) as c:
+        for code, target in (("MU", "MU"), ("000660.KS", "night%3Amemory%3AXKRX")):
+            html = (await c.get("/tune", params={"code": code})).text
+            side = html[html.index('id="tn-side"'):html.index("</nav>", html.index('id="tn-side"'))]
+            on = re.findall(r'<a href="/tune\?code=([^"]+)" class="on" aria-current="true">', side)
+            assert [x.replace(":", "%3A") for x in on] == [target]
+            assert 'href="/tune?code=000660.KS"' not in side and "285A.T" in side
+        html = (await c.get("/tune", params={"code": "NOPE"})).text
+        assert 'id="tn-side"' not in html and 'id="tn-table"' in html
+
+
 async def test_plan_suggests_from_volatility_and_previews_given_numbers(cfg, market):
     s, _ = cfg
     ctx = make_ctx(s, prices=FakePriceSource(market), now=_now(market))
@@ -135,16 +163,63 @@ async def test_plan_suggests_from_volatility_and_previews_given_numbers(cfg, mar
         assert p["sigma"] and p["basis"].startswith("按日波动") and p["target"] == "MU"
         r = await c.get("/api/tune/plan", params={"code": "MU", "day": "6 10 15", "rapid": "60:4"})
         p = r.json()
-        assert "全天：5/8/12% → 6/10/15%" in p["html"] and "60分钟 4%" in p["html"]
+        assert "5 / 8 / 12" in p["html"] and '<td class="tn-new">6 / 10 / 15</td>' in p["html"] and "<i>60′</i>4<" in p["html"]
         assert p["new"]["rapid"] == "5:1.5 15:2.5 30:3 60:4"  # 只改写出来的窗口
         assert "assets.yaml 里 MU 那一项的 alert" in p["destination"] and p["can_write"]
         p = (await c.get("/api/tune/plan", params={"code": "MU", "rapid": "60:0"})).json()
         assert p["new"]["rapid"] == "5:1.5 15:2.5 30:3"  # 60:0 去掉这一档
         p = (await c.get("/api/tune/plan", params={"code": "MU"})).json()
-        assert p["unchanged"] and not p["can_write"]  # 两项都空着 = 不改
+        assert p["unchanged"] and not p["can_write"] and "不用改" in p["html"]  # 两项都空着 = 不改
         for bad in ({"day": "abc"}, {"day": "60:3"}, {"rapid": "3 4"}, {"day": "0 5"}):
             r = await c.get("/api/tune/plan", params={"code": "MU", **bad})
             assert r.status_code == 400 and r.json()["detail"]
+
+
+async def test_english_plan_has_no_chinese_left(cfg, market):
+    s, _ = cfg
+    async with client(make_ctx(s, prices=FakePriceSource(market), now=_now(market))) as c:
+        for code, where in (("MU", "alert of MU in"), ("night:memory:XKRX", "overnight_alert in"), ("285A.T", "entry 285A.T in")):
+            p = (await c.get("/api/tune/plan", params={"code": code, "day": "7 11 17", "lang": "en"})).json()
+            assert p["can_write"] and where in p["destination"]
+            assert not re.search(r"[\u4e00-\u9fff]", p["destination"] + p["html"]), p
+        html = (await c.get("/tune", params={"code": "000660.KS", "lang": "en"})).text
+        assert "is part of “" in html
+
+
+async def test_table_without_daily_bars_shows_dashes_not_a_loading_bar(cfg, market):
+    s, _ = cfg
+
+    class Broken(FakePriceSource):
+        async def daily_bars(self, *a, **k):
+            raise SourceError("断网")
+
+    for prices in (None, Broken(market)):
+        async with client(make_ctx(s, prices=prices, now=_now(market))) as c:
+            r = await c.get("/partials/tune/table")
+            assert r.status_code == 200 and "tn-alert" in r.text
+            assert "tn-skel" not in r.text and "—" in r.text
+
+
+async def test_plan_reports_the_current_thresholds_and_where_they_come_from(cfg, market):
+    """别处改过标准后，页面照 now 更新“现在 …”那句和“恢复现在的”用的数：和页面第一次渲染的写法一样。"""
+    s, _ = cfg
+    async with client(make_ctx(s, prices=FakePriceSource(market), now=_now(market))) as c:
+        html = (await c.get("/tune", params={"code": "MU"})).text
+        p = (await c.get("/api/tune/plan", params={"code": "MU", "day": "7 11 17"})).json()
+    assert p["now"]["day"].startswith("现在 ") and p["now"]["rapid"] != p["now"]["day"]
+    for k in ("day", "rapid"):
+        assert f'<p id="tn-{k}-h">{p["now"][k]}</p>' in html and f'data-current="{p["old"][k]}"' in html
+
+
+def test_tune_js_follows_changes_made_elsewhere():
+    from pathlib import Path
+
+    import tickersentinel.web as web
+
+    js = (Path(web.__file__).parent / "static" / "js" / "tune.js").read_text(encoding="utf-8")
+    assert js.count("if (err.status === 409) changed();") == 2  # 撤销、写入被拒都重读现在的标准
+    assert "if (syncNow(p)) return preview();" in js and 'addEventListener("tune:changed"' in js
+    assert "htmx:beforeSwap" in js and "e.detail.shouldSwap = false" in js
 
 
 async def test_plan_without_prices_explains_why_there_is_no_suggestion(cfg):

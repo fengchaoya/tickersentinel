@@ -5,6 +5,9 @@
      线下同色渐变填充，窗口起点画一条虚线；较起点的变化（bp 或 %）写在标题和十字线读数里。每张图按自己的点断轴
      （VIX、KOSPI 只在交易时段有数据，夜里自然压掉），所以各图横轴不再严格对齐，十字线按时间联动（echarts.connect）。
      收益率夜里用国债期货折算的部分（fill）画虚线。
+   - “周末”窗口（决策 27）：有周末合约的变量，休市里那段按合约折算（weekend）画点线、标“合约折算”（不是标的的成交）；
+     没有周末来源的（weekend_status none / missing）灰掉、标“周末无交易”；“谁动了”只排有周末数据的、按日波动算（basis = daily）。
+     “24 小时 / 5 天”跨过已经重开的休市时，小图下写一行“周末合约 +x% · 实际跳空 +y%”（weekend_note），不接合约的点。
    - “谁动了”：/api/macro/movers，横条长度 ∝ |z|；在任一张图上按住鼠标拖一段，只算那一段。持仓标“持仓”。
    - 对比视图，两种方式（S.cmode）：
      · 双轴（dual，默认；2026-11-07 用户要求，借鉴作者的 FinCharts）：左右各一个变量，各用各的纵轴、画实际值（VIX 看点数、
@@ -31,6 +34,7 @@
   var DAY_FMT = new Intl.DateTimeFormat(EN ? "en-US" : "zh-CN", { day: "numeric", timeZone: "UTC" });
   var TZ = root.getAttribute("data-tz") || undefined;
   var QUERY = root.getAttribute("data-query") || "window=24h";
+  var WEEKEND = root.getAttribute("data-weekend") === "1";  // “周末”窗口：拖选一段时也按周末的口径排“谁动了”
   var MINUS = "−";
 
   var getJSON = T.json || function (u, o) {
@@ -201,7 +205,7 @@
     var step = Math.max(1, d.step_minutes || 1) * 60;
     var set = {}, first = null;
     allItems().forEach(function (it) {
-      it.points.concat(it.fill || []).forEach(function (p) { set[p[0]] = 1; if (first === null || p[0] < first) first = p[0]; });
+      it.points.concat(it.fill || [], it.weekend || []).forEach(function (p) { set[p[0]] = 1; if (first === null || p[0] < first) first = p[0]; });
     });
     var phase = first === null ? 0 : ((first % step) + step) % step;
     var t0 = d.start_local - ((((d.start_local - phase) % step) + step) % step);
@@ -405,6 +409,13 @@
     return values[times[i]];
   }
 
+  /** t 时刻这条线读到的点是不是周末合约折算的（valueAt 同一规则找点）：提示框里标“合约折算”。 */
+  function weekendAt(l, t) {
+    if (!l.implied) return "";
+    var at = l.values.hasOwnProperty(t) ? t : l.times[lowerBound(l.times, t) - 1];
+    return at !== undefined && l.implied[at] === "w" && valueAt(l.values, l.times, t) !== null ? L("（合约折算）") : "";
+  }
+
   /** 对比图的提示框：时间 + 每条线的读数（readout(l, t) 给文字）。 */
   function cmpTooltip(c, o, readout) {
     return {
@@ -438,16 +449,18 @@
   function cmpSlots(items) {
     var set = {};
     items.forEach(function (it) {
-      (it.points || []).concat(it.fill || []).forEach(function (p) { set[p[0]] = 1; });
+      (it.points || []).concat(it.fill || [], it.weekend || []).forEach(function (p) { set[p[0]] = 1; });
     });
     return Object.keys(set).map(Number).sort(function (a, b) { return a - b; });
   }
 
-  /** 变量的点 {t: v}、升序时间；fill（期货折算）的点也并进来，implied 记下哪些时间是折算的。 */
+  /** 变量的点 {t: v}、升序时间；fill（期货折算）、weekend（周末合约折算）的点也并进来，implied 记下哪些时间是折算的
+      （"f" = 期货折算，"w" = 合约折算）。 */
   function pointsOf(it) {
     var values = {}, times = [], implied = {};
     it.points.forEach(function (p) { values[p[0]] = p[1]; });
-    (it.fill || []).forEach(function (p) { if (!values.hasOwnProperty(p[0])) { values[p[0]] = p[1]; implied[p[0]] = 1; } });
+    (it.fill || []).forEach(function (p) { if (!values.hasOwnProperty(p[0])) { values[p[0]] = p[1]; implied[p[0]] = "f"; } });
+    (it.weekend || []).forEach(function (p) { if (!values.hasOwnProperty(p[0])) { values[p[0]] = p[1]; implied[p[0]] = "w"; } });
     Object.keys(values).forEach(function (k) { times.push(Number(k)); });
     times.sort(function (a, b) { return a - b; });
     return { values: values, times: times, implied: implied };
@@ -474,7 +487,7 @@
     var d = S.series;
     if (!d) return;
     var items = allItems();
-    var any = items.some(function (it) { return it.points && it.points.length; });
+    var any = items.some(function (it) { return (it.points && it.points.length) || (it.weekend && it.weekend.length); });
     if (emptyBox) emptyBox.classList.toggle("hidden", any);
     S.slots = buildSlots(d);
     var stepEl = $("tr-step");
@@ -497,9 +510,26 @@
     paintBands();
   }
 
+  /** “周末合约 +x% · 实际跳空 +y%”（都较休市前最后一价）。n = {pct, reopen_pct, contract}；没有重开的只写前半句。 */
+  function weekendLine(pct, reopenPct, contract) {
+    var row = el("div", "tr-wknote");
+    row.appendChild(el("span", "", L("周末合约")));
+    row.appendChild(el("span", "num " + ud(pct, "%"), fmtChange(pct, "%")));
+    if (reopenPct !== null && reopenPct !== undefined) {
+      row.appendChild(el("span", "muted", "·"));
+      row.appendChild(el("span", "", L("实际跳空")));
+      row.appendChild(el("span", "num " + ud(reopenPct, "%"), fmtChange(reopenPct, "%")));
+    }
+    row.title = L("都较休市前最后一价：周末合约是 {p} 在 Hyperliquid 上的涨跌（合约自己撮合的价，不是成交价），实际跳空是重开后第一笔真实成交",
+                  { p: contract || "" });
+    return row;
+  }
+
   function card(it, c) {
     var box = el("div", "tr-card");
     box.setAttribute("data-key", it.key);
+    var ws = it.weekend_status;  // 周末窗口里：contract / missing / none / crypto / reopened（没有周末来源、已经重开）；别的窗口为 null
+    if (ws === "none" || ws === "missing") box.classList.add("tr-closed");
     var head = el("div", "tr-head");
     var name = el("span", "tr-name", it.name);
     name.title = it.name;
@@ -511,13 +541,32 @@
         : L("窗口不全在美股盘中：股指换成 24 小时交易的期货");
       head.appendChild(tag);
     }
+    if (ws === "none" || ws === "missing") {
+      var wt = el("span", "tag tag-closed", ws === "none" ? L("周末无交易") : L("周末合约没有数据"));
+      wt.title = ws === "none" ? L("没有周末交易的替代合约：只显示休市前的值，不编线")
+                               : L("有周末合约（{p}），但这段休市库里没有可用的数据（没采到，或休市前那一刻合约没有成交）", { p: it.weekend_proxy });
+      head.appendChild(wt);
+    } else if (ws === "contract") {
+      var wc = el("span", "tag tag-wk", L("合约折算"));
+      wc.title = L("休市里那段是 {p} 合约折算的：休市前最后一价 × 合约从那以后的涨跌。合约是 Hyperliquid 上自己撮合的价，不是标的本身的成交，只当周末的风向看",
+                   { p: it.weekend_proxy });
+      head.appendChild(wc);
+    } else if (ws === "reopened") {
+      var wr = el("span", "tag", L("已重开"));
+      wr.title = L("没有周末交易的替代合约；休市期间是空的，重开以后是真实成交");
+      head.appendChild(wr);
+    }
     var vals = el("span", "tr-vals");
     var cur = el("span", "tr-val", fmtValue(it.value, it.kind, undefined, it.prefix));
-    cur.title = it.value_implied ? L("最新值是按 {p} 期货折算的", { p: it.proxy }) : L("窗口里最后一个值");
+    cur.title = it.value_weekend ? L("最新值是按 {p} 周末合约折算的，不是成交价", { p: it.weekend_proxy })
+      : it.value_implied ? L("最新值是按 {p} 期货折算的", { p: it.proxy }) : L("窗口里最后一个值");
+    if (it.value_weekend) cur.classList.add("tr-val-wk");
     vals.appendChild(cur);
     var chg = el("span", "tr-chg " + ud(it.change, it.unit), fmtChange(it.change, it.unit));
-    chg.title = L("较窗口起点（{v}）", { v: fmtValue(it.base, it.kind, undefined, it.prefix) }) +
-                (it.proxy ? L("；起点或终点落在收益率没有数据的时段，含 {p} 期货折算", { p: it.proxy }) : "");
+    chg.title = (ws ? L("较休市前最后一价（{v}）", { v: fmtValue(it.base, it.kind, undefined, it.prefix) })
+                    : L("较窗口起点（{v}）", { v: fmtValue(it.base, it.kind, undefined, it.prefix) })) +
+                (it.proxy ? L("；起点或终点落在收益率没有数据的时段，含 {p} 期货折算", { p: it.proxy }) : "") +
+                (it.value_weekend ? L("；合约折算，仅供参考") : "");
     vals.appendChild(chg);
     head.appendChild(vals);
     box.appendChild(head);
@@ -533,7 +582,13 @@
     sub.appendChild(hover);
     box.appendChild(sub);
 
-    if (!(it.points && it.points.length) && !(it.fill && it.fill.length)) {
+    // 周末窗口：周末涨跌（合约折算）和重开后的实际跳空；24 小时 / 5 天跨过已经重开的休市：同一行（weekend_note）
+    if (ws === "contract" && it.weekend_pct !== null && it.weekend_pct !== undefined) {
+      box.appendChild(weekendLine(it.weekend_pct, it.reopen_pct, it.weekend_proxy));
+    } else if (it.weekend_note) {
+      box.appendChild(weekendLine(it.weekend_note.pct, it.weekend_note.reopen_pct, it.weekend_note.contract));
+    }
+    if (!hasData(it)) {
       box.appendChild(el("div", "tr-nodata", L("这段时间没有数据")));
       return box;
     }
@@ -568,6 +623,12 @@
                     (it.beta_bp !== null && it.beta_bp !== undefined ? L("（期货涨 1% ≈ {x}）", { x: fmtChange(it.beta_bp, "bp", 1) }) : ""));
       box.appendChild(note);
     }
+    if (it.weekend && it.weekend.length) {  // 休市里按周末合约折算：同色点线（和收益率的期货虚线分开）
+      var wv = {};
+      it.weekend.forEach(function (p) { wv[p[0]] = p[1]; });
+      series.push(weekendSeries(lineData(wv, pv.times), lineColor, 0));
+      box.appendChild(el("div", "tr-proxy", L("点线：合约折算（{p}，休市前最后一价 × 合约的涨跌），不是成交价", { p: it.weekend_proxy })));
+    }
     series.push(selSeries(c));
     ecMake(o);
     var opt = baseOption();
@@ -585,6 +646,12 @@
     return box;
   }
 
+  /** 周末合约折算的那段：点线（收益率夜里的期货折算是虚线），不响应鼠标。 */
+  function weekendSeries(data, color, yi) {
+    return { type: "line", yAxisIndex: yi, data: data, showSymbol: false, silent: true, emphasis: { disabled: true },
+             lineStyle: { width: 1.6, type: "dotted", color: color }, itemStyle: { color: color } };
+  }
+
   /** 十字线读数：时间、实际值、较起点的变化。t 落在这个变量没交易的时段：写“没有交易”。 */
   function showHover(o, t) {
     if (!o.hover) return;
@@ -595,7 +662,7 @@
     if (at === undefined) { o.hover.textContent = wall(t, withDate) + " " + L("没有交易"); return; }
     var v = o.values[at];
     o.hover.textContent = wall(at, withDate) + " " + fmtValue(v, o.item.kind, undefined, o.item.prefix) + " " + fmtChange(changeOf(o.item, v), o.item.unit) +
-                          (o.implied && o.implied[at] ? L("（期货折算）") : "");
+                          (o.implied && o.implied[at] === "w" ? L("（合约折算）") : o.implied && o.implied[at] ? L("（期货折算）") : "");
   }
 
   /** 十字线联动：按时间同步，不用 echarts.connect（它传的是“第几个点”，各图点数不同、横轴范围不同，审查发现点少的图收不到、
@@ -724,7 +791,7 @@
     return hit;
   }
 
-  function hasData(it) { return !!((it.points && it.points.length) || (it.fill && it.fill.length)); }
+  function hasData(it) { return !!((it.points && it.points.length) || (it.fill && it.fill.length) || (it.weekend && it.weekend.length)); }
 
   function cmpColor(c, key) {
     var pal = (c.series && c.series.length) ? c.series : [c.accent, c.amber, c.purple, c.teal];
@@ -1103,8 +1170,22 @@
       }
       var pv = valuesOf[it.key];
       var side = bp ? "left" : "right";
+      // 周末合约折算的点单独画点线（带上前后相邻的真实点接上），实线只画真实成交和期货折算
+      var solid = {}, dotted = {}, wk = {};
+      (it.weekend || []).forEach(function (p) { wk[p[0]] = 1; });
+      var realT = {};
+      it.points.concat(it.fill || []).forEach(function (p) { realT[p[0]] = 1; });
+      Object.keys(pv.values).forEach(function (k) {
+        if (realT[k]) solid[k] = pv.values[k];
+        if (wk[k]) dotted[k] = pv.values[k];
+      });
+      if (Object.keys(dotted).length) {
+        series.push(weekendSeries(lineData(dotted, slots), color, yIndex[side]));
+      } else {
+        solid = pv.values;
+      }
       series.push({
-        type: "line", name: label, yAxisIndex: yIndex[side], data: lineData(pv.values, slots), showSymbol: false,
+        type: "line", name: label, yAxisIndex: yIndex[side], data: lineData(solid, slots), showSymbol: false,
         symbolSize: 5, lineStyle: { width: 2, color: color, type: bp ? "dashed" : "solid" }, itemStyle: { color: color },
         emphasis: { focus: "series" },
         markLine: zeroOn[side] ? undefined : { silent: true, symbol: ["none", "none"], label: { show: false },
@@ -1114,13 +1195,13 @@
       var last = it.change === null || it.change === undefined ? null : (sigma ? it.change / it.sigma_day : it.change);
       val.textContent = fmtNorm(last, unitKey);
       o.lines.push({ item: it, val: val, unitKey: unitKey, last: last, values: pv.values, times: pv.times,
-                     color: color, label: label });
+                     implied: pointsOf(it).implied, color: color, label: label });
     });
     series.push(selSeries(c));
     ecMake(o);
     var opt = baseOption();
     opt.grid = { left: 8, right: 8, top: 14, bottom: 34, containLabel: true };
-    opt.tooltip = cmpTooltip(c, o, function (l, t) { return fmtNorm(valueAt(l.values, l.times, t), l.unitKey); });
+    opt.tooltip = cmpTooltip(c, o, function (l, t) { return fmtNorm(valueAt(l.values, l.times, t), l.unitKey) + weekendAt(l, t); });
     opt.xAxis = timeAxis(c, slots, false);
     opt.yAxis = yAxes;
     opt.dataZoom = zoomSlider(c);
@@ -1238,16 +1319,21 @@
         series.push({ type: "line", yAxisIndex: yi, data: lineData(fv, axisSlots), showSymbol: false, silent: true,
                       emphasis: { disabled: true }, lineStyle: { width: 1, type: "dashed", color: color }, itemStyle: { color: color } });
       }
+      if (it.weekend && it.weekend.length) {  // 周末合约折算：同色点线
+        var wv = {};
+        it.weekend.forEach(function (p) { wv[p[0]] = p[1]; });
+        series.push(weekendSeries(lineData(wv, axisSlots), color, yi));
+      }
       var last = it.value;
       if (slots[side].val) slots[side].val.textContent = dualReading(it, last);
       o.lines.push({ item: it, val: slots[side].val, digits: digits, last: last, side: side, values: pv.values,
-                     times: pv.times, color: color, label: label, data: data, fmt: fmt });
+                     times: pv.times, implied: pv.implied, color: color, label: label, data: data, fmt: fmt });
     });
     series.push(selSeries(c));
     ecMake(o);
     var opt = baseOption();
     opt.grid = { left: 8, right: 8, top: 14, bottom: 34, containLabel: true };
-    opt.tooltip = cmpTooltip(c, o, function (l, t) { return dualReading(l.item, valueAt(l.values, l.times, t)); });
+    opt.tooltip = cmpTooltip(c, o, function (l, t) { return dualReading(l.item, valueAt(l.values, l.times, t)) + weekendAt(l, t); });
     opt.xAxis = timeAxis(c, axisSlots, false);
     opt.yAxis = yAxes;
     opt.dataZoom = zoomSlider(c, "filter");
@@ -1476,7 +1562,7 @@
     // （接口取严格早于起点的最后一根，就是这个点），终点就是终点那个点（接口取不晚于终点的最后一根）
     var from = S.sel.from + 60, to = S.sel.to;
     if (to <= from) to = from + 60;
-    return "start=" + encodeURIComponent(naiveIso(from)) + "&end=" + encodeURIComponent(naiveIso(to));
+    return "start=" + encodeURIComponent(naiveIso(from)) + "&end=" + encodeURIComponent(naiveIso(to)) + (WEEKEND ? "&wk=1" : "");
   }
 
   function loadMovers() {
@@ -1504,17 +1590,21 @@
     moversBox.textContent = "";
     if (!S.sel) moversRange.textContent = (d.name || "") + L("（整个窗口）");
     var items = d.items || [];
+    var weekend = d.mode === "weekend";
     if (!items.length) {
-      moversBox.appendChild(el("div", "mv-msg", L("这段时间里分钟线库没有数据，排不出来")));
+      moversBox.appendChild(el("div", "mv-msg", weekend ? L("这段休市里没有周末合约的数据，排不出来")
+                                                        : L("这段时间里分钟线库没有数据，排不出来")));
       return;
     }
+    if (weekend) moversBox.appendChild(el("div", "mv-sep mv-wk", L("周末：合约折算，仅供参考；按平常一天的波动排")));
     var withZ = items.filter(function (i) { return i.z !== null && i.z !== undefined; });
     var noZ = items.filter(function (i) { return i.z === null || i.z === undefined; });
     var zmax = 3;
     withZ.forEach(function (i) { zmax = Math.max(zmax, Math.abs(i.z)); });
     withZ.forEach(function (i) { moversBox.appendChild(moverRow(i, zmax)); });
     if (noZ.length) {
-      moversBox.appendChild(el("div", "mv-sep", L("下面几个算不出 z（这段时间没有交易，或历史太短），只列变化：")));
+      moversBox.appendChild(el("div", "mv-sep", weekend ? L("下面几个算不出平常一天的波动（历史太短），只列变化：")
+                                                         : L("下面几个算不出 z（这段时间没有交易，或历史太短），只列变化：")));
       noZ.forEach(function (i) { moversBox.appendChild(moverRow(i, zmax)); });
     }
   }
@@ -1523,9 +1613,16 @@
     var hasZ = it.z !== null && it.z !== undefined;
     var az = hasZ ? Math.abs(it.z) : 0;
     var row = el("div", "mv-row" + (hasZ ? (az >= 2 ? " strong" : az < 1 ? " weak" : "") : " nz"));
+    var daily = it.basis === "daily";  // 周末：变化 ÷ 平常一天的波动
     var tip = L("{n}（{s}）：{c}", { n: it.name, s: it.symbol, c: fmtChange(it.change, it.unit) });
     if (it.minutes) tip += L("，有成交 {n} 分钟", { n: it.minutes });
-    tip += hasZ ? L("，z = {z}", { z: it.z.toFixed(2) }) : (it.minutes === 0 ? L("，这段时间没有交易") : L("，历史太短，算不出平常波动"));
+    if (daily) {
+      tip += hasZ ? L("，是平常一天波动的 {z} 倍", { z: Math.abs(it.z).toFixed(2) }) : L("，历史太短，算不出平常一天的波动");
+      if (it.implied) tip += L("；{p} 合约折算（不是成交价），仅供参考", { p: it.contract || "" });
+      if (it.reopen_pct !== null && it.reopen_pct !== undefined) tip += L("；重开时实际跳空 {x}", { x: fmtChange(it.reopen_pct, "%") });
+    } else {
+      tip += hasZ ? L("，z = {z}", { z: it.z.toFixed(2) }) : (it.minutes === 0 ? L("，这段时间没有交易") : L("，历史太短，算不出平常波动"));
+    }
     if (it.proxy) tip += L("；含 {p} 期货折算（收益率没有数据的时段）", { p: it.proxy });
     row.title = tip;
     var name = el("div", "mv-name", it.name);
@@ -1557,7 +1654,7 @@
     row.appendChild(bar);
     row.appendChild(el("div", "mv-chg " + ud(it.change, it.unit), fmtChange(it.change, it.unit)));
     var zs = hasZ ? (it.z > 0 ? "+" : it.z < 0 ? MINUS : "") + Math.abs(it.z).toFixed(1) : "—";
-    row.appendChild(el("div", "mv-z", hasZ ? "z " + zs : zs));
+    row.appendChild(el("div", "mv-z", hasZ ? (daily ? zs + "σ" : "z " + zs) : zs));
     row.title = tip + "\n" + (S.layout === "compare" ? L("点一下：") + (inCmp ? L("从对比图里拿掉") : S.cmode === "dual" ? L("放进双轴对比图") : L("加进对比图"))
                                                    : L("点一下：跳到这张小图（切到“对比”视图后点一下是加进对比图）"));
     row.addEventListener("click", function () {

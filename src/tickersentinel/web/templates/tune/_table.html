@@ -1,53 +1,48 @@
-{% if warn %}<div class="card-b note">{{ warn }}</div>{% endif %}
-<div class="table-wrap">
-  <table class="data tn-table">
+{#- 总表：每个类别一个框，各框的列宽一样（table-layout: fixed），上下对齐；篮子成分跟在它的篮子后面 #}
+{% if warn %}<p class="tn-alert">{{ warn }}</p>{% endif %}
+{% set subs = {'holding': _('点一行调整'), 'watch': _('不是持仓，单独盯着的'), 'night_basket': _('同一个交易所的几只合起来算，整体大动才推'), 'overnight': _('美股收盘后还在交易的海外同行')} %}
+{% for kind, items in groups %}
+<section class="tn-sec" aria-labelledby="tn-g{{ loop.index }}">
+  <div class="tn-t"><h2 id="tn-g{{ loop.index }}">{{ kind }}</h2>{% if subs.get(items[0].kind) %}<p>{{ subs[items[0].kind] }}</p>{% endif %}</div>
+  <div class="tn-box tn-scroll">
+  <table class="tn-table">
     <thead>
       <tr>
-        <th>{{ _('代码') }}</th><th>{{ _('急涨急跌') }}</th><th>{{ _('全天累计') }}</th><th class="num">z</th><th>{{ _('来源') }}</th>
-        <th class="num">{{ _('日波动 σ') }}</th><th>{{ _('几倍 σ') }}</th>
-        {% for n in count_days %}<th class="num" title="{{ _('最近 {n} 天记下的异动条数（alerts 表）', n=n) }}">{{ _('近 {n} 天', n=n) }}</th>{% endfor %}
+        <th scope="col">{{ _('代码') }}</th><th scope="col" class="c-rapid">{{ _('急涨急跌（%）') }}</th><th scope="col" class="c-day">{{ _('全天（%）') }}</th>
+        <th scope="col" class="c-sig num">{{ _('日波动') }}</th><th scope="col" class="c-mult">{{ _('合几倍日波动') }}</th>
+        {% for n in count_days %}<th scope="col" class="c-n num" title="{{ _('最近 {n} 天记下的异动条数（alerts 表）', n=n) }}">{{ _('{n} 天', n=n) }}</th>{% endfor %}
       </tr>
     </thead>
     <tbody>
-    {% for r in rows %}
-      <tr class="clickable{% if r.kind == 'night_member' %} tn-member{% endif %}{% if code and (code == r.code or code == r.target) %} on{% endif %}"
-          data-href="/tune?code={{ r.target|urlencode }}#detail">
+    {% for r in items %}
+      <tr class="clickable{% if r.kind == 'night_member' %} tn-member{% endif %}" data-href="/tune?code={{ r.target|urlencode }}">
         <td class="tn-code">
-          <a href="/tune?code={{ r.target|urlencode }}#detail"><strong>{{ r.display }}</strong></a>
-          <span class="badge badge-outline">{{ r.kind_name }}</span>
-          {% if r.name %}<div class="muted small tn-name" title="{{ r.name }}">{{ r.name }}{% if r.class_name %} · {{ r.class_name }}{% endif %}</div>
-          {% elif r.class_name %}<div class="muted small">{{ r.class_name }}</div>{% endif %}
+          <a href="/tune?code={{ r.target|urlencode }}">{{ r.display }}</a>
+          {%- if r.own %} <span class="ui-badge ui-badge-accent" title="{{ r.own }}">{{ _('自己设的') }}</span>{% endif %}
+          {% set sub = [r.name, r.kind_name if r.kind == 'night_member' else r.class_name]|select|join(' · ') %}
+          {% if sub %}<div class="tn-n" title="{{ sub }}">{{ sub }}</div>{% endif %}
         </td>
         {% if r.idio_only %}
-        <td colspan="3" class="small">{{ _('只在相对篮子单独大动 ≥ {x}% 时推送；整体的涨跌由篮子触发（点这一行调的是篮子）', x='%g'|format(r.single_pct)) }}</td>
-        <td class="small muted">{{ r.sources.single }}</td>
-        <td class="num">{{ '%.1f%%'|format(r.sigma) if r.sigma else '—' }}</td>
-        <td class="muted">—</td>
+        <td colspan="2" class="tn-idio">{{ _('只在比篮子单独多动 {x}% 以上时推', x='%g'|format(r.single_pct)) }}</td>
         {% else %}
-        <td class="num small nowrap">{% for w, v in r.rapid %}<span class="tn-win">{{ w }}′ {{ '%g'|format(v) }}</span>{% endfor %}</td>
-        <td class="num nowrap">{% for x in r.day %}{{ '%g'|format(x) }}{% if not loop.last %} / {% endif %}{% endfor %}{% if r.day %}%{% else %}<span class="muted">{{ _('不推') }}</span>{% endif %}</td>
-        <td class="num">{{ '%g'|format(r.z) if r.z is not none else '—' }}</td>
-        <td class="small muted tn-src">
-          {% if r.sources.rapid == r.sources.day %}{{ r.sources.rapid }}
-          {% else %}{{ _('急涨：') }}{{ r.sources.rapid }}<br>{{ _('全天：') }}{{ r.sources.day }}{% endif %}
-        </td>
-        <td class="num">{% if r.sigma %}{{ '%.1f%%'|format(r.sigma) }}{% elif sigmas_loaded %}<span class="muted" title="{{ _('日线不够 30 天或取不到') }}">—</span>{% else %}<span class="skeleton tn-skel"></span>{% endif %}</td>
-        <td class="small nowrap tn-mult">
-          {% if r.sigma %}
-            {% set d0 = r.mult(r.day[0]) if r.day else none %}
-            <div>{{ _('全天') }} <span class="num">{{ '%.1f'|format(d0) if d0 is not none else '—' }}σ</span>
-              {% if r.ref_mult.day %}<span class="muted">{{ _('（{x}σ）', x='%.1f'|format(r.ref_mult.day)) }}</span>{% endif %}</div>
-            {% set big = r.rapid[-1] if r.rapid else none %}
-            {% if big %}<div>{{ big[0] }}′ <span class="num">{{ '%.2f'|format(r.mult(big[1])) }}σ</span>
-              {% if r.ref_mult.rapid.get(big[0]) %}<span class="muted">{{ _('（{x}σ）', x='%.2f'|format(r.ref_mult.rapid[big[0]])) }}</span>{% endif %}</div>{% endif %}
-          {% else %}<span class="muted">—</span>{% endif %}
-        </td>
+        <td>{% if r.rapid %}<div class="tn-wins">{% for w, v in r.rapid %}<span><i>{{ w }}′</i>{{ '%g'|format(v) }}</span>{% endfor %}</div>{% else %}<span class="muted">{{ _('不推') }}</span>{% endif %}</td>
+        <td>{% for x in r.day %}{{ '%g'|format(x) }}{% if not loop.last %} / {% endif %}{% else %}<span class="muted">{{ _('不推') }}</span>{% endfor %}</td>
         {% endif %}
+        <td class="num">{% if r.sigma %}{{ '%.1f%%'|format(r.sigma) }}{% elif sigmas_loaded or r.idio_only %}<span class="muted" title="{{ _('日线不够 30 天或取不到') }}">—</span>{% else %}<span class="skeleton tn-skel"></span>{% endif %}</td>
+        <td class="c-mult nowrap">
+          {% if r.sigma and not r.idio_only %}
+            {% if r.day %}<div{% if r.ref_mult.day %} title="{{ _('同类默认是 {x}σ', x='%.1f'|format(r.ref_mult.day)) }}"{% endif %}>{{ _('全天') }} <b>{{ '%.1f'|format(r.mult(r.day[0])) }}σ</b></div>{% endif %}
+            {% if r.rapid %}{% set w, v = r.rapid[-1] %}<div{% if r.ref_mult.rapid.get(w) %} title="{{ _('同类默认是 {x}σ', x='%.2f'|format(r.ref_mult.rapid[w])) }}"{% endif %}>{{ w }}′ <b>{{ '%.2f'|format(r.mult(v)) }}σ</b></div>{% endif %}
+          {% else %}—{% endif %}
+        </td>
         {% for n in count_days %}<td class="num">{{ r.counts.get(n, 0) or '·' }}</td>{% endfor %}
       </tr>
-    {% else %}
-      <tr><td colspan="{{ 7 + count_days|length }}" class="empty">{{ _('没有在盯盘的资产（config/assets.yaml）') }}</td></tr>
     {% endfor %}
     </tbody>
   </table>
-</div>
+  </div>
+</section>
+{% else %}
+<div class="tn-box tn-r muted">{{ _('没有在盯盘的资产（config/assets.yaml）') }}</div>
+{% endfor %}
+{% if groups %}<p class="tn-foot">{{ _('没有标记的用同类资产的默认标准，单独改过的标“自己设的”。日波动（σ）按近 120 个交易日的日收益估计；最右两列是最近记下的异动条数。') }}</p>{% endif %}

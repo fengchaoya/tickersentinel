@@ -76,6 +76,36 @@ def test_bars_frame_long_format_with_session(tmp_path):
     store.close()
 
 
+def test_bars_frame_marks_weekend_contracts_and_replay_never_sees_them(tmp_path):
+    from tickersentinel.barstore import PERP_COARSE_SOURCE, PERP_SOURCE
+
+    store = BarStore(tmp_path / "b.sqlite3")
+    store.upsert("xyz:SP500", minutes(T0, [7000.0, 7001.0]), PERP_SOURCE)
+    store.upsert("xyz:SP500", minutes(T0 + timedelta(hours=1), [7002.0]), PERP_COARSE_SOURCE)
+    store.upsert("MU", minutes(T0, [100.0]), PERP_SOURCE)  # 防御：就算有合约行混在正股代码下，回放也看不到
+    df = ex.bars_frame(store, ["xyz:SP500"], T0 - timedelta(hours=1))
+    assert list(df["session"]) == ["perp"] * 3 and set(df["source"]) == {PERP_SOURCE, PERP_COARSE_SOURCE}
+    import asyncio
+
+    got = asyncio.run(ex.StoredPriceSource(store, None).intraday_bars(["MU"], T0 - timedelta(hours=1), T0 + timedelta(hours=1)))
+    assert got == {}
+    store.close()
+
+
+def test_hourly_frame(tmp_path):
+    import pandas as pd
+
+    store = BarStore(tmp_path / "b.sqlite3")
+    idx = pd.date_range(T0, periods=3, freq="1h")
+    store.upsert_hourly("xyz:SP500", pd.DataFrame({"open": 1.0, "high": 2.0, "low": 0.5, "close": [1.0, 1.5, 1.2], "volume": 3.0},
+                                                  index=idx))
+    df = ex.hourly_frame(store, ["xyz:SP500", "NOPE"], T0 + timedelta(hours=1))
+    assert list(df.columns) == ex.HOURLY_COLUMNS and list(df["close"]) == [1.5, 1.2]
+    assert df["ts_utc"].iloc[0] == "2026-12-01T16:00:00+00:00" and set(df["source"]) == {"hyperliquid"}
+    assert ex.hourly_frame(store, ["NOPE"], T0).empty
+    store.close()
+
+
 async def test_daily_frame_has_exchange_close_times(calendar):
     class Daily(FakePriceSource):
         def __init__(self):

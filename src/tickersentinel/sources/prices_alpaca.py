@@ -9,6 +9,13 @@
       请求头 APCA-API-KEY-ID / APCA-API-SECRET-KEY
 响应：{"bars": {"MU": [{"t": "...Z", "o":..,"h":..,"l":..,"c":..,"v":..,"n":..,"vw":..}, ...]}, "next_page_token": ...}
 （2026-10-23 用免费账户联网核实。）
+
+逐笔：GET https://data.alpaca.markets/v2/stocks/trades（同样的 symbols / start / end / limit / feed / page_token），
+响应 {"trades": {"MU": [{"t", "x"（交易所代码，D = FINRA 场外报告）, "p", "s", "c"（成交条件，I = 碎股）, "i", "z"}, ...]}}。
+夜盘正股（jobs/night_sip.py）用它重建 21:00 那几分钟：2026-12-23 核实，分钟线 = 去掉碎股（I）的成交算开高低收、全部成交算量和笔数，
+按这条规则从逐笔合出来的 K 线和 Alpaca 自己的分钟线逐根一致（MU / SNDK / LITE / ANT 两个夜里）。
+feed：iex（实时，夜里没有数据）、sip（全市场，免费账户只给 15 分钟以前的；2026-12-06 起含 21:00–04:00 的交易所夜盘）、
+boats（Blue Ocean ATS 的夜盘成交，20:00–04:00；历史和 sip 一样按延迟数据取）。
 """
 
 from __future__ import annotations
@@ -28,6 +35,8 @@ from tickersentinel.sources.prices_yfinance import build_quotes
 from tickersentinel.timeutil import ET, UTC, utcnow
 
 BARS_URL = "https://data.alpaca.markets/v2/stocks/bars"
+TRADES_URL = "https://data.alpaca.markets/v2/stocks/trades"
+DELAYED_FEEDS = ("sip", "boats")  # 免费账户只能取 15 分钟以前的
 # 免费账户的 SIP（全市场）数据只能取 15 分钟以前的，查得更近会报 “subscription does not permit querying recent SIP data”
 SIP_DELAY = timedelta(minutes=16)
 
@@ -61,11 +70,9 @@ class AlpacaPriceSource(PriceSource):
         await self._client.aclose()
 
     async def _bars(self, symbols: list[str], timeframe: str, start: datetime, end: datetime | None) -> dict[str, pd.DataFrame]:
-        if self.feed == "sip":  # 只取 15 分钟以前的
-            cutoff = utcnow() - SIP_DELAY
-            end = cutoff if end is None else min(end, cutoff)
-            if start >= end:
-                return {}
+        end = self._delayed_end(end)
+        if end is not None and start >= end:
+            return {}
         params: dict[str, str | int] = {
             "symbols": ",".join(symbols),
             "timeframe": timeframe,
@@ -89,6 +96,50 @@ class AlpacaPriceSource(PriceSource):
                 break
             params["page_token"] = token
         return {s: rows_to_frame(r) for s, r in rows.items() if r}
+
+    def _delayed_end(self, end: datetime | None) -> datetime | None:
+        """免费账户的 SIP / BOATS 只给 15 分钟以前的：end 截到那里。"""
+        if self.feed not in DELAYED_FEEDS:
+            return end
+        cutoff = utcnow() - SIP_DELAY
+        return cutoff if end is None else min(end, cutoff)
+
+    async def trades(self, symbols: list[str], start: datetime, end: datetime) -> dict[str, pd.DataFrame]:
+        """[start, end) 的逐笔成交：{代码: DataFrame(price, size, exchange, conditions)}，索引是成交时刻（UTC，升序）。
+        没有成交的代码不出现。只给夜盘正股修补用（jobs/night_sip.py），一次取的时间段要短（几分钟）。"""
+        end = self._delayed_end(end)
+        if start >= end:
+            return {}
+        params: dict[str, str | int] = {"symbols": ",".join(symbols), "start": _iso(start), "end": _iso(end),
+                                        "limit": 10000, "feed": self.feed, "sort": "asc"}
+        rows: dict[str, list[dict]] = defaultdict(list)
+        for _ in range(200):  # 分页上限：21:00 那一分钟一只股票最多几千笔
+            data = await get_json(self._client, TRADES_URL, params=params, headers=self._auth, source="alpaca")
+            for sym, trades in (data.get("trades") or {}).items():
+                rows[sym].extend(trades or [])
+            token = data.get("next_page_token")
+            if not token:
+                break
+            params["page_token"] = token
+        else:
+            raise SourceError(f"[alpaca] 逐笔分页超过上限（{','.join(symbols)} {_iso(start)}–{_iso(end)}）")
+        out = {}
+        for sym, r in rows.items():
+            df = pd.DataFrame(r)
+            if df.empty:
+                continue
+            frame = pd.DataFrame({
+                "price": pd.to_numeric(df.get("p"), errors="coerce"),
+                "size": pd.to_numeric(df.get("s"), errors="coerce"),
+                "exchange": df.get("x").astype(str) if "x" in df else "",
+                "conditions": df["c"].map(lambda c: tuple(c or ())) if "c" in df else [()] * len(df),
+            })
+            frame.index = pd.to_datetime(df["t"], utc=True, format="ISO8601")
+            frame.index.name = None
+            frame = frame[(frame.index >= start) & (frame.index < end)].dropna(subset=["price", "size"])
+            if not frame.empty:
+                out[sym] = frame.sort_index(kind="stable")
+        return out
 
     async def intraday_bars(self, symbols, start, end=None, *, prepost: bool = False):
         # 分钟线本身就含盘前盘后（有成交的分钟才有 K 线），prepost 不需要额外处理。2026-10-23 实测：

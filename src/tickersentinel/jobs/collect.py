@@ -25,7 +25,17 @@
 游标只在内存里，刚启动时从库里最后一根 hyperliquid 来源的 K 线接上（最多往前 NIGHT_CATCHUP），Hyperliquid 断开期间重启也能补回那段夜盘。
 
 顺带：财政部收益率曲线每 12 小时刷新一次（全年逐日，画日线）；设了 keep_minute_days 时，超过它的 1 分钟线每天压一次成 5 分钟线（默认不压）；
-每 30 分钟查一次最近几个美股交易日有没有还没用 Alpaca SIP 修过成交量的（jobs/sip_repair.py，要 Alpaca key）。
+每 30 分钟查一次最近几个美股交易日有没有还没用 Alpaca SIP 修过成交量的（jobs/sip_repair.py，要 Alpaca key）；
+同样每 30 分钟查一次夜盘的正股成交（jobs/night_sip.py，另存 night_bars，不碰库里的 Hyperliquid 夜盘）。
+
+美股休市（周末、节假日）的合约（决策 27，weekend.py）：每一轮另起一个后台任务（collect_perps），宏观变量的周末替代合约和持仓的同名合约
+（xyz:SP500、xyz:MU……，存在合约自己的代码下，来源 hyperliquid_perp）只取休市时段（休市前一天 00:00 到最后一天 22:00，美东）。
+每个合约有自己的游标，只在取成功时推进；重启后从库里最后一根接上，最多往前 PERP_CATCHUP（16 天：Hyperliquid 的 5 分钟线保留约 17 天，
+1 分钟线只有最近 5000 根 ≈ 3.5 天，更早的那截按 5 分钟精度摊开，记 hyperliquid_perp_5m）。所以周末 Mac 停机也不要紧：周一美东 11:00 以前
+开过一次，整段（从周五 00:00 起）都是 1 分钟线；更晚才开的，周五那一截（休市前的锚点所在）只有 5 分钟精度，周末本身到周二早上之前都还是 1 分钟线。
+追补（一次要补好几个小时）时每个合约之间停 PERP_PACE 秒：Hyperliquid 按 IP 限每分钟 1200 权重，一次几千根的 K 线请求约 100，
+而且这个数据源和夜盘检测共用一个实例、一个熔断。顺带每天一次把这些合约的 1 小时线（全部时段，保留约 208 天）存进 bars_1h，只给研究导出。
+合约取数失败只记日志和 weekend 状态，不计入采集的失败轮数（不推提醒）。
 失败记日志和状态（App 写进心跳，网页导航栏里的小标悬停能看到）；连续失败 bars.alert_after_failures 轮推一条提醒（App.collect_bars），
 每段连续失败只推一次。分钟线库只服务网页；盯盘自己取数，但数据源是共用的（夜盘的 Hyperliquid 是同一个实例，
 熔断也共用），数据源本身连不上时两边都受影响，盘中检测另有自己的提醒。
@@ -39,6 +49,9 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
+import pandas as pd
+
+from tickersentinel.barstore import NIGHT_COARSE_SOURCE, NIGHT_SOURCE, PERP_COARSE_SOURCE, PERP_SOURCE
 from tickersentinel.config import is_pseudo
 from tickersentinel.sources.base import NoDataError, SourceError
 from tickersentinel.timeutil import utcnow
@@ -46,9 +59,11 @@ from tickersentinel.timeutil import utcnow
 if TYPE_CHECKING:
     from tickersentinel.barstore import BarStore
     from tickersentinel.config import Settings
+    from tickersentinel.jobs.night_sip import NightSources
     from tickersentinel.market_calendar import MarketCalendar
     from tickersentinel.sources.base import PriceSource
     from tickersentinel.sources.macro import MacroSource
+    from tickersentinel.sources.prices_overnight import HyperliquidPriceSource
 
 log = logging.getLogger(__name__)
 
@@ -72,6 +87,15 @@ def may_split(symbol: str) -> bool:
 # 重启后夜盘最多往前补这么久（从库里最后一根 hyperliquid K 线接上，_night_start）：Hyperliquid 的 1 分钟线只保留最近 5000 根
 # （约 3.5 天），再早的只有摊开的 5 分钟线。最后一根很久以前（合约下架过、断开好几天）时也只重取这么多，更早的缺口不再补。
 NIGHT_CATCHUP = timedelta(days=3)
+# 周末合约（决策 27）：重启后最多往前补这么久（Hyperliquid 的 5 分钟线保留约 17 天）；追补时合约之间停多久（秒）；
+# 一次要补超过 PERP_BIG 的算追补；1 小时线每天刷一次，第一次往前取 HOURLY_DAYS 天（接口只保留最近 5000 根 ≈ 208 天）
+PERP_CATCHUP = timedelta(days=16)
+PERP_OVERLAP = timedelta(minutes=10)  # Hyperliquid 是实时的，最近几根不会再改，往前重取一小段就够
+PERP_PACE = 3.0
+PERP_BIG = timedelta(hours=6)
+HOURLY_EVERY = timedelta(hours=24)
+HOURLY_DAYS = 210
+HOURLY_PACE = 6.0  # 第一次取整段 1 小时线时合约之间停多久（秒）：一次约 5000 根、权重约 100，13 个合约要压在每分钟 1200 以下（和夜盘检测共用）
 NAVER_DAYS = timedelta(days=5)  # 起点早于这么久以前才用 yfinance 补更早的部分（Naver 保留约 6 个交易日 ≈ 8 个自然日）
 
 
@@ -79,6 +103,24 @@ NAVER_DAYS = timedelta(days=5)  # 起点早于这么久以前才用 yfinance 补
 class Want:
     prepost: bool = True
     night: bool = False
+
+
+@dataclass
+class PerpStatus:
+    """周末合约这一路的状态（不计入采集的失败轮数）。"""
+
+    last_run: datetime | None = None
+    last_ok: datetime | None = None
+    last_error: str | None = None
+    rows: int = 0
+    hourly_at: datetime | None = None
+
+    def to_json(self, contracts: int) -> dict[str, Any]:
+        def iso(t: datetime | None) -> str | None:
+            return t.isoformat() if t else None
+
+        return {"contracts": contracts, "last_run": iso(self.last_run), "last_ok": iso(self.last_ok),
+                "last_error": self.last_error, "rows": self.rows, "hourly_at": iso(self.hourly_at)}
 
 
 @dataclass
@@ -137,7 +179,8 @@ class BarCollector:
     def __init__(self, settings: "Settings", calendar: "MarketCalendar", store: "BarStore", *,
                  day: "PriceSource | None" = None, night: "PriceSource | None" = None,
                  macro: "MacroSource | None" = None, korea: "PriceSource | None" = None,
-                 sip: "PriceSource | None" = None, clock=utcnow):
+                 sip: "PriceSource | None" = None, night_sip: "NightSources | None" = None,
+                 perp: "HyperliquidPriceSource | None" = None, clock=utcnow):
         from tickersentinel.sources.prices_yfinance import YFinancePriceSource
 
         self.settings = settings
@@ -147,9 +190,15 @@ class BarCollector:
         self.night = night
         self.korea = korea  # sources.prices.korea: naver 时的 Naver 源（sources.korea_source），首尔股票用它采
         self.sip = sip  # Alpaca SIP（jobs/sip_repair.sip_source）：收盘后修补美股分钟线的成交量；None = 不修
+        self.night_sip = night_sip  # Alpaca SIP + BOATS（jobs/night_sip.night_sources）：夜盘正股另存；None = 不取
+        # 周末合约（决策 27）：默认用夜盘行情源里的 Hyperliquid（同一个实例、同一个熔断）；没有夜盘行情源时不采
+        self.perp = perp if perp is not None else _hyperliquid_of(night)
         self.macro = macro
         self.clock = clock
         self.status = CollectStatus()
+        self.perp_status = PerpStatus()
+        self._perp_checked: dict[str, datetime] = {}  # 每个合约查到哪一刻（只在取成功时推进）
+        self._perp_task: asyncio.Task | None = None
         self._targets: dict[str, Want] | None = None
         self._targets_month: tuple[int, int] | None = None  # 按哪个月算的（议息概率的 ZQ 合约按月滚动）
         self._checked: dict[str, datetime] = {}  # 这个进程里最后一次成功查到哪一刻（休市的代码不必每轮从库里最后一根重查）
@@ -163,6 +212,7 @@ class BarCollector:
         self._compact_at: datetime | None = None
         self._split_at: datetime | None = None
         self._repair_at: datetime | None = None
+        self._night_at: datetime | None = None
         self._lock = asyncio.Lock()
 
     @property
@@ -183,7 +233,17 @@ class BarCollector:
         self._targets = None
 
     def status_json(self) -> dict[str, Any]:
-        return self.status.to_json(len(self._targets or {}))
+        out = self.status.to_json(len(self._targets or {}))
+        codes = self.perp_codes()
+        if codes:
+            out["weekend"] = self.perp_status.to_json(len(codes))
+        return out
+
+    def perp_codes(self) -> list[str]:
+        """要采的周末合约（weekend.perp_codes；没有 Hyperliquid 源时为空）。"""
+        from tickersentinel.weekend import perp_codes
+
+        return perp_codes(self.settings) if self.perp is not None else []
 
     # ───────── 每一轮 ─────────
 
@@ -236,6 +296,7 @@ class BarCollector:
             retry = [s for s in self._failed if s in targets and s not in new]
             if new or retry:
                 self._spawn_backfill(new + retry)
+        self._spawn_perps(now)
         await self._housekeeping(now)
         return rows
 
@@ -251,7 +312,7 @@ class BarCollector:
         断掉的那段夜盘就永远补不回来了。最多往前 NIGHT_CATCHUP；库里一根 hyperliquid 都没有时和白天一样。"""
         checked = self._night_checked.get(sym)
         if checked is None:
-            checked = self.store.last_ts(sym, source="hyperliquid")
+            checked = self.store.last_ts(sym, source=NIGHT_SOURCE)  # 摊开的 5 分钟线（hyperliquid_5m）不算
             if checked is None:
                 return day_start
             checked = max(checked, now - NIGHT_CATCHUP)
@@ -351,7 +412,132 @@ class BarCollector:
         """返回（写入的行数, {代码: 取数失败的原因}）：个别合约出错时其余照常入库（审查 prices-6）。"""
         bars = await self.night.overnight_bars(syms, start=start, end=end)
         failed = dict(getattr(bars, "failed", None) or {})
-        return sum(self.store.upsert(s, df, "hyperliquid") for s, df in bars.items()), failed
+        rows = sum(self._store_hl(s, df, NIGHT_SOURCE, NIGHT_COARSE_SOURCE) for s, df in bars.items())
+        return rows, failed
+
+    def _store_hl(self, sym: str, df: pd.DataFrame | None, fine: str, coarse_source: str) -> int:
+        """Hyperliquid 的 K 线入库：真 1 分钟线记 fine，摊开的 5 分钟线记 coarse_source。"""
+        if df is None or df.empty:
+            return 0
+        # 1 分钟线已经取不到的那一截是 5 分钟线摊开的（prices_overnight.to_frame 的 coarse 列）：单独记来源，
+        # 也不覆盖库里已有的（当时采下来的真 1 分钟线，BarStore.upsert 对 COARSE_SOURCES 的规则）
+        coarse = df["coarse"].fillna(False).astype(bool) if "coarse" in df.columns else pd.Series(False, index=df.index)
+        rows = self.store.upsert(sym, df[~coarse.to_numpy()], fine)
+        part = df[coarse.to_numpy()]
+        if len(part):
+            # 库里这个 5 分钟桶已经有 K 线（当时采的真 1 分钟线）的整桶不补：没成交的分钟没有 K 线（占位不入库），
+            # 摊开的行会插进这些空位、和真 1 分钟线混在一个桶里
+            filled = self.store.filled_buckets(sym, part.index[0].floor("5min"),  # 按整桶查：桶里后面的真 1 分钟线也要算上
+                                               part.index[-1].floor("5min") + pd.Timedelta(minutes=5))
+            secs = (part.index - pd.Timestamp(0, tz="UTC")) // pd.Timedelta(seconds=1)
+            part = part[[int(x) // 300 * 300 not in filled for x in secs]]
+            rows += self.store.upsert(sym, part, coarse_source)
+        return rows
+
+    # ───────── 周末合约（决策 27）─────────
+
+    def _spawn_perps(self, now: datetime) -> None:
+        if not self.perp_codes() or (self._perp_task is not None and not self._perp_task.done()):
+            return
+        self._perp_task = asyncio.create_task(self._perps_round(now))
+
+    async def _perps_round(self, now: datetime) -> None:
+        try:
+            await self.collect_perps(now)
+            if self.perp_status.hourly_at is None or now - self.perp_status.hourly_at >= HOURLY_EVERY:
+                await self.collect_hourly(now)
+        except Exception:  # pragma: no cover - 合约出错不影响采集
+            log.exception("分钟线库：周末合约出错")
+
+    def _perp_start(self, code: str, now: datetime, catchup: timedelta) -> datetime:
+        """合约的起点：游标往前 PERP_OVERLAP；这个进程还没取过时从库里最后一根接上（最多往前 catchup）。"""
+        checked = self._perp_checked.get(code)
+        if checked is None:
+            last = self.store.last_ts(code)
+            checked = now - catchup if last is None else max(last, now - catchup)
+        return checked - PERP_OVERLAP
+
+    async def collect_perps(self, now: datetime | None = None, *, catchup: timedelta = PERP_CATCHUP,
+                            pace: float | None = None) -> dict[str, int]:
+        """把每个合约从它的游标补到现在，只取休市时段（weekend.closed_windows）。返回 {合约: 写入的行数}（失败的记 -1）。
+        不在休市时段、游标也已追上时不发请求。没上架 / 已下架的合约没有数据（游标照常推进）。"""
+        from tickersentinel.weekend import closed_windows
+
+        codes = self.perp_codes()
+        if not codes:
+            return {}
+        assert self.perp is not None
+        now = now or self.clock()
+        pace = PERP_PACE if pace is None else pace
+        self.perp_status.last_run = now
+        wins = closed_windows(self.calendar, now - catchup - PERP_OVERLAP, now)
+        out: dict[str, int] = {}
+        errors: dict[str, str] = {}
+        for code in codes:
+            start = self._perp_start(code, now, catchup)
+            pieces = [(max(a, start), b) for a, b in wins if b > start]
+            if not pieces:
+                self._perp_checked[code] = now
+                continue
+            n, ok = 0, True
+            for a, b in pieces:
+                try:
+                    bars = await self.perp.intraday_bars([code], start=a, end=b)
+                except NoDataError:
+                    bars = {}
+                except SourceError as exc:
+                    errors[code], ok = str(exc), False
+                    break
+                if code in (getattr(bars, "failed", None) or {}):
+                    errors[code], ok = bars.failed[code], False
+                    break
+                n += self._store_hl(code, bars.get(code), PERP_SOURCE, PERP_COARSE_SOURCE)
+            out[code] = n if ok else -1
+            if ok:
+                self._perp_checked[code] = now
+            if pace and (n or not ok) and (len(pieces) > 1 or pieces[-1][1] - pieces[0][0] > PERP_BIG):
+                await asyncio.sleep(pace)  # 追补：别撞 Hyperliquid 的限流（和夜盘检测共用）
+        self.perp_status.rows = sum(v for v in out.values() if v > 0)
+        if errors:
+            self.perp_status.last_error = f"{len(errors)} 个合约取数失败（{'、'.join(sorted(errors)[:5])}）：{next(iter(errors.values()))[:150]}"
+            log.warning("分钟线库：周末合约%s", self.perp_status.last_error)
+        else:
+            self.perp_status.last_ok, self.perp_status.last_error = now, None
+        if self.perp_status.rows:
+            log.debug("分钟线库：周末合约写入 %d 行", self.perp_status.rows)
+        return out
+
+    async def collect_hourly(self, now: datetime | None = None, *, days: int = HOURLY_DAYS,
+                             pace: float | None = None) -> dict[str, int]:
+        """合约的 1 小时线（全部时段）存进 bars_1h：从库里最后一根往前 2 小时补到现在，库里没有的往前 days 天。返回 {合约: 行数}（失败 -1）。"""
+        from tickersentinel.sources.prices_overnight import to_frame
+
+        codes = self.perp_codes()
+        if not codes:
+            return {}
+        assert self.perp is not None
+        now = now or self.clock()
+        pace = HOURLY_PACE if pace is None else pace
+        out: dict[str, int] = {}
+        failed = 0
+        for code in codes:
+            last = self.store.last_hourly(code)
+            start = now - timedelta(days=days) if last is None else max(last - timedelta(hours=2), now - timedelta(days=days))
+            try:
+                coin = await self.perp.coin(code)
+                if coin is None:
+                    continue
+                raw = await self.perp.candles(coin, "1h", start, now)
+            except SourceError as exc:
+                out[code], failed = -1, failed + 1
+                log.warning("分钟线库：%s 的 1 小时线取数失败：%s", code, exc)
+                continue
+            out[code] = self.store.upsert_hourly(code, to_frame(raw).drop(columns="coarse"), "hyperliquid")
+            if pace and last is None:
+                await asyncio.sleep(pace)
+        if not failed:
+            self.perp_status.hourly_at = now
+        return out
 
     # ───────── 补历史 ─────────
 
@@ -401,8 +587,9 @@ class BarCollector:
         return out
 
     async def wait_backfill(self) -> None:
-        if self._backfill_task is not None:
-            await asyncio.gather(self._backfill_task, return_exceptions=True)
+        for task in (self._backfill_task, self._perp_task):
+            if task is not None:
+                await asyncio.gather(task, return_exceptions=True)
 
     # ───────── 收益率曲线、压缩 ─────────
 
@@ -429,6 +616,12 @@ class BarCollector:
                 await self.repair_volume(now)
             except Exception:  # pragma: no cover - 修补出错不影响采集
                 log.exception("分钟线库：SIP 修补出错")
+        if self.night_sip is not None and (self._night_at is None or now - self._night_at >= REPAIR_EVERY):
+            self._night_at = now
+            try:
+                await self.collect_night(now)
+            except Exception:  # pragma: no cover - 夜盘正股出错不影响采集
+                log.exception("分钟线库：夜盘正股出错")
         if self.cfg.keep_minute_days is not None and (self._compact_at is None or now - self._compact_at >= COMPACT_EVERY):
             self._compact_at = now
             try:
@@ -450,6 +643,19 @@ class BarCollector:
         days = days if days is not None else due_days(self.calendar, now, self.cfg.sip_repair_days)
         syms = symbols if symbols is not None else list(dict.fromkeys([*self.targets(), *self.store.symbols()]))
         return await repair(self.store, self.sip, syms, days, force=force, now=now)
+
+    async def collect_night(self, now: datetime | None = None, *, days: list[date] | None = None,
+                            symbols: list[str] | None = None, force: bool = False):
+        """夜盘正股另存（jobs/night_sip.py）。days 不给时取最近 bars.night_sip_days 个交易日的夜里还没取过的；
+        symbols 不给时和成交量修补同一批代码。没有源时什么都不做（返回 None）。"""
+        from tickersentinel.jobs.night_sip import collect_nights, due_nights
+
+        if self.night_sip is None:
+            return None
+        now = now or self.clock()
+        days = days if days is not None else due_nights(self.calendar, now, self.cfg.night_sip_days)
+        syms = symbols if symbols is not None else list(dict.fromkeys([*self.targets(), *self.store.symbols()]))
+        return await collect_nights(self.store, self.night_sip, syms, days, force=force, now=now)
 
     async def check_splits(self, now: datetime | None = None) -> dict[str, int]:
         """库里股票 / ETF 的拆股：查 Yahoo，按它换算过拆股的日收盘把还是旧价格的 K 线换算成新价格（BarStore.apply_split）。
@@ -496,11 +702,24 @@ class BarCollector:
         return rows
 
     async def aclose(self) -> None:
-        if self._backfill_task is not None and not self._backfill_task.done():
-            self._backfill_task.cancel()
-            await asyncio.gather(self._backfill_task, return_exceptions=True)
+        for task in (self._backfill_task, self._perp_task):
+            if task is not None and not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
         if self.sip is not None:
             await self.sip.aclose()
+        if self.night_sip is not None:
+            await self.night_sip.aclose()
+
+
+def _hyperliquid_of(night: "PriceSource | None") -> "HyperliquidPriceSource | None":
+    """夜盘行情源里的 Hyperliquid（OvernightPriceSource.night，或者本身就是）；没有为 None。"""
+    from tickersentinel.sources.prices_overnight import HyperliquidPriceSource
+
+    for src in (night, getattr(night, "night", None)):
+        if isinstance(src, HyperliquidPriceSource):
+            return src
+    return None
 
 
 def _last_weekday(year: int) -> date:

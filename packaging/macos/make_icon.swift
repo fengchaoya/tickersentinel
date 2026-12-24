@@ -1,4 +1,5 @@
-// 画 TickerSentinel 的 app 图标（1024×1024 PNG）：深色圆角方块 + 渐变底 + 一条带急涨的走势线 + 线头的“哨兵”雷达波纹。
+// 画 TickerSentinel 的 app 图标（1024×1024 PNG）：青 → 蓝 → 紫的鲜亮渐变底（macOS 连续圆角），一条白色发光走势线，
+// 平缓几个波之后一根急涨；峰顶是带强调色内点的“哨兵”光点，周围两圈雷达波纹和一道扫描尾迹。
 // 用法：swift packaging/macos/make_icon.swift <输出.png>
 // build.py 调用它，再用 sips 缩放、iconutil 打成 AppIcon.icns；生成物缓存在 packaging/macos/.build-app/，PNG 不进 git。
 // 只用 CoreGraphics / ImageIO（不需要窗口服务，CI 上也能跑）。
@@ -7,8 +8,11 @@ import Foundation
 import ImageIO
 import UniformTypeIdentifiers
 
+// 配色：底板三色渐变（左上 → 右下）、峰顶内点的强调色、白线下方投影的颜色
+let palette: (background: [UInt32], accent: UInt32, lineShadow: UInt32) = ([0x2EE6D6, 0x2F8BFF, 0x7B5CFF], 0xFF7A2F, 0x2A3BB8)
+
 let size = 1024
-let canvas = CGFloat(size)
+let space = CGColorSpace(name: CGColorSpace.sRGB)!
 
 func rgb(_ hex: UInt32, _ alpha: CGFloat = 1) -> CGColor {
     CGColor(srgbRed: CGFloat((hex >> 16) & 0xFF) / 255, green: CGFloat((hex >> 8) & 0xFF) / 255,
@@ -16,7 +20,7 @@ func rgb(_ hex: UInt32, _ alpha: CGFloat = 1) -> CGColor {
 }
 
 func gradient(_ colors: [CGColor], _ locations: [CGFloat]) -> CGGradient {
-    CGGradient(colorsSpace: CGColorSpace(name: CGColorSpace.sRGB), colors: colors as CFArray, locations: locations)!
+    CGGradient(colorsSpace: space, colors: colors as CFArray, locations: locations)!
 }
 
 guard CommandLine.arguments.count == 2 else {
@@ -25,7 +29,6 @@ guard CommandLine.arguments.count == 2 else {
 }
 let output = URL(fileURLWithPath: CommandLine.arguments[1])
 
-let space = CGColorSpace(name: CGColorSpace.sRGB)!
 guard let ctx = CGContext(data: nil, width: size, height: size, bitsPerComponent: 8, bytesPerRow: 0, space: space,
                           bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
     fatalError("建不了位图")
@@ -35,127 +38,143 @@ ctx.setShouldAntialias(true)
 ctx.interpolationQuality = .high
 // CoreGraphics 的原点在左下：下面的 y 都是“从底边往上”
 
-// ── 1. 底板：macOS 图标网格（1024 画布里 824 见方、圆角 185），带一层柔和的投影 ──
-let inset: CGFloat = 100
-let body = CGRect(x: inset, y: inset, width: canvas - 2 * inset, height: canvas - 2 * inset)
-let radius: CGFloat = 185
-let bodyPath = CGPath(roundedRect: body, cornerWidth: radius, cornerHeight: radius, transform: nil)
+// macOS 图标网格：1024 画布里 824 见方；外形用超椭圆（n = 5）近似系统的连续圆角
+let body = CGRect(x: 100, y: 100, width: 824, height: 824)
+func squircle(_ r: CGRect, n: CGFloat = 5) -> CGPath {
+    let path = CGMutablePath()
+    let a = r.width / 2, b = r.height / 2
+    for i in 0...720 {
+        let t = CGFloat(i) / 720 * 2 * .pi, c = cos(t), s = sin(t)
+        let p = CGPoint(x: r.midX + a * (c >= 0 ? 1 : -1) * pow(abs(c), 2 / n),
+                        y: r.midY + b * (s >= 0 ? 1 : -1) * pow(abs(s), 2 / n))
+        if i == 0 { path.move(to: p) } else { path.addLine(to: p) }
+    }
+    path.closeSubpath()
+    return path
+}
+// 底板内的相对坐标（0–1）
+func at(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: body.minX + x * body.width, y: body.minY + y * body.height) }
+func polyline(_ points: [CGPoint]) -> CGMutablePath {
+    let path = CGMutablePath()
+    path.move(to: points[0])
+    for p in points.dropFirst() { path.addLine(to: p) }
+    return path
+}
+func stroke(_ path: CGPath, width: CGFloat, color: CGColor) {
+    ctx.addPath(path)
+    ctx.setLineWidth(width)
+    ctx.setLineJoin(.round)
+    ctx.setLineCap(.round)
+    ctx.setStrokeColor(color)
+    ctx.strokePath()
+}
+func circle(_ center: CGPoint, _ r: CGFloat) -> CGRect { CGRect(x: center.x - r, y: center.y - r, width: 2 * r, height: 2 * r) }
 
+let shape = squircle(body)
+
+// ── 1. 底板：投影 + 渐变 + 左上柔光 + 底部略压暗 ──
 ctx.saveGState()
-ctx.setShadow(offset: CGSize(width: 0, height: -14), blur: 36, color: rgb(0x000000, 0.45))
-ctx.addPath(bodyPath)
-ctx.setFillColor(rgb(0x0B1220))
+ctx.setShadow(offset: CGSize(width: 0, height: -12), blur: 26, color: rgb(0x000000, 0.35))
+ctx.addPath(shape)
+ctx.setFillColor(rgb(palette.background[1]))
 ctx.fillPath()
 ctx.restoreGState()
 
 ctx.saveGState()
-ctx.addPath(bodyPath)
+ctx.addPath(shape)
 ctx.clip()
-// 竖向渐变：上方偏蓝、下方近黑
-ctx.drawLinearGradient(gradient([rgb(0x1B2A4A), rgb(0x0E1729), rgb(0x070B14)], [0, 0.55, 1]),
-                       start: CGPoint(x: body.midX, y: body.maxY), end: CGPoint(x: body.midX, y: body.minY), options: [])
-// 右上角一团冷色的光
-ctx.drawRadialGradient(gradient([rgb(0x2DD4BF, 0.20), rgb(0x2DD4BF, 0)], [0, 1]),
-                       startCenter: CGPoint(x: body.maxX - 170, y: body.maxY - 190), startRadius: 0,
-                       endCenter: CGPoint(x: body.maxX - 170, y: body.maxY - 190), endRadius: 520, options: [])
+ctx.drawLinearGradient(gradient(palette.background.map { rgb($0) }, [0, 0.55, 1]),
+                       start: at(0.05, 1.0), end: at(0.95, 0.0), options: [])
+ctx.drawRadialGradient(gradient([rgb(0xFFFFFF, 0.32), rgb(0xFFFFFF, 0)], [0, 1]),
+                       startCenter: at(0.15, 1.0), startRadius: 0, endCenter: at(0.15, 1.0), endRadius: 560, options: [])
+ctx.drawLinearGradient(gradient([rgb(0x000000, 0), rgb(0x000000, 0.14)], [0, 1]),
+                       start: at(0, 0.35), end: at(0, 0), options: [])
 
-// ── 2. 淡淡的网格 ──
-ctx.setStrokeColor(rgb(0xFFFFFF, 0.055))
+// ── 2. 三道极淡的横线 ──
+ctx.setStrokeColor(rgb(0xFFFFFF, 0.09))
 ctx.setLineWidth(3)
-for i in 1...4 {
-    let y = body.minY + body.height * CGFloat(i) / 5
+for i in 1...3 {
+    let y = body.minY + body.height * CGFloat(i) / 4
     ctx.move(to: CGPoint(x: body.minX, y: y))
     ctx.addLine(to: CGPoint(x: body.maxX, y: y))
 }
-for i in 1...4 {
-    let x = body.minX + body.width * CGFloat(i) / 5
-    ctx.move(to: CGPoint(x: x, y: body.minY))
-    ctx.addLine(to: CGPoint(x: x, y: body.maxY))
-}
 ctx.strokePath()
 
-// ── 3. 走势线：先横盘、小幅起伏，最后一段急涨（异动），停在右上 ──
-let raw: [(CGFloat, CGFloat)] = [
-    (-0.16, 0.30), (0.00, 0.35), (0.08, 0.31), (0.17, 0.38), (0.26, 0.32), (0.34, 0.36), (0.43, 0.27),
-    (0.52, 0.33), (0.60, 0.31), (0.67, 0.41), (0.73, 0.37), (0.80, 0.53), (0.84, 0.49), (0.90, 0.70),
-]
-let plot = CGRect(x: body.minX + 70, y: body.minY + 150, width: body.width - 210, height: body.height - 300)
-let points = raw.map { CGPoint(x: plot.minX + $0.0 * plot.width, y: plot.minY + $0.1 * plot.height) }
-let line = CGMutablePath()
-line.move(to: points[0])
-for p in points.dropFirst() { line.addLine(to: p) }
+// ── 3. 走势：三个平缓的波，再一根急涨（异动），停在峰顶 ──
+let points = [(-0.04, 0.34), (0.11, 0.40), (0.24, 0.31), (0.37, 0.38), (0.49, 0.29), (0.59, 0.33), (0.70, 0.66)].map { at($0.0, $0.1) }
+let line = polyline(points)
 let tip = points.last!
 
-// 线下面积：半透明青色渐变
-let area = CGMutablePath()
-area.addPath(line)
+// 线下的白色面积：往下渐隐，靠近峰顶的右边缘也渐隐（不留一道竖直的边）
+let area = polyline(points)
 area.addLine(to: CGPoint(x: tip.x, y: body.minY))
 area.addLine(to: CGPoint(x: points[0].x, y: body.minY))
 area.closeSubpath()
 ctx.saveGState()
+ctx.beginTransparencyLayer(auxiliaryInfo: nil)
 ctx.addPath(area)
 ctx.clip()
-ctx.drawLinearGradient(gradient([rgb(0x2DD4BF, 0.24), rgb(0x2DD4BF, 0.0)], [0, 1]),
-                       start: CGPoint(x: 0, y: tip.y), end: CGPoint(x: 0, y: body.minY + 40), options: [])
+ctx.drawLinearGradient(gradient([rgb(0xFFFFFF, 0.30), rgb(0xFFFFFF, 0)], [0, 1]),
+                       start: CGPoint(x: 0, y: tip.y), end: CGPoint(x: 0, y: body.minY + 60), options: [])
+ctx.setBlendMode(.destinationOut)
+ctx.drawLinearGradient(gradient([rgb(0x000000, 0), rgb(0x000000, 1)], [0, 1]),
+                       start: CGPoint(x: tip.x - 180, y: 0), end: CGPoint(x: tip.x + 4, y: 0), options: [.drawsAfterEndLocation])
+ctx.endTransparencyLayer()
 ctx.restoreGState()
 
-// 线的光晕
-ctx.saveGState()
-ctx.setShadow(offset: .zero, blur: 28, color: rgb(0x34F5C5, 0.65))
-ctx.addPath(line)
-ctx.setLineWidth(26)
-ctx.setLineJoin(.round)
-ctx.setLineCap(.round)
-ctx.setStrokeColor(rgb(0x34F5C5, 0.9))
-ctx.strokePath()
-ctx.restoreGState()
-
-// 线本身：从青到亮绿的横向渐变
-ctx.saveGState()
-ctx.addPath(line)
-ctx.setLineWidth(26)
-ctx.setLineJoin(.round)
-ctx.setLineCap(.round)
-ctx.replacePathWithStrokedPath()
-ctx.clip()
-ctx.drawLinearGradient(gradient([rgb(0x22D3EE), rgb(0x34F5C5), rgb(0xB8FF6A)], [0, 0.6, 1]),
-                       start: CGPoint(x: body.minX, y: 0), end: CGPoint(x: tip.x, y: 0),
-                       options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
-ctx.restoreGState()
-
-// ── 4. 哨兵：线头的雷达波纹（两圈渐淡的环 + 一道扫描弧）和一个亮点 ──
-ctx.saveGState()
-ctx.setLineCap(.round)
-for (r, a, w) in [(CGFloat(78), CGFloat(0.55), CGFloat(9)), (CGFloat(132), CGFloat(0.28), CGFloat(7)), (CGFloat(188), CGFloat(0.12), CGFloat(5))] {
-    ctx.setStrokeColor(rgb(0xB8FF6A, a))
-    ctx.setLineWidth(w)
-    ctx.addEllipse(in: CGRect(x: tip.x - r, y: tip.y - r, width: 2 * r, height: 2 * r))
-    ctx.strokePath()
+// ── 4. 哨兵的雷达：扫描尾迹（扫描臂指向右上，尾迹往逆时针方向渐淡）+ 两圈波纹 ──
+let sweepRadius: CGFloat = 205, arm = CGFloat.pi * 0.22, trail: CGFloat = 1.45
+let slices = 160
+for i in 0..<slices {
+    let a0 = arm + trail * CGFloat(i) / CGFloat(slices)
+    let a1 = arm + trail * CGFloat(i + 1) / CGFloat(slices) + 0.004
+    let wedge = CGMutablePath()
+    wedge.move(to: tip)
+    wedge.addArc(center: tip, radius: sweepRadius, startAngle: a0, endAngle: a1, clockwise: false)
+    wedge.closeSubpath()
+    ctx.addPath(wedge)
+    ctx.setFillColor(rgb(0xFFFFFF, 0.34 * pow(1 - CGFloat(i) / CGFloat(slices), 2)))
+    ctx.fillPath()
 }
-// 扫描弧（右上方向一段较亮的弧）
-ctx.setStrokeColor(rgb(0xFFFFFF, 0.55))
-ctx.setLineWidth(9)
-ctx.addArc(center: tip, radius: 132, startAngle: .pi * 0.08, endAngle: .pi * 0.42, clockwise: false)
-ctx.strokePath()
+for (r, alpha, width) in [(CGFloat(112), CGFloat(0.65), CGFloat(9)), (sweepRadius, CGFloat(0.26), CGFloat(7))] {
+    ctx.setStrokeColor(rgb(0xFFFFFF, alpha))
+    ctx.setLineWidth(width)
+    ctx.strokeEllipse(in: circle(tip, r))
+}
+
+// ── 5. 白色走势线：先一层带颜色的投影让它浮起来，再一层白色光晕 ──
+ctx.saveGState()
+ctx.setShadow(offset: CGSize(width: 0, height: -10), blur: 24, color: rgb(palette.lineShadow, 0.55))
+stroke(line, width: 38, color: rgb(0xFFFFFF))
+ctx.restoreGState()
+ctx.saveGState()
+ctx.setShadow(offset: .zero, blur: 26, color: rgb(0xFFFFFF, 0.7))
+stroke(line, width: 38, color: rgb(0xFFFFFF))
 ctx.restoreGState()
 
+// ── 6. 峰顶的光点：发光的白色外圈 + 强调色内点 ──
 ctx.saveGState()
-ctx.setShadow(offset: .zero, blur: 40, color: rgb(0xB8FF6A, 0.95))
-ctx.setFillColor(rgb(0xEFFFD6))
-ctx.addEllipse(in: CGRect(x: tip.x - 30, y: tip.y - 30, width: 60, height: 60))
-ctx.fillPath()
-ctx.restoreGState()
+ctx.setShadow(offset: .zero, blur: 44, color: rgb(0xFFFFFF))
 ctx.setFillColor(rgb(0xFFFFFF))
-ctx.addEllipse(in: CGRect(x: tip.x - 15, y: tip.y - 15, width: 30, height: 30))
-ctx.fillPath()
+ctx.fillEllipse(in: circle(tip, 40))
+ctx.restoreGState()
+ctx.saveGState()
+ctx.setShadow(offset: .zero, blur: 10, color: rgb(palette.accent, 0.6))
+ctx.setFillColor(rgb(palette.accent))
+ctx.fillEllipse(in: circle(tip, 19))
+ctx.restoreGState()
 
 ctx.restoreGState()  // 取消底板裁剪
 
-// ── 5. 底板描一道极细的亮边，深色桌面上也有轮廓 ──
-ctx.addPath(CGPath(roundedRect: body.insetBy(dx: 1.5, dy: 1.5), cornerWidth: radius - 1.5, cornerHeight: radius - 1.5, transform: nil))
-ctx.setStrokeColor(rgb(0xFFFFFF, 0.10))
-ctx.setLineWidth(3)
+// ── 7. 底板内侧一道细亮边 ──
+ctx.saveGState()
+ctx.addPath(shape)
+ctx.clip()
+ctx.addPath(shape)
+ctx.setStrokeColor(rgb(0xFFFFFF, 0.22))
+ctx.setLineWidth(5)
 ctx.strokePath()
+ctx.restoreGState()
 
 guard let image = ctx.makeImage(),
       let dest = CGImageDestinationCreateWithURL(output as CFURL, UTType.png.identifier as CFString, 1, nil) else {

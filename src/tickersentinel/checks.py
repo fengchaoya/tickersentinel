@@ -329,7 +329,7 @@ async def check_news(app: App) -> list[Check]:
     elif kr:  # 开着却没 key（仿 BLS）
         out.append(Check("news.dart", "news", "warn", "DART",
                          f"未配置 OPENDART_API_KEY，{', '.join(kr)} 的公告、业绩说明会、内部人交易计划没有收集",
-                         "opendart.fss.or.kr 免费申请，见 README"))
+                         "opendart.fss.or.kr 免费申请，见 docs/zh/configuration.md「密钥」"))
     return out
 
 
@@ -356,7 +356,7 @@ async def check_events(app: App) -> list[Check]:
                 and not s.secrets.get("bls_user_agent")):
             out.append(Check("events.bls", "events", "warn", "事件来源 bls",
                              "未配置 BLS_USER_AGENT，CPI / PPI / 非农 / JOLTS 的发布日程没有收集",
-                             "BLS 要求请求头带联系邮箱，见 README"))
+                             "BLS 要求请求头带联系邮箱，见 docs/zh/configuration.md「密钥」"))
         today = utcnow().astimezone(s.tz).date()
         nxt = app.digest.window(today, 14)
         if nxt:

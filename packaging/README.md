@@ -148,7 +148,7 @@ TICKERSENTINEL_HOME="$HOME/Library/Application Support/TickerSentinel" .venv/bin
 第一种用 app 装的命令行工具（固定用 app 的数据目录），在哪都能跑；第二种在项目文件夹里用开发环境的代码，只能在项目文件夹里跑：在 worktree 里，指向 app 数据目录的 `TICKERSENTINEL_HOME` 会被拒绝（用 sandbox 副本导）。
 
 **命令行工具**：终端里敲的 `tsen` 应该是 app 菜单栏“安装命令行工具…”写的 `~/.local/bin/tsen`（一个脚本，固定用 app 的 Python 和数据目录）。
-以前照 README「先让终端找得到 `tsen`」建的软链接指向项目文件夹的 `.venv`，读写的是项目文件夹里停掉的旧数据；app 不覆盖别人的文件，要先删掉它：
+以前照 [docs/zh/command-line.md](../docs/zh/command-line.md)「先让终端找得到 `tsen`」建的软链接指向项目文件夹的 `.venv`，读写的是项目文件夹里停掉的旧数据；app 不覆盖别人的文件，要先删掉它：
 
 ```bash
 ls -l ~/.local/bin/tsen

@@ -27,7 +27,7 @@ BOUNDARY_SCAN = 200  # 判断“历史记录是否已经在消息里”时，看
 
 KIND_NAMES = {"alert": "异动", "attribution": "归因", "brief": "简报", "events": "事件日历", "macro": "宏观",
               "info": "通知", "error": "出错"}
-BRIEF_NAMES = {"premarket": "盘前简报", "close": "收盘简报", "weekly": "周报"}
+BRIEF_NAMES = {"premarket": "盘前简报", "close": "收盘简报", "weekly": "周报", "weekend": "周末简报"}
 
 
 @dataclass
